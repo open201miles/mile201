@@ -1,6 +1,4 @@
-<p align="center">
-  <img src="ellmos-logo.jpg" alt="ellmos logo" width="400">
-</p>
+<img src="assets/banner-201miles.png" width="100%" alt="mile201 banner: a buoy marked 201 at sea">
 
 # ellmos -- Extra Large Language Model Operating Systems
 
