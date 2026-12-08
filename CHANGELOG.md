@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-08
+
+- Built the slim, publicly installable `mile201` runtime host package (`pyproject.toml`, `src/mile201/`):
+  - `db.py`: SQLite WAL store (`mile201.db`) with schema versioning (`schema_migrations`) and core tables (`tasks`, `sessions`, `messages`, `modules`, `kv_state`).
+  - `app.py`: FastAPI runtime host (`:8000`) with optional static GUI `dist/` serving and `:8081`-compatible control router (`/health`, `/api/status`, `/api/tasks`, `/api/modules`, `/api/chat/sessions`, `/api/gui/capabilities`, `/api/chat`, `/api/slots`, `/api/permissions`, `/api/talk/config`, optional Bearer auth).
+  - `adapters.py`: fail-safe probes and degradation hooks for `assistant-core`, `201miles-chat`, `usmc`, `lock-master`, `ticket-master`, `policy-registry`, `201miles-scheduler`, and `connectors`.
+  - `cli.py`: `mile201 init|status|doctor|serve` CLI.
+- Overhauled showroom documentation (`README.md`, `README_de.md`, `llms.txt`, `SKILL.md`, `TODO.md`), removed legacy logo/brand references, added Mermaid `flowchart TD` architecture diagrams, and added cross-platform GitHub Actions CI + pytest/ruff test suite.
+
 ## 2026-08-12
 
 - Linked interactive ecosystem architecture maps at `ellmos-ai.github.io` (`skills.html`, `stack-composer.html`) in `README.md` and `README_de.md`. [0d3a8a1]

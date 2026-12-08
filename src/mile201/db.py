@@ -1,0 +1,664 @@
+"""Slim SQLite state store (``mile201.db``) with WAL mode and versioned migrations."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+SCHEMA_VERSION = 1
+
+VALID_TASK_STATUSES = ("open", "in_progress", "blocked", "review", "done", "cancelled")
+VALID_TASK_PRIORITIES = ("low", "normal", "high", "critical")
+VALID_MODES = ("safe", "full")
+VALID_SESSION_STATUSES = ("active", "archived")
+VALID_MESSAGE_ROLES = ("user", "assistant", "system", "tool")
+VALID_FACKEL_PREFS = ("compute", "assistant", "ollama")
+
+DEFAULT_KV_STATE: dict[str, Any] = {
+    "runtime.backend": "local",
+    "runtime.backend_cli": "",
+    "runtime.model": "",
+    "runtime.mode": "safe",
+    "runtime.think": True,
+    "runtime.max_tool_rounds": 12,
+    "runtime.fackel_preference": "compute",
+    "runtime.current_tool": "",
+    "runtime.last_tools": [],
+    "runtime.backends": {
+        "local": {"label": "Local Fallback", "available": True, "kind": "local"},
+        "ollama": {"label": "Ollama (127.0.0.1:11434)", "available": False, "kind": "local"},
+        "201miles-chat": {"label": "201miles-chat Adapter", "available": False, "kind": "adapter"},
+    },
+    "runtime.models": [],
+    "runtime.slots": {
+        "assistant_primary": {"enabled": True, "mode": "safe", "model": "", "backend": "local"},
+        "worker_background": {"enabled": False, "mode": "safe", "model": "", "backend": "local"},
+        "voice_relay": {"enabled": False, "mode": "safe", "model": "", "backend": "local"},
+    },
+    "runtime.permissions": {
+        "system_tools": True,
+        "browser_control": True,
+        "camera": False,
+        "microphone": False,
+        "screen_capture": True,
+        "voice_tts": False,
+        "speech_to_text": True,
+        "smarthome_robotics": False,
+        "ollama": True,
+    },
+    "runtime.talk_config": {
+        "persona": "assistant",
+        "operating_mode": "ptt",
+        "primary_model": "",
+        "fast_relay_model": "",
+        "summon_policy": "knock",
+    },
+}
+
+_SCHEMA_V1_SQL = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    priority TEXT NOT NULL DEFAULT 'normal',
+    assignee TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    agent_id TEXT NOT NULL DEFAULT 'assistant',
+    backend TEXT NOT NULL DEFAULT 'local',
+    model TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'safe',
+    status TEXT NOT NULL DEFAULT 'active',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, id);
+
+CREATE TABLE IF NOT EXISTS modules (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT 'adapter',
+    package_name TEXT NOT NULL DEFAULT '',
+    version TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'unavailable',
+    capabilities_json TEXT NOT NULL DEFAULT '[]',
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kv_state (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def default_db_path(workspace: Path | None = None) -> Path:
+    """Resolve the default user-local ``mile201.db`` path."""
+    env_path = os.environ.get("MILE201_DB_PATH")
+    if env_path:
+        return Path(env_path).expanduser().resolve()
+    if workspace is not None:
+        return (Path(workspace).expanduser().resolve() / "state" / "mile201.db").resolve()
+    return (Path.home() / ".mile201" / "mile201.db").resolve()
+
+
+class TaskConflictError(RuntimeError):
+    """Raised on optimistic CAS version mismatch while updating a task."""
+
+
+class ValidationError(ValueError):
+    """Raised when an invalid state or field value is passed to the store."""
+
+
+def _loads_json(raw: str | None, fallback: Any) -> Any:
+    if not raw:
+        return fallback
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return fallback
+
+
+def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "title": row["title"],
+        "description": row["description"],
+        "status": row["status"],
+        "priority": row["priority"],
+        "assignee": row["assignee"],
+        "tags": _loads_json(row["tags_json"], []),
+        "metadata": _loads_json(row["metadata_json"], {}),
+        "version": int(row["version"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _row_to_session(row: sqlite3.Row, *, message_count: int | None = None) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "id": row["id"],
+        "title": row["title"],
+        "agent_id": row["agent_id"],
+        "backend": row["backend"],
+        "model": row["model"],
+        "mode": row["mode"],
+        "status": row["status"],
+        "metadata": _loads_json(row["metadata_json"], {}),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+    if message_count is not None:
+        item["message_count"] = int(message_count)
+    return item
+
+
+def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "session_id": row["session_id"],
+        "role": row["role"],
+        "content": row["content"],
+        "metadata": _loads_json(row["metadata_json"], {}),
+        "created_at": row["created_at"],
+    }
+
+
+def _row_to_module(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "kind": row["kind"],
+        "package_name": row["package_name"],
+        "version": row["version"],
+        "enabled": bool(row["enabled"]),
+        "status": row["status"],
+        "capabilities": _loads_json(row["capabilities_json"], []),
+        "detail": _loads_json(row["detail_json"], {}),
+        "updated_at": row["updated_at"],
+    }
+
+
+class Mile201DB:
+    """Thread-safe SQLite store for mile201 core entities."""
+
+    def __init__(self, db_path: Path | str | None = None, *, workspace: Path | None = None) -> None:
+        self.path = default_db_path(workspace) if db_path is None else Path(db_path).expanduser().resolve()
+        self._lock = threading.RLock()
+
+    @contextmanager
+    def _connect(self, *, wal: bool = False) -> Iterator[sqlite3.Connection]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            if wal:
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = NORMAL")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def init(self) -> dict[str, Any]:
+        """Create schema tables, enable WAL mode, record migration, and seed defaults."""
+        with self._lock, self._connect(wal=True) as conn:
+            conn.executescript(_SCHEMA_V1_SQL)
+            now = _utc_now()
+            existing = conn.execute(
+                "SELECT version FROM schema_migrations WHERE version = ?",
+                (SCHEMA_VERSION,),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                    (SCHEMA_VERSION, "initial_core_schema", now),
+                )
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            for key, value in DEFAULT_KV_STATE.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO kv_state (key, value_json, updated_at) VALUES (?, ?, ?)",
+                    (key, json.dumps(value, ensure_ascii=False), now),
+                )
+            journal_row = conn.execute("PRAGMA journal_mode").fetchone()
+            journal_mode = str(journal_row[0]).lower() if journal_row else "unknown"
+        return {
+            "db_path": str(self.path),
+            "schema_version": SCHEMA_VERSION,
+            "journal_mode": journal_mode,
+        }
+
+    def health_check(self) -> dict[str, Any]:
+        """Verify database reachability, WAL mode, and expected core tables."""
+        with self._lock, self._connect() as conn:
+            conn.execute("SELECT 1").fetchone()
+            journal_row = conn.execute("PRAGMA journal_mode").fetchone()
+            version_row = conn.execute("PRAGMA user_version").fetchone()
+            tables = {
+                row["name"]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+        expected = {"schema_migrations", "tasks", "sessions", "messages", "modules", "kv_state"}
+        missing = sorted(expected - tables)
+        return {
+            "ok": len(missing) == 0,
+            "db_path": str(self.path),
+            "journal_mode": str(journal_row[0]).lower() if journal_row else "unknown",
+            "schema_version": int(version_row[0]) if version_row else 0,
+            "tables": sorted(tables),
+            "missing_tables": missing,
+        }
+
+    def counts(self) -> dict[str, int]:
+        """Return lightweight row counts for core entities."""
+        with self._lock, self._connect() as conn:
+            return {
+                "tasks": int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]),
+                "tasks_open": int(
+                    conn.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('open', 'in_progress')").fetchone()[0]
+                ),
+                "sessions": int(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]),
+                "messages": int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]),
+                "modules": int(conn.execute("SELECT COUNT(*) FROM modules").fetchone()[0]),
+                "kv_keys": int(conn.execute("SELECT COUNT(*) FROM kv_state").fetchone()[0]),
+            }
+
+    # ------------------------------------------------------------------
+    # Tasks CRUD
+    # ------------------------------------------------------------------
+    def list_tasks(
+        self,
+        *,
+        status: str | None = None,
+        priority: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        if status is not None and status not in VALID_TASK_STATUSES:
+            raise ValidationError(f"Unsupported task status: {status}")
+        if priority is not None and priority not in VALID_TASK_PRIORITIES:
+            raise ValidationError(f"Unsupported task priority: {priority}")
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if priority is not None:
+            clauses.append("priority = ?")
+            params.append(priority)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM tasks {where} ORDER BY id DESC LIMIT ? OFFSET ?"
+        params.extend([max(1, min(int(limit), 500)), max(0, int(offset))])
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [_row_to_task(row) for row in rows]
+
+    def get_task(self, task_id: int) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
+        return _row_to_task(row) if row is not None else None
+
+    def create_task(
+        self,
+        *,
+        title: str,
+        description: str = "",
+        status: str = "open",
+        priority: str = "normal",
+        assignee: str = "",
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        clean_title = title.strip()
+        if not clean_title:
+            raise ValidationError("Task title must not be empty.")
+        if status not in VALID_TASK_STATUSES:
+            raise ValidationError(f"Unsupported task status: {status}")
+        if priority not in VALID_TASK_PRIORITIES:
+            raise ValidationError(f"Unsupported task priority: {priority}")
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO tasks (
+                    title, description, status, priority, assignee,
+                    tags_json, metadata_json, version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    clean_title,
+                    description,
+                    status,
+                    priority,
+                    assignee.strip(),
+                    json.dumps(list(tags or []), ensure_ascii=False),
+                    json.dumps(dict(metadata or {}), ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (cur.lastrowid,)).fetchone()
+        assert row is not None
+        return _row_to_task(row)
+
+    def update_task(
+        self,
+        task_id: int,
+        *,
+        title: str | None = None,
+        description: str | None = None,
+        status: str | None = None,
+        priority: str | None = None,
+        assignee: str | None = None,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        expected_version: int | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
+            if row is None:
+                return None
+            current_version = int(row["version"])
+            if expected_version is not None and int(expected_version) != current_version:
+                raise TaskConflictError(
+                    f"Task {task_id} version mismatch: expected {expected_version}, actual {current_version}."
+                )
+            next_title = row["title"] if title is None else title.strip()
+            if not next_title:
+                raise ValidationError("Task title must not be empty.")
+            next_status = row["status"] if status is None else status
+            if next_status not in VALID_TASK_STATUSES:
+                raise ValidationError(f"Unsupported task status: {next_status}")
+            next_priority = row["priority"] if priority is None else priority
+            if next_priority not in VALID_TASK_PRIORITIES:
+                raise ValidationError(f"Unsupported task priority: {next_priority}")
+            next_desc = row["description"] if description is None else description
+            next_assignee = row["assignee"] if assignee is None else assignee.strip()
+            next_tags = row["tags_json"] if tags is None else json.dumps(list(tags), ensure_ascii=False)
+            next_meta = row["metadata_json"] if metadata is None else json.dumps(dict(metadata), ensure_ascii=False)
+            now = _utc_now()
+            conn.execute(
+                """
+                UPDATE tasks
+                SET title = ?, description = ?, status = ?, priority = ?, assignee = ?,
+                    tags_json = ?, metadata_json = ?, version = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    next_title,
+                    next_desc,
+                    next_status,
+                    next_priority,
+                    next_assignee,
+                    next_tags,
+                    next_meta,
+                    current_version + 1,
+                    now,
+                    int(task_id),
+                ),
+            )
+            updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
+        assert updated is not None
+        return _row_to_task(updated)
+
+    # ------------------------------------------------------------------
+    # Sessions & Messages
+    # ------------------------------------------------------------------
+    def list_sessions(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        if status is not None and status not in VALID_SESSION_STATUSES:
+            raise ValidationError(f"Unsupported session status: {status}")
+        where = "WHERE s.status = ?" if status is not None else ""
+        params: list[Any] = [status] if status is not None else []
+        params.extend([max(1, min(int(limit), 500)), max(0, int(offset))])
+        sql = f"""
+            SELECT s.*, COUNT(m.id) AS message_count
+            FROM sessions s
+            LEFT JOIN messages m ON m.session_id = s.id
+            {where}
+            GROUP BY s.id
+            ORDER BY s.updated_at DESC
+            LIMIT ? OFFSET ?
+        """
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [_row_to_session(row, message_count=row["message_count"]) for row in rows]
+
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT s.*, COUNT(m.id) AS message_count
+                FROM sessions s
+                LEFT JOIN messages m ON m.session_id = s.id
+                WHERE s.id = ?
+                GROUP BY s.id
+                """,
+                (session_id,),
+            ).fetchone()
+        return _row_to_session(row, message_count=row["message_count"]) if row is not None else None
+
+    def create_session(
+        self,
+        *,
+        session_id: str | None = None,
+        title: str = "",
+        agent_id: str = "assistant",
+        backend: str = "local",
+        model: str = "",
+        mode: str = "safe",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if mode not in VALID_MODES:
+            raise ValidationError(f"Unsupported mode: {mode}")
+        sid = (session_id or f"sess-{uuid.uuid4().hex[:12]}").strip()
+        if not sid:
+            raise ValidationError("Session id must not be empty.")
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            existing = conn.execute("SELECT id FROM sessions WHERE id = ?", (sid,)).fetchone()
+            if existing is not None:
+                raise ValidationError(f"Session already exists: {sid}")
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    id, title, agent_id, backend, model, mode, status,
+                    metadata_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                """,
+                (
+                    sid,
+                    title.strip() or sid,
+                    agent_id.strip() or "assistant",
+                    backend.strip() or "local",
+                    model.strip(),
+                    mode,
+                    json.dumps(dict(metadata or {}), ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+        assert row is not None
+        return _row_to_session(row, message_count=0)
+
+    def ensure_session(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
+        existing = self.get_session(session_id)
+        if existing is not None:
+            return existing
+        return self.create_session(session_id=session_id, **kwargs)
+
+    def append_message(
+        self,
+        session_id: str,
+        *,
+        role: str,
+        content: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if role not in VALID_MESSAGE_ROLES:
+            raise ValidationError(f"Unsupported message role: {role}")
+        if not content.strip():
+            raise ValidationError("Message content must not be empty.")
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            sess = conn.execute("SELECT id FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if sess is None:
+                raise KeyError(f"Unknown session: {session_id}")
+            cur = conn.execute(
+                """
+                INSERT INTO messages (session_id, role, content, metadata_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (session_id, role, content, json.dumps(dict(metadata or {}), ensure_ascii=False), now),
+            )
+            conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+            row = conn.execute("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,)).fetchone()
+        assert row is not None
+        return _row_to_message(row)
+
+    def list_messages(self, session_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM messages WHERE session_id = ? ORDER BY id ASC LIMIT ?",
+                (session_id, max(1, min(int(limit), 1000))),
+            ).fetchall()
+        return [_row_to_message(row) for row in rows]
+
+    # ------------------------------------------------------------------
+    # Modules & KV State
+    # ------------------------------------------------------------------
+    def upsert_module(
+        self,
+        *,
+        module_id: str,
+        kind: str = "adapter",
+        package_name: str = "",
+        version: str = "",
+        enabled: bool = True,
+        status: str = "unavailable",
+        capabilities: list[str] | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO modules (
+                    id, kind, package_name, version, enabled, status,
+                    capabilities_json, detail_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    kind = excluded.kind,
+                    package_name = excluded.package_name,
+                    version = excluded.version,
+                    enabled = excluded.enabled,
+                    status = excluded.status,
+                    capabilities_json = excluded.capabilities_json,
+                    detail_json = excluded.detail_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    module_id,
+                    kind,
+                    package_name,
+                    version,
+                    1 if enabled else 0,
+                    status,
+                    json.dumps(list(capabilities or []), ensure_ascii=False),
+                    json.dumps(dict(detail or {}), ensure_ascii=False),
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM modules WHERE id = ?", (module_id,)).fetchone()
+        assert row is not None
+        return _row_to_module(row)
+
+    def list_modules(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM modules ORDER BY id ASC").fetchall()
+        return [_row_to_module(row) for row in rows]
+
+    def get_kv(self, key: str, default: Any = None) -> Any:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value_json FROM kv_state WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return default
+        return _loads_json(row["value_json"], default)
+
+    def set_kv(self, key: str, value: Any) -> Any:
+        clean_key = key.strip()
+        if not clean_key:
+            raise ValidationError("KV key must not be empty.")
+        now = _utc_now()
+        encoded = json.dumps(value, ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO kv_state (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_key, encoded, now),
+            )
+        return value
+
+    def all_kv(self) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT key, value_json FROM kv_state ORDER BY key ASC").fetchall()
+        return {row["key"]: _loads_json(row["value_json"], None) for row in rows}
