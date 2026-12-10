@@ -123,6 +123,14 @@ Optionally serve a static build from [`201miles-universal-gui`](https://github.c
 mile201 serve --gui-dist /path/to/201miles-universal-gui/dist --auth-token your-local-token
 ```
 
+The source manifest declares `runtime.host`. Start an API-only instance with an explicit workspace database:
+
+```bash
+python -m mile201 serve --db ./workspace/state/mile201.db --control-port 0
+```
+
+Starting this host through the adaptive installer still requires an exact public source binding and a runtime adapter.
+
 ### 2. Compose modular bundles with `201miles-adaptive-installer`
 
 To assemble a reproducible workspace from cryptographic recipes (`SHA-256` pinned, dry-run first, transactionally reversible):

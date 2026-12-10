@@ -1,0 +1,43 @@
+{
+  "schema": "ellmos.module.v2",
+  "id": "mile201",
+  "display_name": "mile201 Runtime Host",
+  "version": "0.1.0",
+  "category": "runtime",
+  "kind": "runtime",
+  "status": "development",
+  "visibility": "public",
+  "description": "Local assistant runtime with workspace state, a CLI and HTTP APIs.",
+  "package": "mile201",
+  "entrypoints": {
+    "cli": "mile201",
+    "service": "mile201 serve"
+  },
+  "provides": ["runtime.host"],
+  "requires": [],
+  "optional": [],
+  "conflicts": [],
+  "surfaces": ["cli", "service"],
+  "docs": {
+    "entry": "README.md",
+    "readme": "README.md",
+    "doc_de": "README_de.md",
+    "skill_entry": "SKILL.md",
+    "languages": ["en", "de"]
+  },
+  "state": {
+    "ownership": "external",
+    "location": "external"
+  },
+  "boundaries": {
+    "network": "listed",
+    "data": "user-local",
+    "platforms": ["windows", "macos", "linux"]
+  },
+  "source_of_truth": {
+    "type": "git-repository",
+    "path": ".",
+    "repository": "https://github.com/open201miles/mile201"
+  },
+  "adapters": []
+}

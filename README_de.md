@@ -123,6 +123,14 @@ Optional lässt sich ein statischer Build aus [`201miles-universal-gui`](https:/
 mile201 serve --gui-dist /pfad/zu/201miles-universal-gui/dist --auth-token lokales-token
 ```
 
+Das Quellmanifest deklariert `runtime.host`. Eine Instanz im API-Modus lässt sich mit einer ausdrücklich angegebenen Arbeitsdatenbank starten:
+
+```bash
+python -m mile201 serve --db ./workspace/state/mile201.db --control-port 0
+```
+
+Für den Start über den adaptiven Installer fehlen noch die Bindung an einen exakten öffentlichen Quellcommit und der Laufzeitadapter.
+
 ### 2. Modulare Bundles über `201miles-adaptive-installer` zusammensetzen
 
 Für eine reproduzierbare, kryptografisch geprüfte Workspace-Installation (`SHA-256`, Dry-Run als Standard, transaktional rückrollbar):
