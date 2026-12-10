@@ -15,7 +15,8 @@ from typing import Any, Sequence
 from mile201.adapters import AdapterRegistry
 from mile201.app import RUNTIME_VERSION, create_app, create_control_app
 from mile201.db import Mile201DB, default_db_path
-from mile201.gui_chat import LOOPBACK_HOSTS, GuiChatConfigError, configured_gui_chat
+from mile201.device_auth import LOOPBACK_HOSTS, PAIRING_TTL, DeviceAuthConfigError, create_pairing_code
+from mile201.gui_chat import GuiChatConfigError, configured_gui_chat
 from mile201.gui_dist import GuiDistError, configured_gui_dist, verify_gui_dist
 
 
@@ -191,15 +192,19 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     db = _resolve_db(args.db, args.workspace)
     adapters = AdapterRegistry()
     try:
+        if args.host not in LOOPBACK_HOSTS:
+            raise DeviceAuthConfigError("The runtime host must bind to an explicit loopback address")
+        device_auth = not args.legacy_local_auth
+        if device_auth and args.auth_token is not None:
+            raise DeviceAuthConfigError("--auth-token requires --legacy-local-auth")
         chat_config = configured_gui_chat(args.gui_chat_base_url, args.gui_chat_model)
-        if chat_config and args.host not in LOOPBACK_HOSTS:
-            raise GuiChatConfigError("GUI chat requires an explicit loopback bind host")
         main_app = create_app(
             db=db,
             gui_dist_dir=args.gui_dist,
             gui_manifest_sha256=args.gui_manifest_sha256,
             gui_chat_config=chat_config,
             auth_token=args.auth_token,
+            device_auth=device_auth,
             adapters=adapters,
             include_control_routes=True,
         )
@@ -209,13 +214,16 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     except GuiChatConfigError as exc:
         print(f"mile201 serve: GUI chat configuration rejected ({exc})", file=sys.stderr)
         return 1
+    except DeviceAuthConfigError as exc:
+        print(f"mile201 serve: authentication configuration rejected ({exc})", file=sys.stderr)
+        return 1
 
-    settings = dict(host=args.host, log_level=args.log_level, workers=1)
+    settings = dict(host=args.host, log_level=args.log_level, workers=1, proxy_headers=False, access_log=False)
     if not args.control_port or args.control_port == args.port:
         uvicorn.run(main_app, port=args.port, **settings)
         return 0
 
-    control_app = create_control_app(db=db, auth_token=args.auth_token, adapters=adapters)
+    control_app = create_control_app(db=db, auth_token=args.auth_token, device_auth=device_auth, adapters=adapters)
     main_server = uvicorn.Server(uvicorn.Config(main_app, port=args.port, **settings))
     control_ready = threading.Event()
     stopping = threading.Event()
@@ -256,6 +264,38 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         print(f"mile201 serve: control listener stopped on {args.host}:{args.control_port}", file=sys.stderr)
         return 1
     return 0 if main_server.started else 1
+
+
+def _cmd_devices(args: argparse.Namespace) -> int:
+    if args.device_command == "pair" and not sys.stdout.isatty():
+        print("mile201 devices pair: run this command in an interactive terminal", file=sys.stderr)
+        return 1
+    if args.db:
+        db = Mile201DB(db_path=args.db)
+    elif args.workspace:
+        db = Mile201DB(db_path=Path(args.workspace).expanduser() / "state" / "mile201.db")
+    else:
+        db = _resolve_db(None, None)
+    if not db.path.is_file():
+        print("mile201 devices: start the runtime or initialize its workspace database first", file=sys.stderr)
+        return 1
+    try:
+        db.init()
+        if args.device_command == "pair":
+            code = create_pairing_code(db)
+            print(f"One-time device code (valid for {PAIRING_TTL // 60} minutes): {code}")
+            print("Enter this code on the running host's /token-dashboard page.")
+        elif args.device_command == "list":
+            print(json.dumps({"devices": db.list_devices()}, ensure_ascii=False))
+        elif not db.revoke_device(args.device_id):
+            print("mile201 devices revoke: active device not found", file=sys.stderr)
+            return 1
+        else:
+            print("Device revoked.")
+    except (sqlite3.Error, OSError):
+        print("mile201 devices: workspace database unavailable", file=sys.stderr)
+        return 1
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -299,9 +339,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--gui-dist", default=None, help="Serve an optional official GUI dist after verification")
     p_serve.add_argument("--gui-chat-base-url", help="Local model API /v1 URL (or MILE201_GUI_CHAT_BASE_URL)")
     p_serve.add_argument("--gui-chat-model", help="Explicit model for local GUI chat (or MILE201_GUI_CHAT_MODEL)")
-    p_serve.add_argument("--auth-token", default=None, help="Optional Bearer token for write endpoints")
+    p_serve.add_argument("--legacy-local-auth", action="store_true", help="Use a shared Bearer token for API-only clients")
+    p_serve.add_argument("--auth-token", default=None, help="Legacy local token (prefer MILE201_AUTH_TOKEN)")
     p_serve.add_argument("--log-level", default="info", help="Uvicorn log level")
     p_serve.set_defaults(func=_cmd_serve)
+
+    p_devices = sub.add_parser("devices", help="Authorize and revoke devices in the local workspace")
+    device_commands = p_devices.add_subparsers(dest="device_command", required=True)
+    for action, help_text in (
+        ("pair", "Generate a one-time registration code on the local terminal"),
+        ("list", "List device identities and revocation state"),
+        ("revoke", "Revoke a device by ID"),
+    ):
+        command = device_commands.add_parser(action, help=help_text)
+        command.add_argument("--workspace", default=None, help="Workspace directory")
+        command.add_argument("--db", default=None, help="Explicit path to mile201.db")
+        if action == "revoke":
+            command.add_argument("device_id")
+        command.set_defaults(func=_cmd_devices)
 
     for command in (p_doctor, p_serve):
         command.add_argument(

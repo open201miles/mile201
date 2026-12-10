@@ -14,19 +14,34 @@ from fastapi.testclient import TestClient
 from mile201.adapters import AdapterRegistry
 from mile201.app import create_app, create_control_app
 from mile201.db import Mile201DB
+from mile201.device_auth import create_pairing_code
 from mile201.gui_dist import GuiDistError
+
+
+def local_client(app):
+    return TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))
+
+
+def device_headers(client):
+    response = client.post(
+        "/api/device-auth/enroll",
+        headers={"Origin": str(client.base_url).rstrip("/")},
+        json={"code": create_pairing_code(client.app.state.db), "label": "Fixture device"},
+    )
+    assert response.status_code == 201
+    return {"Authorization": f"Bearer {response.json()['token']}"}
 
 
 def test_core_endpoints_crud_and_sessions(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "mile201.db")
-    client = TestClient(app)
+    client = local_client(app)
+    client.headers.update(device_headers(client))
 
     health = client.get("/health")
     assert health.status_code == 200
     h_data = health.json()
     assert h_data["status"] == "ok"
-    assert h_data["db_ok"] is True
-    assert h_data["journal_mode"] == "wal"
+    assert h_data == {"status": "ok", "service": "mile201"}
 
     status_resp = client.get("/api/status")
     assert status_resp.status_code == 200
@@ -113,8 +128,11 @@ def test_control_router_and_tray_compatibility(tmp_path: Path) -> None:
     main_app = create_app(db=db, adapters=adapters)
     ctrl_app = create_control_app(db=db, adapters=adapters)
 
-    main_client = TestClient(main_app)
-    ctrl_client = TestClient(ctrl_app)
+    main_client = local_client(main_app)
+    ctrl_client = local_client(ctrl_app)
+    headers = device_headers(main_client)
+    main_client.headers.update(headers)
+    ctrl_client.headers.update(headers)
 
     assert ctrl_client.post("/api/mode", json={"mode": "full"}).json()["mode"] == "full"
     assert ctrl_client.post("/api/think", json={"think": False}).json()["think"] is False
@@ -179,7 +197,7 @@ def test_static_gui_serving_and_path_traversal_guard(tmp_path: Path, release_dis
     secret_file.write_text("do-not-expose", encoding="utf-8")
 
     app = create_app(db_path=tmp_path / "mile201.db", gui_dist_dir=release_dist)
-    client = TestClient(app)
+    client = local_client(app)
 
     root = client.get("/")
     assert root.status_code == 200
@@ -189,7 +207,8 @@ def test_static_gui_serving_and_path_traversal_guard(tmp_path: Path, release_dis
     assert sub.status_code == 200
     assert "Tasks Page" in sub.text
 
-    caps = client.get("/api/gui/capabilities").json()
+    assert client.get("/api/gui/capabilities").status_code == 401
+    caps = client.get("/api/gui/capabilities", headers=device_headers(client)).json()
     assert caps["gui"]["status"] == "installed"
     assert caps["gui"]["files_verified"] == 2
     assert caps["gui"]["integrity_verified"] is True
@@ -238,7 +257,7 @@ def test_configured_gui_must_pass_manifest_verification(
 
 def test_gui_serves_only_startup_verified_bytes(tmp_path: Path, release_dist: Path) -> None:
     app = create_app(db_path=tmp_path / "mile201.db", gui_dist_dir=release_dist)
-    client = TestClient(app)
+    client = local_client(app)
     old_index = client.get("/").content
     old_task = client.get("/tasks").content
     old_manifest = client.get("/dist-manifest.json").content
@@ -259,13 +278,14 @@ def test_gui_accepts_external_manifest_pin_from_environment(
     manifest = release_dist / "dist-manifest.json"
     monkeypatch.setenv("MILE201_GUI_DIST", str(release_dist))
     monkeypatch.setenv("MILE201_GUI_MANIFEST_SHA256", sha256(manifest.read_bytes()).hexdigest().upper())
-    with TestClient(create_app(db_path=tmp_path / "mile201.db")) as client:
+    with local_client(create_app(db_path=tmp_path / "mile201.db")) as client:
         assert client.get("/").status_code == 200
-        caps = client.get("/api/gui/capabilities").json()
+        headers = device_headers(client)
+        caps = client.get("/api/gui/capabilities", headers=headers).json()
         assert caps["gui"]["integrity_verified"] is True
         assert caps["gui"]["release_pin_verified"] is True
         assert caps["kit"]["release_pin_verified"] is True
-        assert client.get("/api/status").json()["gui"]["release_pin_verified"] is True
+        assert client.get("/api/status", headers=headers).json()["gui"]["release_pin_verified"] is True
 
 
 def test_gui_pin_rejects_replaced_manifest_even_if_assets_match(
@@ -306,11 +326,11 @@ def test_gui_rejects_linked_asset_even_when_target_bytes_match(tmp_path: Path, r
 
 
 def test_bearer_auth_protects_mutations(tmp_path: Path) -> None:
-    app = create_app(db_path=tmp_path / "mile201.db", auth_token="secret-token-201")
-    client = TestClient(app)
+    app = create_app(db_path=tmp_path / "mile201.db", auth_token="secret-token-201", device_auth=False)
+    client = local_client(app)
 
     assert client.get("/health").status_code == 200
-    assert client.get("/api/tasks").status_code == 200
+    assert client.get("/api/tasks").status_code == 401
     assert client.post("/api/tasks", json={"title": "Blocked"}).status_code == 401
     assert client.post(
         "/api/tasks",

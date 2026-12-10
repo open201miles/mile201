@@ -6,10 +6,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from fastapi.testclient import TestClient
+from test_app import local_client
 
 from mile201.adapters import AdapterRegistry
 from mile201.app import create_app
 from mile201.cli import main
+from mile201.db import SCHEMA_VERSION
 from mile201.gui_chat import GuiChatConfig
 
 TOKEN = "gui-chat-test-token-with-at-least-32-characters"
@@ -76,7 +78,7 @@ def test_native_gui_chat_persists_only_model_turns_and_separates_ids(tmp_path, m
         monkeypatch.setenv("MILE201_GUI_CHAT_MODEL", config.model)
         monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
         monkeypatch.setenv("NO_PROXY", "")
-        with TestClient(create_app(workspace=tmp_path), client=("127.0.0.1", 50000)) as client:
+        with local_client(create_app(workspace=tmp_path, device_auth=False)) as client:
             assert calls == []
             assert client.get(READY, params={"chat_id": CHAT_ID}).status_code == 401
             assert client.post(CHAT, json={"chat_id": CHAT_ID, "prompt": "first"}).status_code == 401
@@ -100,16 +102,16 @@ def test_native_gui_chat_persists_only_model_turns_and_separates_ids(tmp_path, m
                 result = send(client, prompt=prompt)
                 assert result.status_code == 502
                 assert "answer" not in result.json()
-            assert client.get("/api/history", params={"chat_id": CHAT_ID}).json()["messages"] == []
+            assert client.get("/api/history", params={"chat_id": CHAT_ID}, headers=AUTH).json()["messages"] == []
 
-        with TestClient(create_app(workspace=tmp_path), client=("127.0.0.1", 50000)) as client:
+        with local_client(create_app(workspace=tmp_path, device_auth=False)) as client:
             assert send(client, prompt="follow-up").json()["answer"] == "model reply to follow-up"
             assert [msg["content"] for msg in calls[-1][2]["messages"][1:]] == [
                 "first", "model reply to first", "follow-up",
             ]
             assert calls[-1][2]["model"] == "test-model"
 
-        with TestClient(create_app(workspace=tmp_path, auth_token="rotated-" + TOKEN), client=("127.0.0.1", 50000)) as client:
+        with local_client(create_app(workspace=tmp_path, auth_token="rotated-" + TOKEN, device_auth=False)) as client:
             count = len(calls)
             assert client.get(
                 READY, params={"chat_id": CHAT_ID}, headers={"Authorization": "Bearer rotated-" + TOKEN},
@@ -123,8 +125,10 @@ def test_chat_readiness_and_send_report_unconfigured_or_missing_adapter(tmp_path
     registry = AdapterRegistry(specs=())
     with local_provider() as (config, calls):
         for configured, reason in ((None, "gui_chat_provider_not_configured"), (config, "gui_chat_library_unavailable")):
-            app = create_app(workspace=tmp_path, auth_token=TOKEN, gui_chat_config=configured, adapters=registry)
-            with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            app = create_app(
+                workspace=tmp_path, auth_token=TOKEN, gui_chat_config=configured, adapters=registry, device_auth=False,
+            )
+            with local_client(app) as client:
                 state = client.get(READY, params={"chat_id": CHAT_ID}, headers=AUTH).json()
                 assert state["readiness_state"] == "unavailable"
                 assert state["reason_code"] == reason
@@ -146,10 +150,12 @@ def test_gui_chat_migrates_existing_db_and_rejects_concurrent_commit(tmp_path):
     db.append_message("original", role="user", content="Original history")
     with sqlite3.connect(path) as conn:
         conn.execute("DROP TABLE gui_chat_turns")
-        conn.execute("DELETE FROM schema_migrations WHERE version=2")
+        conn.execute("DROP TABLE device_credentials")
+        conn.execute("DROP TABLE device_pairings")
+        conn.execute("DELETE FROM schema_migrations WHERE version>1")
         conn.execute("PRAGMA user_version=1")
     db = create_app(db_path=path).state.db
-    assert db.health_check()["schema_version"] == 2
+    assert db.health_check()["schema_version"] == SCHEMA_VERSION
     assert db.list_messages("original")[0]["content"] == "Original history"
     assert db.save_gui_chat_turn(CHAT_ID, 1, "configured", "one", "reply")
     assert not db.save_gui_chat_turn(CHAT_ID, 1, "different", "second", "should not commit")

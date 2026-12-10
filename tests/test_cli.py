@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 import uvicorn
-from fastapi.testclient import TestClient
+from test_app import device_headers, local_client
 
 from mile201.cli import main
 from mile201.gui_dist import DIST_SCHEMA
@@ -88,9 +88,9 @@ def test_cli_api_only_mode_needs_no_gui_dist(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setattr(uvicorn, "run", observe_app)
     assert main(["serve", "--workspace", str(tmp_path), "--control-port", "0"]) == 0
     assert len(served) == 1
-    client = TestClient(served[0])
+    client = local_client(served[0])
     assert client.get("/health").status_code == 200
-    state = client.get("/api/gui/capabilities").json()
+    state = client.get("/api/gui/capabilities", headers=device_headers(client)).json()
     assert state["gui"]["status"] == "unavailable"
     assert state["gui"]["integrity_verified"] is False
     assert state["kit"]["served"] is False
@@ -127,10 +127,13 @@ def test_cli_manifest_pin_applies_to_doctor_and_serve(
     result = json.loads(capsys.readouterr().out)
     gui = next(check for check in result["checks"] if check["name"] == "gui_dist")
     assert gui["release_pin_verified"] is True
+    assert main(["serve", *common, *pin_flag, "--control-port", "0", "--legacy-local-auth",
+                 "--auth-token", "legacy-only"]) == 1
+    assert not started
     assert main(["serve", *common, *pin_flag, "--control-port", "0"]) == 0
-    with TestClient(started[0]) as client:
+    with local_client(started[0]) as client:
         assert client.get("/").content == page
-        assert client.get("/api/gui/capabilities").json()["gui"]["release_pin_verified"] is True
+        assert client.get("/api/gui/capabilities", headers=device_headers(client)).json()["gui"]["release_pin_verified"] is True
 
 
 def test_cli_pin_without_dist_is_rejected_before_start(

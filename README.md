@@ -117,11 +117,20 @@ mile201 status --json
 mile201 serve --host 127.0.0.1 --port 8000 --control-port 8081
 ```
 
-Optionally serve a static build from [`201miles-universal-gui`](https://github.com/open201miles/201miles-universal-gui) and protect mutations with a local Bearer token. Shared GUI and tray integration require separate verification.
+Optionally mount a verified static build from [`201miles-universal-gui`](https://github.com/open201miles/201miles-universal-gui) and pair a browser from the same workspace:
 
 ```bash
-mile201 serve --gui-dist /path/to/201miles-universal-gui/dist --auth-token your-local-token
+mile201 serve --workspace /path/to/workspace --gui-dist /path/to/201miles-universal-gui/dist
+# In a second local terminal:
+mile201 devices pair --workspace /path/to/workspace
 ```
+
+Open `http://127.0.0.1:8000/token-dashboard` and enter the one-time code within ten minutes.
+The host starts before any device is paired. Its minimal `/health` check is available without
+a device credential. The same credential authorizes protected endpoints on the main
+and Control ports. Use `mile201 devices list --workspace /path/to/workspace` to identify a
+device and `mile201 devices revoke DEVICE_ID --workspace /path/to/workspace` to revoke it.
+The dashboard also lets the current browser revoke its own credential.
 
 The source manifest declares `runtime.host`. Start an API-only instance with an explicit workspace database:
 
@@ -154,9 +163,8 @@ python tools/ocean_dev.py --rollback <workspace>/ocean-dev.activation-log.json
 
 ## Local shared GUI chat
 
-Install the `201miles-chat` library in the runtime's Python environment. Set
-`MILE201_AUTH_TOKEN` to a locally provisioned random token of at least 32
-characters, then start the host with an explicitly selected local model:
+Install the `201miles-chat` library in the runtime's Python environment and
+start the host with an explicitly selected local model:
 
 ```bash
 mile201 serve --gui-dist /path/to/verified/dist --control-port 0 \
@@ -165,14 +173,16 @@ mile201 serve --gui-dist /path/to/verified/dist --control-port 0 \
 
 The model must expose an OpenAI-compatible API on the configured loopback
 address. The GUI sends to `POST /api/chat-control/chat` and checks
-`GET /api/chat-control/readiness`. Both require the local Bearer token. The
-shared GUI forwards an already provisioned credential via its `device-fetch.js`
-helper. This setup is for local integration. Device enrollment, per-device
-revocation and the GUI transcript browser still require their own integration.
-Completed turns are stored in the workspace database and reused when the
-authenticated client submits the same conversation ID. Changing the token,
-provider address or model requires a new chat. The existing `/api/chat` API
-remains available to tray clients.
+`GET /api/chat-control/readiness`. The shared GUI forwards the paired browser's
+credential via its `device-fetch.js` helper. Completed turns are stored by
+device and conversation ID in the workspace database. Re-pairing the browser
+creates a new device identity. Changing the provider address or model requires
+a new chat. The transcript browser requires a separate integration.
+
+Existing API-only clients can use an explicitly enabled
+`mile201 serve --legacy-local-auth` instance with `MILE201_AUTH_TOKEN`.
+This mode requires the shared Bearer on reads and writes and starts only
+without a GUI distribution.
 
 ## HTTP & Control APIs
 

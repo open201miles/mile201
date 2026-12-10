@@ -18,8 +18,8 @@ from starlette.concurrency import run_in_threadpool
 
 from mile201.adapters import AdapterRegistry
 from mile201.db import Mile201DB
+from mile201.device_auth import LOOPBACK_HOSTS, device_session_id, request_device_id
 
-LOOPBACK_HOSTS = ("127.0.0.1", "::1")
 SLOT = "buddha_chat"  # Default slot in the shared GUI's chat page.
 CHAT_ID_PATTERN = re.compile(r"slot:([A-Za-z0-9_-]{1,80}):[a-f0-9]{32}")
 MAX_PROMPT_CHARS = 16_000
@@ -135,34 +135,39 @@ def build_gui_chat_router(
     *,
     auth_token: str | None,
     require_bearer: Callable[[Request], None],
+    device_auth: bool,
 ) -> tuple[APIRouter, str | None]:
     token = (auth_token or "").strip()
     chat_module = adapters.get_loaded_module("201miles-chat") if config else None
     if not config:
         unavailable = "gui_chat_provider_not_configured"
-    elif len(token) < 32:
+    elif not device_auth and len(token) < 32:
         unavailable = "gui_chat_local_auth_not_configured"
     elif not all(callable(getattr(chat_module, name, None)) for name in ("ChatRuntime", "SQLiteChatStore")):
         unavailable = "gui_chat_library_unavailable"
     else:
         unavailable = None
     provider = LoopbackModel(config) if config and unavailable is None else None
-    binding = hashlib.sha256(json.dumps(
-        [token, config.base_url, config.model, SLOT] if config else [], separators=(",", ":"),
-    ).encode()).hexdigest()
+
+    def binding_for(request: Request) -> str:
+        identity = request_device_id(request) if device_auth else token
+        values = [identity, config.base_url, config.model, SLOT] if config else []
+        return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
 
     def require_local_gui_chat_access(request: Request) -> None:
-        # This is the explicitly local gate for both routes. A device verifier must
-        # authorize and bind its own principal before these routes can leave loopback.
         if request.client is None or request.client.host not in LOOPBACK_HOSTS:
             raise HTTPException(403, "gui_chat_loopback_only")
+        if device_auth:
+            if request_device_id(request) is None:
+                raise HTTPException(401, "device_credential_required")
+            return
         if len(token) < 32:
             raise HTTPException(503, "gui_chat_local_auth_not_configured")
         require_bearer(request)
 
     router = APIRouter(prefix="/api/chat-control", dependencies=[Depends(require_local_gui_chat_access)])
 
-    def read_history(chat_id: str) -> list[sqlite3.Row]:
+    def read_history(chat_id: str, binding: str) -> list[sqlite3.Row]:
         try:
             turns = db.read_gui_chat_turns(chat_id, limit=HISTORY_TURNS)
         except sqlite3.Error as exc:
@@ -182,7 +187,7 @@ def build_gui_chat_router(
             raise HTTPException(422, "gui_chat_invalid_readiness_parameters")
         _validate_chat_id(chat_id, agent_id)
         if provider is not None:
-            await run_in_threadpool(read_history, chat_id)
+            await run_in_threadpool(read_history, device_session_id(request, chat_id), binding_for(request))
         ready = provider is not None and await provider.probe()
         return {
             "ok": ready,
@@ -193,7 +198,7 @@ def build_gui_chat_router(
         }
 
     @router.post("/chat")
-    async def chat(body: GuiChatRequest) -> dict[str, Any]:
+    async def chat(request: Request, body: GuiChatRequest) -> dict[str, Any]:
         _validate_chat_id(body.chat_id, body.agent_id)
         if "agent_id" in body.model_fields_set and body.agent_id is None:
             raise HTTPException(422, "gui_chat_agent_profile_not_supported")
@@ -202,7 +207,9 @@ def build_gui_chat_router(
         if provider is None:
             raise HTTPException(503, unavailable)
 
-        turns = await run_in_threadpool(read_history, body.chat_id)
+        stored_id = device_session_id(request, body.chat_id)
+        binding = binding_for(request)
+        turns = await run_in_threadpool(read_history, stored_id, binding)
         history = [
             {"role": role, "content": turn[column]}
             for turn in turns
@@ -219,7 +226,7 @@ def build_gui_chat_router(
 
         sequence = turns[-1]["sequence"] + 1 if turns else 1
         try:
-            saved = await run_in_threadpool(db.save_gui_chat_turn, body.chat_id, sequence, binding, body.prompt, result.answer)
+            saved = await run_in_threadpool(db.save_gui_chat_turn, stored_id, sequence, binding, body.prompt, result.answer)
         except sqlite3.Error as exc:
             raise HTTPException(503, "gui_chat_store_unavailable") from exc
         if not saved:
