@@ -173,7 +173,7 @@ def _gui_dist_info(dist: VerifiedGuiDist | None) -> dict[str, Any]:
         "files_verified": len(dist.files) if dist is not None else 0,
         "source_commit": dist.source_commit if dist is not None else None,
         "integrity_verified": dist is not None,
-        "release_pin_verified": None,
+        "release_pin_verified": dist.release_pin_verified if dist is not None else None,
     }
 
 
@@ -471,6 +471,7 @@ def create_app(
     db_path: Path | str | None = None,
     workspace: Path | None = None,
     gui_dist_dir: Path | str | None = None,
+    gui_manifest_sha256: str | None = None,
     auth_token: str | None = None,
     adapters: AdapterRegistry | None = None,
     include_control_routes: bool = True,
@@ -478,7 +479,7 @@ def create_app(
 ) -> FastAPI:
     """Create the main FastAPI runtime host application (:8000)."""
     dist_path = configured_gui_dist(gui_dist_dir)
-    dist = verify_gui_dist(dist_path) if dist_path is not None else None
+    dist = verify_gui_dist(dist_path, expected_manifest_sha256=gui_manifest_sha256)
     store = db or Mile201DB(db_path=db_path, workspace=workspace)
     store.init()
     registry = adapters or AdapterRegistry()

@@ -38,6 +38,7 @@ class VerifiedGuiDist:
     source_commit: str
     files: Mapping[str, bytes]
     manifest: bytes
+    release_pin_verified: bool | None
 
 
 def configured_gui_dist(value: Path | str | None) -> Path | None:
@@ -112,8 +113,22 @@ def _read_bounded(path: Path, limit: int) -> bytes:
     return data
 
 
-def verify_gui_dist(root: Path) -> VerifiedGuiDist:
-    """Compare every asset to the official manifest, without attesting its release origin."""
+def verify_gui_dist(
+    root: Path | None, *, expected_manifest_sha256: str | None = None,
+) -> VerifiedGuiDist | None:
+    """Compare the manifest to an optional independent pin, then verify every asset."""
+    expected = expected_manifest_sha256
+    if expected is None:
+        expected = os.environ.get("MILE201_GUI_MANIFEST_SHA256")
+    if expected is not None:
+        if not isinstance(expected, str) or not HEX_64.fullmatch(expected.lower()):
+            raise GuiDistError("gui_dist_manifest_pin_invalid")
+        expected = expected.lower()
+    if root is None:
+        if expected is not None:
+            raise GuiDistError("gui_dist_manifest_pin_without_dist")
+        return None
+
     try:
         if not stat.S_ISDIR(_regular_mode(root)):
             raise GuiDistError("gui_dist_path_invalid")
@@ -121,6 +136,8 @@ def verify_gui_dist(root: Path) -> VerifiedGuiDist:
         if not manifest_path.exists():
             raise GuiDistError("gui_dist_manifest_missing")
         manifest_bytes = _read_bounded(manifest_path, MAX_MANIFEST_BYTES)
+        if expected is not None and sha256(manifest_bytes).hexdigest() != expected:
+            raise GuiDistError("gui_dist_manifest_pin_mismatch")
         try:
             manifest = json.loads(manifest_bytes.decode("utf-8"), object_pairs_hook=_unique_json_object)
         except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
@@ -153,4 +170,4 @@ def verify_gui_dist(root: Path) -> VerifiedGuiDist:
             remaining -= len(data)
     except OSError as exc:
         raise GuiDistError("gui_dist_unreadable") from exc
-    return VerifiedGuiDist(commit, MappingProxyType(files), manifest_bytes)
+    return VerifiedGuiDist(commit, MappingProxyType(files), manifest_bytes, True if expected is not None else None)

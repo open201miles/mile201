@@ -253,6 +253,45 @@ def test_gui_serves_only_startup_verified_bytes(tmp_path: Path, release_dist: Pa
     assert client.get("/undeclared.js").status_code == 404
 
 
+def test_gui_accepts_external_manifest_pin_from_environment(
+    tmp_path: Path, release_dist: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = release_dist / "dist-manifest.json"
+    monkeypatch.setenv("MILE201_GUI_DIST", str(release_dist))
+    monkeypatch.setenv("MILE201_GUI_MANIFEST_SHA256", sha256(manifest.read_bytes()).hexdigest().upper())
+    with TestClient(create_app(db_path=tmp_path / "mile201.db")) as client:
+        assert client.get("/").status_code == 200
+        caps = client.get("/api/gui/capabilities").json()
+        assert caps["gui"]["integrity_verified"] is True
+        assert caps["gui"]["release_pin_verified"] is True
+        assert caps["kit"]["release_pin_verified"] is True
+        assert client.get("/api/status").json()["gui"]["release_pin_verified"] is True
+
+
+def test_gui_pin_rejects_replaced_manifest_even_if_assets_match(
+    tmp_path: Path, release_dist: Path,
+) -> None:
+    manifest = release_dist / "dist-manifest.json"
+    expected = sha256(manifest.read_bytes()).hexdigest()
+    modified = b"edited payload"
+    record = json.loads(manifest.read_bytes())
+    record["files"]["index.html"] = sha256(modified).hexdigest()
+    (release_dist / "index.html").write_bytes(modified)
+    manifest.write_text(json.dumps(record), encoding="utf-8")
+    db_file = tmp_path / "mile201.db"
+    with pytest.raises(GuiDistError, match="gui_dist_manifest_pin_mismatch"):
+        create_app(db_path=db_file, gui_dist_dir=release_dist, gui_manifest_sha256=expected)
+    assert not db_file.exists()
+
+
+@pytest.mark.parametrize("invalid", ["", "a" * 63, "g" * 64, "sha256:" + "a" * 64])
+def test_gui_rejects_malformed_pin(tmp_path: Path, release_dist: Path, invalid: str) -> None:
+    db_file = tmp_path / "mile201.db"
+    with pytest.raises(GuiDistError, match="gui_dist_manifest_pin_invalid"):
+        create_app(db_path=db_file, gui_dist_dir=release_dist, gui_manifest_sha256=invalid)
+    assert not db_file.exists()
+
+
 def test_gui_rejects_linked_asset_even_when_target_bytes_match(tmp_path: Path, release_dist: Path) -> None:
     index = release_dist / "index.html"
     outside = tmp_path / "outside.html"

@@ -7,6 +7,7 @@ import os
 import socket
 import subprocess
 import sys
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ import uvicorn
 from fastapi.testclient import TestClient
 
 from mile201.cli import main
+from mile201.gui_dist import DIST_SCHEMA
 
 
 def test_cli_init_status_and_doctor_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -77,6 +79,7 @@ def test_cli_refuses_configured_unverified_gui_before_serving(
 
 def test_cli_api_only_mode_needs_no_gui_dist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MILE201_GUI_DIST", raising=False)
+    monkeypatch.delenv("MILE201_GUI_MANIFEST_SHA256", raising=False)
     served = []
 
     def observe_app(app, **kwargs):
@@ -91,6 +94,59 @@ def test_cli_api_only_mode_needs_no_gui_dist(tmp_path: Path, monkeypatch: pytest
     assert state["gui"]["status"] == "unavailable"
     assert state["gui"]["integrity_verified"] is False
     assert state["kit"]["served"] is False
+
+
+def test_cli_manifest_pin_applies_to_doctor_and_serve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    page = b"<html>verified</html>"
+    (dist / "index.html").write_bytes(page)
+    manifest = json.dumps({
+        "schema": DIST_SCHEMA,
+        "source_commit": "a" * 40,
+        "files": {"index.html": sha256(page).hexdigest()},
+    }).encode("utf-8")
+    (dist / "dist-manifest.json").write_bytes(manifest)
+    monkeypatch.setenv("MILE201_GUI_MANIFEST_SHA256", "0" * 64)
+    db_file = tmp_path / "state" / "mile201.db"
+    common = ["--db", str(db_file), "--gui-dist", str(dist)]
+    pin_flag = ["--gui-manifest-sha256", sha256(manifest).hexdigest()]
+    started = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: started.append(app))
+
+    assert main(["doctor", *common, "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert any(check["detail"] == "gui_dist_manifest_pin_mismatch" for check in result["checks"])
+    assert main(["serve", *common, "--control-port", "0"]) == 1
+    assert not started
+    assert not db_file.parent.exists()
+
+    assert main(["doctor", *common, *pin_flag, "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    gui = next(check for check in result["checks"] if check["name"] == "gui_dist")
+    assert gui["release_pin_verified"] is True
+    assert main(["serve", *common, *pin_flag, "--control-port", "0"]) == 0
+    with TestClient(started[0]) as client:
+        assert client.get("/").content == page
+        assert client.get("/api/gui/capabilities").json()["gui"]["release_pin_verified"] is True
+
+
+def test_cli_pin_without_dist_is_rejected_before_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("MILE201_GUI_DIST", raising=False)
+    db_file = tmp_path / "mile201.db"
+
+    def reject_start(*args, **kwargs):
+        pytest.fail("A missing GUI distribution must block either listener")
+
+    monkeypatch.setattr(uvicorn, "run", reject_start)
+    monkeypatch.setattr(uvicorn, "Server", reject_start)
+    assert main(["serve", "--db", str(db_file), "--gui-manifest-sha256", "a" * 64]) == 1
+    assert "gui_dist_manifest_pin_without_dist" in capsys.readouterr().err
+    assert not db_file.exists()
 
 
 def test_python_module_entrypoint_version() -> None:

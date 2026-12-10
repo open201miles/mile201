@@ -88,19 +88,22 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def _check_gui_dist(gui_dist: str | None) -> dict[str, Any]:
-    dist_path = configured_gui_dist(gui_dist)
-    if dist_path is None:
-        return {"ok": True, "detail": "optional static GUI dist not configured", "integrity_verified": False}
+def _check_gui_dist(gui_dist: str | None, manifest_sha256: str | None) -> dict[str, Any]:
     try:
-        dist = verify_gui_dist(dist_path)
+        dist = verify_gui_dist(configured_gui_dist(gui_dist), expected_manifest_sha256=manifest_sha256)
     except GuiDistError as exc:
         return {"ok": False, "detail": str(exc), "integrity_verified": False}
+    if dist is None:
+        return {"ok": True, "detail": "optional static GUI dist not configured", "integrity_verified": False}
     return {
         "ok": True,
-        "detail": "configured GUI dist matches its manifest; installer pin not checked",
+        "detail": (
+            "configured GUI dist matches the supplied manifest pin"
+            if dist.release_pin_verified
+            else "configured GUI dist matches its manifest; no independent pin configured"
+        ),
         "integrity_verified": True,
-        "release_pin_verified": None,
+        "release_pin_verified": dist.release_pin_verified,
         "files_verified": len(dist.files),
         "source_commit": dist.source_commit,
     }
@@ -108,7 +111,8 @@ def _check_gui_dist(gui_dist: str | None) -> dict[str, Any]:
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
     db = _resolve_db(args.db, args.workspace)
-    checks: list[dict[str, Any]] = []
+    gui_check = _check_gui_dist(args.gui_dist, args.gui_manifest_sha256)
+    checks: list[dict[str, Any]] = [{"name": "gui_dist", **gui_check}]
 
     py_ok = sys.version_info >= (3, 10)
     checks.append({
@@ -133,34 +137,32 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         web_detail = f"import error: {exc}"
     checks.append({"name": "web_stack", "ok": web_ok, "detail": web_detail})
 
-    db_parent_writable = False
-    try:
-        db.path.parent.mkdir(parents=True, exist_ok=True)
-        probe_file = db.path.parent / ".mile201_write_probe"
-        probe_file.write_text("ok", encoding="utf-8")
-        probe_file.unlink()
-        db_parent_writable = True
-        db_dir_detail = f"writable ({db.path.parent})"
-    except OSError as exc:
-        db_dir_detail = f"not writable ({exc})"
-    checks.append({"name": "state_directory", "ok": db_parent_writable, "detail": db_dir_detail})
+    if gui_check["ok"]:
+        db_parent_writable = False
+        try:
+            db.path.parent.mkdir(parents=True, exist_ok=True)
+            probe_file = db.path.parent / ".mile201_write_probe"
+            probe_file.write_text("ok", encoding="utf-8")
+            probe_file.unlink()
+            db_parent_writable = True
+            db_dir_detail = f"writable ({db.path.parent})"
+        except OSError as exc:
+            db_dir_detail = f"not writable ({exc})"
+        checks.append({"name": "state_directory", "ok": db_parent_writable, "detail": db_dir_detail})
 
-    if db.path.exists():
-        db_health = db.health_check()
-        checks.append({
-            "name": "database",
-            "ok": bool(db_health["ok"]),
-            "detail": f"schema v{db_health['schema_version']}, journal={db_health['journal_mode']}",
-        })
-    else:
-        checks.append({
-            "name": "database",
-            "ok": True,
-            "detail": "uninitialized (will be created on 'mile201 init' or 'serve')",
-        })
-
-    gui_check = _check_gui_dist(args.gui_dist)
-    checks.append({"name": "gui_dist", **gui_check})
+        if db.path.exists():
+            db_health = db.health_check()
+            checks.append({
+                "name": "database",
+                "ok": bool(db_health["ok"]),
+                "detail": f"schema v{db_health['schema_version']}, journal={db_health['journal_mode']}",
+            })
+        else:
+            checks.append({
+                "name": "database",
+                "ok": True,
+                "detail": "uninitialized (will be created on 'mile201 init' or 'serve')",
+            })
 
     adapters = [item.to_dict() for item in AdapterRegistry().probe_all()]
     healthy = all(item["ok"] for item in checks)
@@ -191,6 +193,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         main_app = create_app(
             db=db,
             gui_dist_dir=args.gui_dist,
+            gui_manifest_sha256=args.gui_manifest_sha256,
             auth_token=args.auth_token,
             adapters=adapters,
             include_control_routes=True,
@@ -289,6 +292,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--auth-token", default=None, help="Optional Bearer token for write endpoints")
     p_serve.add_argument("--log-level", default="info", help="Uvicorn log level")
     p_serve.set_defaults(func=_cmd_serve)
+
+    for command in (p_doctor, p_serve):
+        command.add_argument(
+            "--gui-manifest-sha256",
+            help="Expected SHA-256 of dist-manifest.json (or MILE201_GUI_MANIFEST_SHA256), not the ZIP digest",
+        )
 
     return parser
 
