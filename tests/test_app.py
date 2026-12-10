@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from pathlib import Path
 from threading import Barrier
 
@@ -13,6 +14,7 @@ from fastapi.testclient import TestClient
 from mile201.adapters import AdapterRegistry
 from mile201.app import create_app, create_control_app
 from mile201.db import Mile201DB
+from mile201.gui_dist import GuiDistError
 
 
 def test_core_endpoints_crud_and_sessions(tmp_path: Path) -> None:
@@ -151,19 +153,32 @@ def test_control_router_and_tray_compatibility(tmp_path: Path) -> None:
     assert talk_res.json()["config"]["operating_mode"] == "handsfree"
 
 
-def test_static_gui_serving_and_path_traversal_guard(tmp_path: Path) -> None:
+@pytest.fixture
+def release_dist(tmp_path: Path) -> Path:
     dist_dir = tmp_path / "dist"
     (dist_dir / "tasks").mkdir(parents=True)
-    (dist_dir / "index.html").write_text("<html><body>mile201 GUI</body></html>", encoding="utf-8")
-    (dist_dir / "tasks" / "index.html").write_text("<html><body>Tasks Page</body></html>", encoding="utf-8")
+    assets = {
+        "index.html": b"<html><body>mile201 GUI</body></html>",
+        "tasks/index.html": b"<html><body>Tasks Page</body></html>",
+    }
+    for path, data in assets.items():
+        (dist_dir / path).write_bytes(data)
     (dist_dir / "dist-manifest.json").write_text(
-        json.dumps({"commit": "abc1234", "files": {"index.html": "deadbeef", "tasks/index.html": "cafebabe"}}),
+        json.dumps({
+            "schema": "ellmos-system-gui.dist.v1",
+            "source_commit": "a" * 40,
+            "files": {path: sha256(data).hexdigest() for path, data in assets.items()},
+        }),
         encoding="utf-8",
     )
+    return dist_dir
+
+
+def test_static_gui_serving_and_path_traversal_guard(tmp_path: Path, release_dist: Path) -> None:
     secret_file = tmp_path / "secret.txt"
     secret_file.write_text("do-not-expose", encoding="utf-8")
 
-    app = create_app(db_path=tmp_path / "mile201.db", gui_dist_dir=dist_dir)
+    app = create_app(db_path=tmp_path / "mile201.db", gui_dist_dir=release_dist)
     client = TestClient(app)
 
     root = client.get("/")
@@ -177,12 +192,78 @@ def test_static_gui_serving_and_path_traversal_guard(tmp_path: Path) -> None:
     caps = client.get("/api/gui/capabilities").json()
     assert caps["gui"]["status"] == "installed"
     assert caps["gui"]["files_verified"] == 2
+    assert caps["gui"]["integrity_verified"] is True
+    assert caps["gui"]["release_pin_verified"] is None
+    assert caps["gui"]["source_commit"] == "a" * 40
+    assert client.get("/dist-manifest.json").content == (release_dist / "dist-manifest.json").read_bytes()
 
     # Path traversal blocked
     traversal = client.get("/../secret.txt")
     assert traversal.status_code == 404
     encoded_traversal = client.get("/%2e%2e/secret.txt")
     assert encoded_traversal.status_code == 404
+
+
+@pytest.mark.parametrize(("damage", "reason"), [
+    ("modified", "gui_dist_asset_hash_mismatch"),
+    ("missing", "gui_dist_file_set_mismatch"),
+    ("undeclared", "gui_dist_file_set_mismatch"),
+    ("missing_manifest", "gui_dist_manifest_missing"),
+    ("invalid_manifest", "gui_dist_manifest_invalid"),
+    ("duplicate_manifest_key", "gui_dist_manifest_invalid"),
+])
+def test_configured_gui_must_pass_manifest_verification(
+    tmp_path: Path, release_dist: Path, damage: str, reason: str,
+) -> None:
+    asset = release_dist / "tasks/index.html"
+    manifest = release_dist / "dist-manifest.json"
+    if damage == "modified":
+        asset.write_bytes(b"edited")
+    elif damage == "missing":
+        asset.unlink()
+    elif damage == "undeclared":
+        (release_dist / "undeclared.js").write_bytes(b"// unlisted")
+    elif damage == "missing_manifest":
+        manifest.unlink()
+    elif damage == "invalid_manifest":
+        manifest.write_text('{"schema":"wrong","files":{}}', encoding="utf-8")
+    else:
+        original = manifest.read_text(encoding="utf-8")
+        manifest.write_text(original.replace('"index.html":', '"index.html":"old","index.html":'), encoding="utf-8")
+    database = tmp_path / "mile201.db"
+    with pytest.raises(GuiDistError, match=reason):
+        create_app(db_path=database, gui_dist_dir=release_dist)
+    assert not database.exists()
+
+
+def test_gui_serves_only_startup_verified_bytes(tmp_path: Path, release_dist: Path) -> None:
+    app = create_app(db_path=tmp_path / "mile201.db", gui_dist_dir=release_dist)
+    client = TestClient(app)
+    old_index = client.get("/").content
+    old_task = client.get("/tasks").content
+    old_manifest = client.get("/dist-manifest.json").content
+    (release_dist / "index.html").write_bytes(b"changed")
+    (release_dist / "tasks/index.html").unlink()
+    (release_dist / "dist-manifest.json").write_bytes(b"changed manifest")
+    (release_dist / "undeclared.js").write_bytes(b"// unlisted")
+
+    assert client.get("/").content == old_index
+    assert client.get("/tasks").content == old_task
+    assert client.get("/dist-manifest.json").content == old_manifest
+    assert client.get("/undeclared.js").status_code == 404
+
+
+def test_gui_rejects_linked_asset_even_when_target_bytes_match(tmp_path: Path, release_dist: Path) -> None:
+    index = release_dist / "index.html"
+    outside = tmp_path / "outside.html"
+    outside.write_bytes(index.read_bytes())
+    index.unlink()
+    try:
+        index.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation unavailable")
+    with pytest.raises(GuiDistError, match="gui_dist_path_invalid"):
+        create_app(db_path=tmp_path / "mile201.db", gui_dist_dir=release_dist)
 
 
 def test_bearer_auth_protects_mutations(tmp_path: Path) -> None:

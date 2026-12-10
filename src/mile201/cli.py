@@ -15,6 +15,7 @@ from typing import Any, Sequence
 from mile201.adapters import AdapterRegistry
 from mile201.app import RUNTIME_VERSION, create_app, create_control_app
 from mile201.db import Mile201DB, default_db_path
+from mile201.gui_dist import GuiDistError, configured_gui_dist, verify_gui_dist
 
 
 def _resolve_db(db_path: str | None, workspace: str | None) -> Mile201DB:
@@ -88,15 +89,20 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _check_gui_dist(gui_dist: str | None) -> dict[str, Any]:
-    if not gui_dist:
-        return {"configured": False, "ok": True, "detail": "optional static GUI dist not configured"}
-    dist_path = Path(gui_dist).expanduser().resolve()
-    has_index = (dist_path / "index.html").is_file()
+    dist_path = configured_gui_dist(gui_dist)
+    if dist_path is None:
+        return {"ok": True, "detail": "optional static GUI dist not configured", "integrity_verified": False}
+    try:
+        dist = verify_gui_dist(dist_path)
+    except GuiDistError as exc:
+        return {"ok": False, "detail": str(exc), "integrity_verified": False}
     return {
-        "configured": True,
-        "ok": has_index,
-        "path": str(dist_path),
-        "detail": "index.html present" if has_index else "index.html missing",
+        "ok": True,
+        "detail": "configured GUI dist matches its manifest; installer pin not checked",
+        "integrity_verified": True,
+        "release_pin_verified": None,
+        "files_verified": len(dist.files),
+        "source_commit": dist.source_commit,
     }
 
 
@@ -154,11 +160,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         })
 
     gui_check = _check_gui_dist(args.gui_dist)
-    checks.append({
-        "name": "gui_dist",
-        "ok": gui_check["ok"],
-        "detail": gui_check["detail"],
-    })
+    checks.append({"name": "gui_dist", **gui_check})
 
     adapters = [item.to_dict() for item in AdapterRegistry().probe_all()]
     healthy = all(item["ok"] for item in checks)
@@ -184,18 +186,18 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
     db = _resolve_db(args.db, args.workspace)
-    db.init()
     adapters = AdapterRegistry()
-    adapters.sync_to_db(db)
-
-    gui_dist = Path(args.gui_dist).expanduser().resolve() if args.gui_dist else None
-    main_app = create_app(
-        db=db,
-        gui_dist_dir=gui_dist,
-        auth_token=args.auth_token,
-        adapters=adapters,
-        include_control_routes=True,
-    )
+    try:
+        main_app = create_app(
+            db=db,
+            gui_dist_dir=args.gui_dist,
+            auth_token=args.auth_token,
+            adapters=adapters,
+            include_control_routes=True,
+        )
+    except GuiDistError as exc:
+        print(f"mile201 serve: GUI dist rejected ({exc})", file=sys.stderr)
+        return 1
 
     settings = dict(host=args.host, log_level=args.log_level, workers=1)
     if not args.control_port or args.control_port == args.port:
@@ -268,7 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor = sub.add_parser("doctor", help="Run local runtime and optional adapter diagnostics")
     p_doctor.add_argument("--workspace", default=None, help="Workspace directory")
     p_doctor.add_argument("--db", default=None, help="Explicit path to mile201.db")
-    p_doctor.add_argument("--gui-dist", default=None, help="Optional static GUI dist directory")
+    p_doctor.add_argument("--gui-dist", default=None, help="Verify an official GUI dist directory (or MILE201_GUI_DIST)")
     p_doctor.add_argument("--json", action="store_true", help="Output JSON")
     p_doctor.set_defaults(func=_cmd_doctor)
 
@@ -283,7 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_serve.add_argument("--workspace", default=None, help="Workspace directory")
     p_serve.add_argument("--db", default=None, help="Explicit path to mile201.db")
-    p_serve.add_argument("--gui-dist", default=None, help="Optional static GUI dist directory to serve")
+    p_serve.add_argument("--gui-dist", default=None, help="Serve an optional official GUI dist after verification")
     p_serve.add_argument("--auth-token", default=None, help="Optional Bearer token for write endpoints")
     p_serve.add_argument("--log-level", default="info", help="Uvicorn log level")
     p_serve.set_defaults(func=_cmd_serve)

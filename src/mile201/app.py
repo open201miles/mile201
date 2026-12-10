@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import hmac
-import json
 import mimetypes
 import os
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote
 
@@ -27,6 +26,7 @@ from mile201.db import (
     TaskConflictError,
     ValidationError,
 )
+from mile201.gui_dist import MANIFEST, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
 
 RUNTIME_VERSION = "0.1.0"
 GUI_CAPABILITIES_SCHEMA = "mile201.gui.capabilities.v1"
@@ -164,48 +164,20 @@ def _make_auth_dependency(auth_token: str | None):
     return require_auth
 
 
-def _inspect_gui_dist(gui_dist_dir: Path | None) -> dict[str, Any]:
-    if gui_dist_dir is None:
-        return {
-            "configured": False,
-            "available": False,
-            "status": "unavailable",
-            "reason_code": "gui_dist_not_configured",
-            "files_verified": 0,
-        }
-    root = gui_dist_dir.resolve()
-    index_file = root / "index.html"
-    if not root.is_dir() or not index_file.is_file():
-        return {
-            "configured": True,
-            "available": False,
-            "status": "unavailable",
-            "reason_code": "gui_dist_index_missing",
-            "files_verified": 0,
-        }
-    manifest_file = root / "dist-manifest.json"
-    files_verified = 1
-    source_commit = None
-    if manifest_file.is_file():
-        try:
-            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-            files = manifest.get("files")
-            if isinstance(files, dict):
-                files_verified = len(files)
-            source_commit = manifest.get("commit") or manifest.get("source_commit")
-        except (OSError, json.JSONDecodeError):
-            pass
+def _gui_dist_info(dist: VerifiedGuiDist | None) -> dict[str, Any]:
     return {
-        "configured": True,
-        "available": True,
-        "status": "installed",
-        "reason_code": "verified_static_dist" if manifest_file.is_file() else "static_dist_ready",
-        "files_verified": files_verified,
-        "source_commit": source_commit,
+        "configured": dist is not None,
+        "available": dist is not None,
+        "status": "installed" if dist is not None else "unavailable",
+        "reason_code": "gui_dist_manifest_hashes_verified" if dist is not None else "gui_dist_not_configured",
+        "files_verified": len(dist.files) if dist is not None else 0,
+        "source_commit": dist.source_commit if dist is not None else None,
+        "integrity_verified": dist is not None,
+        "release_pin_verified": None,
     }
 
 
-def _resolve_static_file(dist_root: Path, url_path: str) -> Path | None:
+def _serve_gui_asset(dist: VerifiedGuiDist, url_path: str) -> Response | None:
     if "%" in url_path and ("%2f" in url_path.lower() or "%5c" in url_path.lower()):
         return None
     try:
@@ -216,19 +188,16 @@ def _resolve_static_file(dist_root: Path, url_path: str) -> Path | None:
         return None
     rel = "index.html" if decoded in ("", "/") else decoded.lstrip("/")
     candidates = [rel]
-    if rel != "index.html" and "." not in Path(rel).name:
+    if rel != "index.html" and "." not in PurePosixPath(rel).name:
         candidates = [f"{rel.rstrip('/')}/index.html", f"{rel.rstrip('/')}.html", rel]
-    root_resolved = dist_root.resolve()
     for candidate in candidates:
-        target = (root_resolved / candidate).resolve()
-        if not target.is_relative_to(root_resolved):
-            continue
-        if target.is_file():
-            return target
+        data = dist.manifest if candidate == MANIFEST else dist.files.get(candidate)
+        if data is not None:
+            return Response(content=data, media_type=_media_type(PurePosixPath(candidate)))
     return None
 
 
-def _media_type(file_path: Path) -> str:
+def _media_type(file_path: PurePosixPath) -> str:
     suffix = file_path.suffix.lower()
     if suffix == ".html":
         return "text/html; charset=utf-8"
@@ -508,17 +477,12 @@ def create_app(
     title: str = "mile201 Runtime Host",
 ) -> FastAPI:
     """Create the main FastAPI runtime host application (:8000)."""
+    dist_path = configured_gui_dist(gui_dist_dir)
+    dist = verify_gui_dist(dist_path) if dist_path is not None else None
     store = db or Mile201DB(db_path=db_path, workspace=workspace)
     store.init()
     registry = adapters or AdapterRegistry()
     registry.sync_to_db(store)
-
-    env_gui = os.environ.get("MILE201_GUI_DIST")
-    resolved_gui_dir: Path | None = None
-    if gui_dist_dir is not None:
-        resolved_gui_dir = Path(gui_dist_dir).expanduser().resolve()
-    elif env_gui:
-        resolved_gui_dir = Path(env_gui).expanduser().resolve()
 
     token = auth_token if auth_token is not None else os.environ.get("MILE201_AUTH_TOKEN")
     require_auth = _make_auth_dependency(token)
@@ -527,11 +491,11 @@ def create_app(
     _configure_common_middleware(app)
     app.state.db = store
     app.state.adapters = registry
-    app.state.gui_dist_dir = resolved_gui_dir
+    app.state.gui_dist_dir = dist_path
     app.state.auth_token = token
 
     def gui_info() -> dict[str, Any]:
-        return _inspect_gui_dist(app.state.gui_dist_dir)
+        return _gui_dist_info(dist)
 
     if include_control_routes:
         app.include_router(
@@ -790,12 +754,15 @@ def create_app(
                 "reason_code": g_info["reason_code"],
                 "source_commit": g_info.get("source_commit"),
                 "files_verified": g_info["files_verified"],
+                "integrity_verified": g_info["integrity_verified"],
+                "release_pin_verified": g_info["release_pin_verified"],
             },
             "kit": {
                 "installed": g_info["available"],
                 "served": g_info["available"],
                 "installed_files_verified": g_info["files_verified"],
                 "reason_code": g_info["reason_code"],
+                "release_pin_verified": g_info["release_pin_verified"],
             },
             "modules": modules_map,
             "pages": pages,
@@ -806,11 +773,8 @@ def create_app(
     # ---- Optional static GUI dist/ or fallback landing page ------------
     @app.get("/", include_in_schema=False)
     def root_page(request: Request) -> Response:
-        dist_root = app.state.gui_dist_dir
-        if dist_root is not None:
-            target = _resolve_static_file(dist_root, "/")
-            if target is not None:
-                return Response(content=target.read_bytes(), media_type=_media_type(target))
+        if dist is not None:
+            return Response(content=dist.files["index.html"], media_type="text/html; charset=utf-8")
         if "application/json" in request.headers.get("accept", "").lower():
             return JSONResponse(_build_status_payload(store, registry, gui_info()))
         html = (
@@ -834,12 +798,11 @@ def create_app(
     def static_gui_catchall(full_path: str) -> Response:
         if full_path.startswith("api/") or full_path == "api":
             raise HTTPException(status_code=404, detail="api_route_not_found")
-        dist_root = app.state.gui_dist_dir
-        if dist_root is None:
+        if dist is None:
             raise HTTPException(status_code=404, detail="not_found")
-        target = _resolve_static_file(dist_root, f"/{full_path}")
-        if target is None:
+        asset = _serve_gui_asset(dist, f"/{full_path}")
+        if asset is None:
             raise HTTPException(status_code=404, detail="asset_not_found")
-        return Response(content=target.read_bytes(), media_type=_media_type(target))
+        return asset
 
     return app

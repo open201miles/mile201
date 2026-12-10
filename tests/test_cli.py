@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 
 import pytest
+import uvicorn
+from fastapi.testclient import TestClient
 
 from mile201.cli import main
 
@@ -48,6 +50,47 @@ def test_cli_doctor_fails_when_gui_dist_missing(tmp_path: Path, capsys: pytest.C
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is False
+
+
+def test_cli_refuses_configured_unverified_gui_before_serving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_bytes(b"unverified")
+    db_file = tmp_path / "mile201.db"
+    monkeypatch.setenv("MILE201_GUI_DIST", str(dist))
+
+    def reject_start(*args, **kwargs):
+        pytest.fail("No listener may start before GUI verification passes")
+
+    monkeypatch.setattr(uvicorn, "run", reject_start)
+    monkeypatch.setattr(uvicorn, "Server", reject_start)
+    assert main(["doctor", "--db", str(db_file), "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    gui = next(check for check in result["checks"] if check["name"] == "gui_dist")
+    assert gui["ok"] is False and gui["detail"] == "gui_dist_manifest_missing"
+    assert main(["serve", "--db", str(db_file)]) == 1
+    assert "gui_dist_manifest_missing" in capsys.readouterr().err
+    assert not db_file.exists()
+
+
+def test_cli_api_only_mode_needs_no_gui_dist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MILE201_GUI_DIST", raising=False)
+    served = []
+
+    def observe_app(app, **kwargs):
+        served.append(app)
+
+    monkeypatch.setattr(uvicorn, "run", observe_app)
+    assert main(["serve", "--workspace", str(tmp_path), "--control-port", "0"]) == 0
+    assert len(served) == 1
+    client = TestClient(served[0])
+    assert client.get("/health").status_code == 200
+    state = client.get("/api/gui/capabilities").json()
+    assert state["gui"]["status"] == "unavailable"
+    assert state["gui"]["integrity_verified"] is False
+    assert state["kit"]["served"] is False
 
 
 def test_python_module_entrypoint_version() -> None:

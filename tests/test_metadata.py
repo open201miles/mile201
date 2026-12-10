@@ -15,6 +15,8 @@ SELF_PATH = Path(__file__).resolve()
 
 # Avoid writing the forbidden legacy brand literally in tests as a raw marker.
 LEGACY_BRAND = "ell" + "mos"
+GUI_RELEASE_SCHEMA = f'"{LEGACY_BRAND}-system-gui.dist.v1"'
+GUI_RELEASE_SCHEMA_FILES = {"src/mile201/gui_dist.py", "tests/test_app.py"}
 PRIVATE_REPOS = ("within12miles", "sovereign-core", "credits-core", "foerderplaner")
 LOCAL_PATH_MARKERS = ("C:" + "\\", "One" + "Drive", "_Local" + "_DEV")
 
@@ -47,7 +49,11 @@ def test_public_files_contain_no_legacy_brand_private_urls_or_local_paths() -> N
         assert file_path.exists(), f"Missing expected public file: {file_path}"
         content = file_path.read_text(encoding="utf-8")
         low = content.lower()
-        assert LEGACY_BRAND not in low, f"Legacy brand marker found in {file_path}"
+        # The released GUI manifest uses this fixed wire value across rebrands.
+        branded_text = low
+        if file_path.relative_to(ROOT).as_posix() in GUI_RELEASE_SCHEMA_FILES:
+            branded_text = branded_text.replace(GUI_RELEASE_SCHEMA, "")
+        assert LEGACY_BRAND not in branded_text, f"Legacy brand marker found in {file_path}"
         for priv in PRIVATE_REPOS:
             assert priv not in low, f"Private reference {priv!r} found in {file_path}"
         for marker in LOCAL_PATH_MARKERS:
