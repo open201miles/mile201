@@ -15,6 +15,7 @@ from typing import Any, Sequence
 from mile201.adapters import AdapterRegistry
 from mile201.app import RUNTIME_VERSION, create_app, create_control_app
 from mile201.db import Mile201DB, default_db_path
+from mile201.gui_chat import LOOPBACK_HOSTS, GuiChatConfigError, configured_gui_chat
 from mile201.gui_dist import GuiDistError, configured_gui_dist, verify_gui_dist
 
 
@@ -190,16 +191,23 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     db = _resolve_db(args.db, args.workspace)
     adapters = AdapterRegistry()
     try:
+        chat_config = configured_gui_chat(args.gui_chat_base_url, args.gui_chat_model)
+        if chat_config and args.host not in LOOPBACK_HOSTS:
+            raise GuiChatConfigError("GUI chat requires an explicit loopback bind host")
         main_app = create_app(
             db=db,
             gui_dist_dir=args.gui_dist,
             gui_manifest_sha256=args.gui_manifest_sha256,
+            gui_chat_config=chat_config,
             auth_token=args.auth_token,
             adapters=adapters,
             include_control_routes=True,
         )
     except GuiDistError as exc:
         print(f"mile201 serve: GUI dist rejected ({exc})", file=sys.stderr)
+        return 1
+    except GuiChatConfigError as exc:
+        print(f"mile201 serve: GUI chat configuration rejected ({exc})", file=sys.stderr)
         return 1
 
     settings = dict(host=args.host, log_level=args.log_level, workers=1)
@@ -289,6 +297,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--workspace", default=None, help="Workspace directory")
     p_serve.add_argument("--db", default=None, help="Explicit path to mile201.db")
     p_serve.add_argument("--gui-dist", default=None, help="Serve an optional official GUI dist after verification")
+    p_serve.add_argument("--gui-chat-base-url", help="Local model API /v1 URL (or MILE201_GUI_CHAT_BASE_URL)")
+    p_serve.add_argument("--gui-chat-model", help="Explicit model for local GUI chat (or MILE201_GUI_CHAT_MODEL)")
     p_serve.add_argument("--auth-token", default=None, help="Optional Bearer token for write endpoints")
     p_serve.add_argument("--log-level", default="info", help="Uvicorn log level")
     p_serve.set_defaults(func=_cmd_serve)

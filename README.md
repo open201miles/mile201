@@ -152,6 +152,28 @@ python tools/ocean_dev.py --rollback <workspace>/ocean-dev.activation-log.json
 
 ---
 
+## Local shared GUI chat
+
+Install the `201miles-chat` library in the runtime's Python environment. Set
+`MILE201_AUTH_TOKEN` to a locally provisioned random token of at least 32
+characters, then start the host with an explicitly selected local model:
+
+```bash
+mile201 serve --gui-dist /path/to/verified/dist --control-port 0 \
+  --gui-chat-base-url http://127.0.0.1:1234/v1 --gui-chat-model your-local-model
+```
+
+The model must expose an OpenAI-compatible API on the configured loopback
+address. The GUI sends to `POST /api/chat-control/chat` and checks
+`GET /api/chat-control/readiness`. Both require the local Bearer token. The
+shared GUI forwards an already provisioned credential via its `device-fetch.js`
+helper. This setup is for local integration. Device enrollment, per-device
+revocation and the GUI transcript browser still require their own integration.
+Completed turns are stored in the workspace database and reused when the
+authenticated client submits the same conversation ID. Changing the token,
+provider address or model requires a new chat. The existing `/api/chat` API
+remains available to tray clients.
+
 ## HTTP & Control APIs
 
 When running `mile201 serve`, the runtime exposes real, database-backed read and write endpoints:

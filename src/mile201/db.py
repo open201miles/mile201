@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 VALID_TASK_STATUSES = ("open", "in_progress", "blocked", "review", "done", "cancelled")
 VALID_TASK_PRIORITIES = ("low", "normal", "high", "critical")
@@ -127,6 +127,17 @@ CREATE TABLE IF NOT EXISTS kv_state (
     value_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+"""
+
+_SCHEMA_V2_SQL = """
+CREATE TABLE IF NOT EXISTS gui_chat_turns (
+    chat_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    binding TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    PRIMARY KEY (chat_id, sequence)
+)
 """
 
 
@@ -250,16 +261,13 @@ class Mile201DB:
         """Create schema tables, enable WAL mode, record migration, and seed defaults."""
         with self._lock, self._connect(wal=True) as conn:
             conn.executescript(_SCHEMA_V1_SQL)
+            conn.execute("BEGIN")
+            conn.execute(_SCHEMA_V2_SQL)
             now = _utc_now()
-            existing = conn.execute(
-                "SELECT version FROM schema_migrations WHERE version = ?",
-                (SCHEMA_VERSION,),
-            ).fetchone()
-            if existing is None:
-                conn.execute(
-                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-                    (SCHEMA_VERSION, "initial_core_schema", now),
-                )
+            conn.executemany(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                [(1, "initial_core_schema", now), (2, "isolated_gui_chat_turns", now)],
+            )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             for key, value in DEFAULT_KV_STATE.items():
                 conn.execute(
@@ -286,7 +294,7 @@ class Mile201DB:
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 ).fetchall()
             }
-        expected = {"schema_migrations", "tasks", "sessions", "messages", "modules", "kv_state"}
+        expected = {"schema_migrations", "tasks", "sessions", "messages", "modules", "kv_state", "gui_chat_turns"}
         missing = sorted(expected - tables)
         return {
             "ok": len(missing) == 0,
@@ -610,6 +618,26 @@ class Mile201DB:
                 (session_id, max(1, min(int(limit), 1000))),
             ).fetchall()
         return [_row_to_message(row) for row in rows]
+
+    def read_gui_chat_turns(self, chat_id: str, *, limit: int) -> list[sqlite3.Row]:
+        """Return recent private GUI turns in chronological order."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """SELECT sequence, binding, prompt, answer FROM gui_chat_turns
+                   WHERE chat_id = ? ORDER BY sequence DESC LIMIT ?""",
+                (chat_id, limit),
+            ).fetchall()
+        return rows[::-1]
+
+    def save_gui_chat_turn(self, chat_id: str, sequence: int, binding: str, prompt: str, answer: str) -> bool:
+        """Atomically commit a completed turn if its conversation has not advanced."""
+        with self._lock, self._connect() as conn:
+            result = conn.execute(
+                """INSERT INTO gui_chat_turns (chat_id, sequence, binding, prompt, answer)
+                   VALUES (?, ?, ?, ?, ?) ON CONFLICT(chat_id, sequence) DO NOTHING""",
+                (chat_id, sequence, binding, prompt, answer),
+            )
+            return result.rowcount == 1
 
     # ------------------------------------------------------------------
     # Modules & KV State

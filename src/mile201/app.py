@@ -26,6 +26,7 @@ from mile201.db import (
     TaskConflictError,
     ValidationError,
 )
+from mile201.gui_chat import GuiChatConfig, build_gui_chat_router, configured_gui_chat
 from mile201.gui_dist import MANIFEST, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
 
 RUNTIME_VERSION = "0.1.0"
@@ -158,7 +159,7 @@ def _make_auth_dependency(auth_token: str | None):
         if not header.startswith(prefix):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="missing_bearer_token")
         candidate = header[len(prefix) :].strip()
-        if not candidate or not hmac.compare_digest(candidate, expected):
+        if not candidate or not hmac.compare_digest(candidate.encode(), expected.encode()):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid_bearer_token")
 
     return require_auth
@@ -472,6 +473,7 @@ def create_app(
     workspace: Path | None = None,
     gui_dist_dir: Path | str | None = None,
     gui_manifest_sha256: str | None = None,
+    gui_chat_config: GuiChatConfig | None = None,
     auth_token: str | None = None,
     adapters: AdapterRegistry | None = None,
     include_control_routes: bool = True,
@@ -480,6 +482,7 @@ def create_app(
     """Create the main FastAPI runtime host application (:8000)."""
     dist_path = configured_gui_dist(gui_dist_dir)
     dist = verify_gui_dist(dist_path, expected_manifest_sha256=gui_manifest_sha256)
+    chat_config = gui_chat_config or configured_gui_chat()
     store = db or Mile201DB(db_path=db_path, workspace=workspace)
     store.init()
     registry = adapters or AdapterRegistry()
@@ -502,6 +505,10 @@ def create_app(
         app.include_router(
             build_control_router(store, registry, gui_info_fn=gui_info, require_auth=require_auth)
         )
+    chat_router, chat_unavailable = build_gui_chat_router(
+        store, registry, chat_config, auth_token=token, require_bearer=require_auth,
+    )
+    app.include_router(chat_router)
 
     # ---- Tasks API ----------------------------------------------------
     @app.get("/api/tasks")
@@ -730,6 +737,10 @@ def create_app(
             {"method": "GET", "path": "/api/chat/sessions", "kind": "read", "available": True, "auth": "none"},
             {"method": "POST", "path": "/api/chat/sessions", "kind": "write", "available": True, "auth": auth_mode},
             {"method": "POST", "path": "/api/chat", "kind": "action", "available": True, "auth": auth_mode},
+            {"method": "GET", "path": "/api/chat-control/readiness", "kind": "read", "available": True,
+             "auth": "local-bearer"},
+            {"method": "POST", "path": "/api/chat-control/chat", "kind": "action",
+             "available": chat_unavailable is None, "auth": "local-bearer", "reason_code": chat_unavailable},
             {"method": "GET", "path": "/api/slots", "kind": "read", "available": True, "auth": "none"},
             {"method": "POST", "path": "/api/slots", "kind": "write", "available": True, "auth": auth_mode},
             {"method": "GET", "path": "/api/permissions", "kind": "read", "available": True, "auth": "none"},
@@ -742,7 +753,8 @@ def create_app(
             {"id": "overview", "path": "/", "status": "configured", "missing": []},
             {"id": "tasks", "path": "/tasks", "status": "configured", "missing": []},
             {"id": "modules", "path": "/modules", "status": "configured", "missing": []},
-            {"id": "chat", "path": "/chat", "status": "configured", "missing": []},
+            {"id": "chat", "path": "/chat", "status": "configured" if chat_unavailable is None else "unavailable",
+             "missing": [] if chat_unavailable is None else [chat_unavailable]},
             {"id": "settings", "path": "/settings", "status": "configured", "missing": []},
         ]
         return {
