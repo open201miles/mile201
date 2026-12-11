@@ -119,6 +119,14 @@ class ChatPromptRequest(BaseModel):
             raise ValueError("Prompt must not be blank")
         return value
 
+    @field_validator("chat_id")
+    @classmethod
+    def validate_chat_id(cls, value: str) -> str:
+        chat_id = value.strip()
+        if not chat_id:
+            raise ValueError("Chat ID must not be blank")
+        return chat_id
+
 
 class PermissionsUpdateRequest(BaseModel):
     permissions: dict[str, bool]

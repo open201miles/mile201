@@ -217,3 +217,62 @@ def test_blank_prompt_has_field_error_and_writes_no_session(tmp_path: Path, prom
     assert response.status_code == 422
     assert response.json()["detail"][0]["loc"] == ["body", "prompt"]
     assert db.get_session("blank") is None
+
+
+def test_chat_uses_canonical_session_id_on_both_listeners(tmp_path: Path) -> None:
+    db = Mile201DB(tmp_path / "shared.db")
+    adapters = AdapterRegistry(
+        specs=(),
+        chat_handler=lambda prompt, sid, backend, mode: {"answer": f"Reply for {sid}"},
+    )
+    token = "synthetic-token"
+    headers = {"Authorization": f"Bearer {token}"}
+
+    with (
+        TestClient(create_app(db=db, auth_token=token, adapters=adapters)) as main,
+        TestClient(create_control_app(db=db, auth_token=token, adapters=adapters)) as control,
+    ):
+        for client, payload, expected_id in (
+            (control, {"chat_id": "  session-1  "}, "session-1"),
+            (main, {"chat_id": "session-1"}, "session-1"),
+            (main, {"chat_id": " session-1 "}, "session-1"),
+            (control, {}, "tray-prompt"),
+        ):
+            prompt = "  Synthetic message  "
+            response = client.post("/api/chat", headers=headers, json={"prompt": prompt, **payload})
+            assert response.status_code == 200
+            turn = response.json()
+            assert turn["chat_id"] == expected_id
+            assert turn["user_message"]["session_id"] == expected_id
+            assert turn["user_message"]["content"] == prompt
+            assert turn["assistant_message"]["session_id"] == expected_id
+            assert turn["answer"] == f"Reply for {expected_id}"
+
+    assert {session["id"]: session["message_count"] for session in db.list_sessions()} == {
+        "session-1": 6,
+        "tray-prompt": 2,
+    }
+
+
+@pytest.mark.parametrize("chat_id", [None, "", " \t\u2003 ", 7, "x" * 121])
+def test_invalid_chat_id_is_rejected_before_chat_actions(tmp_path: Path, chat_id: str | int | None) -> None:
+    db = Mile201DB(tmp_path / "shared.db")
+    handled_session_ids: list[str] = []
+
+    def handle_chat(prompt: str, session_id: str, backend: str, mode: str) -> dict[str, str]:
+        handled_session_ids.append(session_id)
+        return {"answer": "Synthetic reply"}
+
+    adapters = AdapterRegistry(specs=(), chat_handler=handle_chat)
+    token = "synthetic-token"
+    with TestClient(create_control_app(db=db, auth_token=token, adapters=adapters)) as control:
+        response = control.post(
+            "/api/chat",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"prompt": "Synthetic message", "chat_id": chat_id},
+        )
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "chat_id"]
+    assert db.list_sessions() == []
+    assert handled_session_ids == []

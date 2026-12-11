@@ -9,7 +9,7 @@ Last-checked: 2026-12-08
 ## What mile201 is
 
 mile201 is the slim, local-first public runtime host for the open201miles personal LLM assistant ecosystem.
-It provides a self-contained Python package (`mile201`), a SQLite WAL database (`mile201.db`), a FastAPI HTTP host (`:8000`) with optional static GUI `dist/` serving, a tray-compatible control router (`:8081`), fail-safe probes for optional `open201miles` modules, and a CLI (`mile201 init|status|doctor|serve`).
+It provides a self-contained Python package (`mile201`), a SQLite WAL database (`mile201.db`), a FastAPI HTTP host (`:8000`) with optional static GUI `dist/` serving, a separate local control listener (`:8081`), fail-safe probes for optional `open201miles` modules, and a CLI (`mile201 init|status|doctor|serve`).
 
 ## Core package structure
 
@@ -24,7 +24,7 @@ It provides a self-contained Python package (`mile201`), a SQLite WAL database (
 - `open201miles/201miles-adaptive-installer`: declarative bundle resolver, SHA-256 verification, sandboxed skill activation, and rollback engine. https://github.com/open201miles/201miles-adaptive-installer
 - `open201miles/201miles-bundles`: bundle manifests and composition contracts including Ring 1, Ring 2, and the upcoming recommended `marker` stage. https://github.com/open201miles/201miles-bundles
 - `open201miles/201miles-universal-gui`: shared Astro and Tauri user interface for mile201. https://github.com/open201miles/201miles-universal-gui
-- `open201miles/201miles-tray`: cross-platform system tray client connecting to `:8081` and `:8000`. https://github.com/open201miles/201miles-tray
+- `open201miles/201miles-tray`: separate cross-platform system tray client. Integration with the standalone host requires separate verification. https://github.com/open201miles/201miles-tray
 - `open201miles/assistant-core`: message orders and notification core. https://github.com/open201miles/assistant-core
 - `open201miles/201miles-chat`: provider-agnostic chat runtime and tool loop. https://github.com/open201miles/201miles-chat
 - `open201miles/usmc`: cross-agent SQLite memory (facts, notes, lessons). https://github.com/open201miles/usmc

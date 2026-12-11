@@ -4,12 +4,12 @@ version: 0.1.0
 updated: 2026-12-08
 language: de
 category: infrastructure
-description: "Schlanker, lokaler und öffentlicher Runtime-Host für das mile201-Ökosystem mit SQLite-WAL-Kern, FastAPI-API (:8000), Tray-kompatiblem Control-Router (:8081) und ausfallsicheren Adapter-Hooks."
+description: "Schlanker, lokaler und öffentlicher Runtime-Host für das mile201-Ökosystem mit SQLite-WAL-Kern, FastAPI-API (:8000), lokaler Control-API (:8081) und ausfallsicheren Adapter-Hooks."
 ---
 
 # mile201 — Runtime-Host & System-Skill
 
-**mile201** ist der öffentliche, leichtgewichtige Runtime-Host des [`open201miles`](https://github.com/open201miles)-Ökosystems. Er bündelt eine lokale SQLite-WAL-Datenbank (`mile201.db`), eine echte Schreib-/Lese-FastAPI-Anwendung (`:8000` inkl. optionalem statischen `dist/`-Serving für [`201miles-universal-gui`](https://github.com/open201miles/201miles-universal-gui)), einen `:8081`-kompatiblen Control-Router für [`201miles-tray`](https://github.com/open201miles/201miles-tray) sowie ausfallsichere Adapter-Probes für die optionalen öffentlichen `open201miles`-Module.
+**mile201** ist der öffentliche, leichtgewichtige Runtime-Host des [`open201miles`](https://github.com/open201miles)-Ökosystems. Er bündelt eine lokale SQLite-WAL-Datenbank (`mile201.db`), eine echte Schreib-/Lese-FastAPI-Anwendung (`:8000` inkl. optionalem statischen `dist/`-Serving für [`201miles-universal-gui`](https://github.com/open201miles/201miles-universal-gui)), eine separate lokale Control-API (`:8081`) sowie ausfallsichere Adapter-Probes für die optionalen öffentlichen `open201miles`-Module.
 
 ## Die 3 Zugriffsmodi
 
@@ -17,7 +17,7 @@ description: "Schlanker, lokaler und öffentlicher Runtime-Host für das mile201
 |---|---|---|---|
 | **A — Diagnose & Status** | `mile201 status --json`, `mile201 doctor --json` | Rein lesend (oder schreibgeschützter Health-Check), prüft DB, Web-Stack und optionale Adapter | Umgebungscheck, CI, automatische Bestandsaufnahme |
 | **B — Initialisierung & Python-API** | `mile201 init --json`, `Mile201DB`, `AdapterRegistry` | Legt `mile201.db` im WAL-Modus an, synchronisiert Adapter-Status, verwaltet `tasks`/`sessions`/`messages`/`kv_state` | Einbettung in Python-Skripte, lokale Tests, Workspace-Setup |
-| **C — HTTP Runtime & Control API** | `mile201 serve --host 127.0.0.1 --port 8000 --control-port 8081` | Startet FastAPI-Host (`:8000`) + Control-API (`:8081`) mit optionaler Bearer-Auth und statischer GUI | Lokaler Assistenz-Betrieb, GUI- und Tray-Kopplung |
+| **C — HTTP Runtime & Control API** | `mile201 serve --host 127.0.0.1 --port 8000 --control-port 8081` | Startet FastAPI-Host (`:8000`) + Control-API (`:8081`) mit optionaler Bearer-Auth und optionaler statischer Dateiauslieferung | Lokaler Assistenz-Betrieb und lokale API-Clients |
 
 ## Wichtige Endpunkte
 
