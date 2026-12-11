@@ -117,11 +117,32 @@ mile201 status --json
 mile201 serve --host 127.0.0.1 --port 8000 --control-port 8081
 ```
 
-Optional lässt sich ein statischer Build aus [`201miles-universal-gui`](https://github.com/open201miles/201miles-universal-gui) direkt einbinden und Schreibzugriffe mit einem lokalen Bearer-Token schützen. Die gemeinsame GUI und die Tray-Anbindung erfordern eine separate Abnahme.
+Du kannst einen verifizierten statischen Build aus [`201miles-universal-gui`](https://github.com/open201miles/201miles-universal-gui) einbinden und den Browser im selben Workspace anmelden:
 
 ```bash
-mile201 serve --gui-dist /pfad/zu/201miles-universal-gui/dist --auth-token lokales-token
+mile201 serve --workspace /pfad/zum/workspace --gui-dist /pfad/zu/201miles-universal-gui/dist
+# In einem zweiten lokalen Terminal:
+mile201 devices pair --workspace /pfad/zum/workspace
 ```
+
+Das Quellmanifest deklariert `runtime.host`. Eine Instanz im API-Modus lässt sich mit einer ausdrücklich angegebenen Arbeitsdatenbank starten:
+
+```bash
+python -m mile201 serve --db ./workspace/state/mile201.db --control-port 0
+```
+
+Öffne `http://127.0.0.1:8000/token-dashboard` und gib den Einmalcode innerhalb
+von zehn Minuten ein. Der Host startet auch vor der ersten Anmeldung. Seine
+knappe Prüfung unter `/health` benötigt keine Gerätekennung. Dieselbe
+Gerätekennung gilt für die geschützten Endpunkte am Haupt- und Control-Port.
+`mile201 devices list --workspace /pfad/zum/workspace` zeigt die Geräte an.
+Mit `mile201 devices revoke GERÄTE_ID --workspace /pfad/zum/workspace` kannst
+du ein einzelnes Gerät widerrufen. Im Dashboard kannst du den aktuellen Browser
+abmelden und seine Gerätekennung widerrufen.
+
+Host und Gerätebefehle wählen dieselbe Datenbank. Vorrang hat `--db`, danach folgen `--workspace` und die Umgebungsvariable `MILE201_DB_PATH`. Falls ein bestehender Startbefehl einen Workspace angibt und die Umgebungsvariable auf eine andere Datenbank verweist, gib deren Pfad mit `--db` an, um Deine vorhandenen Daten weiterzuverwenden.
+
+Für den Start über den adaptiven Installer fehlen noch die Bindung an einen exakten öffentlichen Quellcommit und der Laufzeitadapter.
 
 ### 2. Modulare Bundles über `201miles-adaptive-installer` zusammensetzen
 
@@ -144,13 +165,37 @@ python tools/ocean_dev.py --rollback <workspace>/ocean-dev.activation-log.json
 
 ---
 
+## Lokaler Chat der gemeinsamen GUI
+
+Installiere die Bibliothek `201miles-chat` in der Python-Umgebung der Runtime
+und starte den Host mit einem ausdrücklich gewählten lokalen Modell:
+
+```bash
+mile201 serve --gui-dist /pfad/zum/geprüften/dist --control-port 0 \
+  --gui-chat-base-url http://127.0.0.1:1234/v1 --gui-chat-model lokales-modell
+```
+
+Das Modell muss an der eingestellten Loopback-Adresse eine OpenAI-kompatible API
+anbieten. Die GUI sendet über `POST /api/chat-control/chat` und prüft die
+Verfügbarkeit über `GET /api/chat-control/readiness`. Beide Routen verlangen
+die Gerätekennung. Die gemeinsame GUI leitet die Kennung des angemeldeten
+Browsers über `device-fetch.js` weiter. Erfolgreiche Gesprächsbeiträge werden
+pro Gerät und Gesprächs-ID in der Workspace-Datenbank gespeichert. Eine erneute
+Geräteanmeldung erzeugt eine eigenständige Gerätekennung. Bei einem Wechsel von
+Anbieteradresse oder Modell ist ein neuer Chat erforderlich. Die Verlaufsanzeige
+der GUI erfordert eine eigene Integration.
+
+Bestehende API-Clients können `mile201 serve --legacy-local-auth` mit einem
+gemeinsamen Bearer-Token in `MILE201_AUTH_TOKEN` verwenden. Dieser Modus verlangt
+das Token bei Lese- und Schreibzugriffen und startet ausschließlich ohne GUI-Distribution.
+
 ## HTTP- und Control-APIs
 
 Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte Lese- und Schreib-Endpunkte bereit:
 
 | Methode | Endpunkt | Port | Funktion |
 |---|---|---|---|
-| `GET` | `/health` | `:8000`, `:8081` | Betriebsbereitschaft, SQLite-WAL-Status, Schema-Version |
+| `GET` | `/health` | `:8000`, `:8081` | Öffentliche Prüfung der Erreichbarkeit (Status und Dienstname) |
 | `GET` | `/api/status` | `:8000`, `:8081` | Gesamtzustand, Zähler, Adapter-Übersicht, aktives Backend/Modus |
 | `GET`, `POST` | `/api/tasks` | `:8000` | Persistente Aufgaben auflisten, filtern oder anlegen |
 | `GET`, `PATCH`, `PUT` | `/api/tasks/{id}` | `:8000` | Einzelne Aufgabe lesen oder per `expected_version`-CAS aktualisieren |

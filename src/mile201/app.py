@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import hmac
-import json
 import mimetypes
 import os
+import sqlite3
+import uuid
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
+from starlette.concurrency import run_in_threadpool
 
 from mile201.adapters import AdapterRegistry
 from mile201.db import (
@@ -27,6 +29,19 @@ from mile201.db import (
     TaskConflictError,
     ValidationError,
 )
+from mile201.device_auth import (
+    ENROLL_PATH,
+    DeviceAuthConfigError,
+    authenticate_device,
+    build_device_auth_router,
+    device_session_id,
+    public_session_fields,
+    request_device_id,
+    require_loopback,
+)
+from mile201.device_dashboard import build_device_dashboard_router
+from mile201.gui_chat import GuiChatConfig, build_gui_chat_router, configured_gui_chat
+from mile201.gui_dist import MANIFEST, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
 
 RUNTIME_VERSION = "0.1.0"
 GUI_CAPABILITIES_SCHEMA = "mile201.gui.capabilities.v1"
@@ -158,54 +173,26 @@ def _make_auth_dependency(auth_token: str | None):
         if not header.startswith(prefix):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="missing_bearer_token")
         candidate = header[len(prefix) :].strip()
-        if not candidate or not hmac.compare_digest(candidate, expected):
+        if not candidate or not hmac.compare_digest(candidate.encode(), expected.encode()):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid_bearer_token")
 
     return require_auth
 
 
-def _inspect_gui_dist(gui_dist_dir: Path | None) -> dict[str, Any]:
-    if gui_dist_dir is None:
-        return {
-            "configured": False,
-            "available": False,
-            "status": "unavailable",
-            "reason_code": "gui_dist_not_configured",
-            "files_verified": 0,
-        }
-    root = gui_dist_dir.resolve()
-    index_file = root / "index.html"
-    if not root.is_dir() or not index_file.is_file():
-        return {
-            "configured": True,
-            "available": False,
-            "status": "unavailable",
-            "reason_code": "gui_dist_index_missing",
-            "files_verified": 0,
-        }
-    manifest_file = root / "dist-manifest.json"
-    files_verified = 1
-    source_commit = None
-    if manifest_file.is_file():
-        try:
-            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-            files = manifest.get("files")
-            if isinstance(files, dict):
-                files_verified = len(files)
-            source_commit = manifest.get("commit") or manifest.get("source_commit")
-        except (OSError, json.JSONDecodeError):
-            pass
+def _gui_dist_info(dist: VerifiedGuiDist | None) -> dict[str, Any]:
     return {
-        "configured": True,
-        "available": True,
-        "status": "installed",
-        "reason_code": "verified_static_dist" if manifest_file.is_file() else "static_dist_ready",
-        "files_verified": files_verified,
-        "source_commit": source_commit,
+        "configured": dist is not None,
+        "available": dist is not None,
+        "status": "installed" if dist is not None else "unavailable",
+        "reason_code": "gui_dist_manifest_hashes_verified" if dist is not None else "gui_dist_not_configured",
+        "files_verified": len(dist.files) if dist is not None else 0,
+        "source_commit": dist.source_commit if dist is not None else None,
+        "integrity_verified": dist is not None,
+        "release_pin_verified": dist.release_pin_verified if dist is not None else None,
     }
 
 
-def _resolve_static_file(dist_root: Path, url_path: str) -> Path | None:
+def _serve_gui_asset(dist: VerifiedGuiDist, url_path: str) -> Response | None:
     if "%" in url_path and ("%2f" in url_path.lower() or "%5c" in url_path.lower()):
         return None
     try:
@@ -216,19 +203,16 @@ def _resolve_static_file(dist_root: Path, url_path: str) -> Path | None:
         return None
     rel = "index.html" if decoded in ("", "/") else decoded.lstrip("/")
     candidates = [rel]
-    if rel != "index.html" and "." not in Path(rel).name:
+    if rel != "index.html" and "." not in PurePosixPath(rel).name:
         candidates = [f"{rel.rstrip('/')}/index.html", f"{rel.rstrip('/')}.html", rel]
-    root_resolved = dist_root.resolve()
     for candidate in candidates:
-        target = (root_resolved / candidate).resolve()
-        if not target.is_relative_to(root_resolved):
-            continue
-        if target.is_file():
-            return target
+        data = dist.manifest if candidate == MANIFEST else dist.files.get(candidate)
+        if data is not None:
+            return Response(content=data, media_type=_media_type(PurePosixPath(candidate)))
     return None
 
 
-def _media_type(file_path: Path) -> str:
+def _media_type(file_path: PurePosixPath) -> str:
     suffix = file_path.suffix.lower()
     if suffix == ".html":
         return "text/html; charset=utf-8"
@@ -240,9 +224,11 @@ def _media_type(file_path: Path) -> str:
     return f"{guess}; charset=utf-8" if guess.startswith("text/") else guess
 
 
-def _build_status_payload(db: Mile201DB, adapters: AdapterRegistry, gui_info: dict[str, Any]) -> dict[str, Any]:
+def _build_status_payload(
+    db: Mile201DB, adapters: AdapterRegistry, gui_info: dict[str, Any], *, device_id: str | None = None,
+) -> dict[str, Any]:
     health = db.health_check()
-    counts = db.counts()
+    counts = db.counts(device_id=device_id)
     modules = db.list_modules()
     available_count = sum(1 for item in modules if item["status"] == "available")
     return {
@@ -287,21 +273,19 @@ def build_control_router(
     router = APIRouter(tags=["control"])
 
     @router.get("/health")
-    def health() -> dict[str, Any]:
-        info = db.health_check()
-        return {
-            "status": "ok" if info["ok"] else "degraded",
-            "service": "mile201",
-            "version": RUNTIME_VERSION,
-            "db_ok": info["ok"],
-            "journal_mode": info["journal_mode"],
-            "schema_version": info["schema_version"],
-            "observed_at": _utc_now(),
-        }
+    def health() -> Response:
+        try:
+            available = db.health_check()["ok"]
+        except (sqlite3.Error, OSError):
+            available = False
+        return JSONResponse(
+            {"status": "ok" if available else "unavailable", "service": "mile201"},
+            status_code=200 if available else 503,
+        )
 
     @router.get("/api/status")
-    def api_status() -> dict[str, Any]:
-        return _build_status_payload(db, adapters, gui_info_fn())
+    def api_status(request: Request) -> dict[str, Any]:
+        return _build_status_payload(db, adapters, gui_info_fn(), device_id=request_device_id(request))
 
     @router.get("/api/backends")
     def api_backends() -> dict[str, Any]:
@@ -378,29 +362,30 @@ def build_control_router(
         return {"ok": True, "slot_id": body.slot_id, "slot": current, "slots": slots}
 
     @router.post("/api/chat", dependencies=[Depends(require_auth)])
-    def api_chat(body: ChatPromptRequest) -> dict[str, Any]:
+    def api_chat(request: Request, body: ChatPromptRequest) -> dict[str, Any]:
         mode = body.mode or str(db.get_kv("runtime.mode", "safe"))
         if mode not in VALID_MODES:
             raise HTTPException(status_code=422, detail=f"Invalid mode: {mode}")
         backend = str(db.get_kv("runtime.backend", "local"))
         model = str(db.get_kv("runtime.model", ""))
+        stored_id = device_session_id(request, body.chat_id)
         db.ensure_session(
-            body.chat_id,
+            stored_id,
             title=body.chat_id,
             backend=backend,
             model=model,
             mode=mode,
         )
-        user_msg = db.append_message(body.chat_id, role="user", content=body.prompt)
+        user_msg = db.append_message(stored_id, role="user", content=body.prompt)
         turn = adapters.run_chat_turn(
             body.prompt,
-            session_id=body.chat_id,
+            session_id=stored_id,
             backend=backend,
             model=model,
             mode=mode,
         )
         assistant_msg = db.append_message(
-            body.chat_id,
+            stored_id,
             role="assistant",
             content=turn["answer"],
             metadata={"adapter": turn["adapter"], "degraded": turn["degraded"]},
@@ -412,16 +397,18 @@ def build_control_router(
             "adapter": turn["adapter"],
             "degraded": turn["degraded"],
             "mode": mode,
-            "user_message": user_msg,
-            "assistant_message": assistant_msg,
+            "user_message": public_session_fields(user_msg, request),
+            "assistant_message": public_session_fields(assistant_msg, request),
         }
 
     @router.get("/api/history")
-    def api_history(chat_id: str = Query(..., min_length=1)) -> dict[str, Any]:
-        session = db.get_session(chat_id)
+    def api_history(request: Request, chat_id: str = Query(..., min_length=1)) -> dict[str, Any]:
+        stored_id = device_session_id(request, chat_id)
+        session = db.get_session(stored_id)
         if session is None:
             return {"ok": True, "chat_id": chat_id, "messages": []}
-        return {"ok": True, "chat_id": chat_id, "messages": db.list_messages(chat_id)}
+        messages = [public_session_fields(item, request) for item in db.list_messages(stored_id)]
+        return {"ok": True, "chat_id": chat_id, "messages": messages}
 
     @router.get("/api/permissions")
     def api_get_permissions() -> dict[str, Any]:
@@ -455,12 +442,41 @@ def build_control_router(
 # ----------------------------------------------------------------------
 # Main FastAPI app (:8000) + Control standalone app (:8081)
 # ----------------------------------------------------------------------
-def _configure_common_middleware(app: FastAPI) -> None:
+def _configure_common_middleware(
+    app: FastAPI, *, device_db: Mile201DB | None, legacy_gate: Any,
+) -> None:
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next: Any) -> Response:
-        response = await call_next(request)
+        path = request.scope["path"]
+        private_api = path == "/api" or path.startswith("/api/")
+        try:
+            require_loopback(request)
+            if private_api:
+                if device_db is not None and (request.method, path) != ("POST", ENROLL_PATH):
+                    request.state.device = await run_in_threadpool(authenticate_device, device_db, request)
+                elif legacy_gate is not None:
+                    legacy_gate(request)
+        except HTTPException as exc:
+            response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+        else:
+            response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        if private_api:
+            response.headers["Cache-Control"] = "no-store"
+        if private_api and device_db is not None:
+            response.headers["X-GUI-Auth-Mode"] = "device"
         return response
+
+
+def _legacy_token(auth_token: str | None, device_auth: bool) -> str | None:
+    if device_auth:
+        if auth_token is not None:
+            raise DeviceAuthConfigError("A shared token requires legacy local authentication")
+        return None
+    token = auth_token if auth_token is not None else os.environ.get("MILE201_AUTH_TOKEN")
+    if not (token or "").strip():
+        raise DeviceAuthConfigError("Legacy local mode requires an explicit Bearer token")
+    return token
 
 
 def create_control_app(
@@ -469,18 +485,22 @@ def create_control_app(
     db_path: Path | str | None = None,
     workspace: Path | None = None,
     auth_token: str | None = None,
+    device_auth: bool = True,
     adapters: AdapterRegistry | None = None,
 ) -> FastAPI:
     """Create the standalone :8081 Control API FastAPI application."""
+    token = _legacy_token(auth_token, device_auth)
     store = db or Mile201DB(db_path=db_path, workspace=workspace)
     store.init()
     registry = adapters or AdapterRegistry()
     registry.sync_to_db(store)
-    token = auth_token if auth_token is not None else os.environ.get("MILE201_AUTH_TOKEN")
     require_auth = _make_auth_dependency(token)
 
     app = FastAPI(title="mile201 Control API", version=RUNTIME_VERSION)
-    _configure_common_middleware(app)
+    _configure_common_middleware(
+        app, device_db=store if device_auth else None,
+        legacy_gate=None if device_auth else require_auth,
+    )
     app.state.db = store
     app.state.adapters = registry
     app.state.auth_token = token
@@ -502,41 +522,54 @@ def create_app(
     db_path: Path | str | None = None,
     workspace: Path | None = None,
     gui_dist_dir: Path | str | None = None,
+    gui_manifest_sha256: str | None = None,
+    gui_chat_config: GuiChatConfig | None = None,
     auth_token: str | None = None,
+    device_auth: bool = True,
     adapters: AdapterRegistry | None = None,
     include_control_routes: bool = True,
     title: str = "mile201 Runtime Host",
 ) -> FastAPI:
     """Create the main FastAPI runtime host application (:8000)."""
+    dist_path = configured_gui_dist(gui_dist_dir)
+    dist = verify_gui_dist(dist_path, expected_manifest_sha256=gui_manifest_sha256)
+    if dist is not None:
+        if not device_auth:
+            raise DeviceAuthConfigError("The shared GUI requires local device authentication")
+        device_auth = True
+    token = _legacy_token(auth_token, device_auth)
+    chat_config = gui_chat_config or configured_gui_chat()
     store = db or Mile201DB(db_path=db_path, workspace=workspace)
     store.init()
     registry = adapters or AdapterRegistry()
     registry.sync_to_db(store)
 
-    env_gui = os.environ.get("MILE201_GUI_DIST")
-    resolved_gui_dir: Path | None = None
-    if gui_dist_dir is not None:
-        resolved_gui_dir = Path(gui_dist_dir).expanduser().resolve()
-    elif env_gui:
-        resolved_gui_dir = Path(env_gui).expanduser().resolve()
-
-    token = auth_token if auth_token is not None else os.environ.get("MILE201_AUTH_TOKEN")
     require_auth = _make_auth_dependency(token)
 
     app = FastAPI(title=title, version=RUNTIME_VERSION)
-    _configure_common_middleware(app)
+    _configure_common_middleware(
+        app, device_db=store if device_auth else None,
+        legacy_gate=None if device_auth else require_auth,
+    )
     app.state.db = store
     app.state.adapters = registry
-    app.state.gui_dist_dir = resolved_gui_dir
+    app.state.gui_dist_dir = dist_path
     app.state.auth_token = token
 
     def gui_info() -> dict[str, Any]:
-        return _inspect_gui_dist(app.state.gui_dist_dir)
+        return _gui_dist_info(dist)
 
     if include_control_routes:
         app.include_router(
             build_control_router(store, registry, gui_info_fn=gui_info, require_auth=require_auth)
         )
+    if device_auth:
+        app.include_router(build_device_auth_router(store))
+        app.include_router(build_device_dashboard_router())
+    chat_router, chat_unavailable = build_gui_chat_router(
+        store, registry, chat_config, auth_token=token, require_bearer=require_auth, device_auth=device_auth,
+    )
+    app.include_router(chat_router)
 
     # ---- Tasks API ----------------------------------------------------
     @app.get("/api/tasks")
@@ -634,24 +667,27 @@ def create_app(
     # ---- Chat Sessions API --------------------------------------------
     @app.get("/api/chat/sessions")
     def list_chat_sessions(
+        request: Request,
         session_status: str | None = Query(default=None, alias="status"),
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
         try:
-            sessions = store.list_sessions(status=session_status, limit=limit, offset=offset)
+            sessions = store.list_sessions(status=session_status, limit=limit, offset=offset,
+                                           device_id=request_device_id(request))
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return {"ok": True, "sessions": sessions, "total": len(sessions)}
+        return {"ok": True, "sessions": [public_session_fields(row, request) for row in sessions], "total": len(sessions)}
 
     @app.post("/api/chat/sessions", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_auth)])
-    def create_chat_session(body: SessionCreateRequest) -> dict[str, Any]:
+    def create_chat_session(request: Request, body: SessionCreateRequest) -> dict[str, Any]:
         if body.mode not in VALID_MODES:
             raise HTTPException(status_code=422, detail=f"Unsupported mode: {body.mode}")
         try:
+            public_id = (body.id or f"sess-{uuid.uuid4().hex[:12]}").strip()
             session = store.create_session(
-                session_id=body.id,
-                title=body.title,
+                session_id=device_session_id(request, public_id),
+                title=body.title or public_id,
                 agent_id=body.agent_id,
                 backend=body.backend,
                 model=body.model,
@@ -659,27 +695,33 @@ def create_app(
                 metadata=body.metadata,
             )
         except ValidationError as exc:
-            raise HTTPException(status_code=409 if "exists" in str(exc) else 422, detail=str(exc)) from exc
-        return {"ok": True, "session": session}
+            conflict = "exists" in str(exc)
+            detail = "session_already_exists" if conflict else str(exc)
+            raise HTTPException(status_code=409 if conflict else 422, detail=detail) from exc
+        return {"ok": True, "session": public_session_fields(session, request)}
 
     @app.get("/api/chat/sessions/{session_id}")
-    def get_chat_session(session_id: str) -> dict[str, Any]:
-        session = store.get_session(session_id)
+    def get_chat_session(request: Request, session_id: str) -> dict[str, Any]:
+        stored_id = device_session_id(request, session_id)
+        session = store.get_session(stored_id)
         if session is None:
             raise HTTPException(status_code=404, detail="session_not_found")
-        return {"ok": True, "session": session, "messages": store.list_messages(session_id)}
+        return {
+            "ok": True, "session": public_session_fields(session, request),
+            "messages": [public_session_fields(item, request) for item in store.list_messages(stored_id)],
+        }
 
     @app.post(
         "/api/chat/sessions/{session_id}/messages",
         status_code=status.HTTP_201_CREATED,
         dependencies=[Depends(require_auth)],
     )
-    def post_chat_session_message(session_id: str, body: MessageCreateRequest) -> dict[str, Any]:
+    def post_chat_session_message(request: Request, session_id: str, body: MessageCreateRequest) -> dict[str, Any]:
         if body.role not in VALID_MESSAGE_ROLES:
             raise HTTPException(status_code=422, detail=f"Unsupported role: {body.role}")
         try:
             msg = store.append_message(
-                session_id,
+                device_session_id(request, session_id),
                 role=body.role,
                 content=body.content,
                 metadata=body.metadata,
@@ -688,7 +730,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="session_not_found") from exc
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return {"ok": True, "message": msg}
+        return {"ok": True, "message": public_session_fields(msg, request)}
 
     # ---- KV State API -------------------------------------------------
     @app.get("/api/kv/{key}")
@@ -754,7 +796,7 @@ def create_app(
             if not is_avail:
                 missing_adapters.append(mod["id"])
 
-        auth_mode = "bearer-token" if app.state.auth_token else "none"
+        auth_mode = "device-bearer" if device_auth else "bearer-token"
         endpoints = [
             {"method": "GET", "path": "/health", "kind": "read", "available": True, "auth": "none"},
             {"method": "GET", "path": "/api/status", "kind": "read", "available": True, "auth": "none"},
@@ -765,6 +807,11 @@ def create_app(
             {"method": "GET", "path": "/api/chat/sessions", "kind": "read", "available": True, "auth": "none"},
             {"method": "POST", "path": "/api/chat/sessions", "kind": "write", "available": True, "auth": auth_mode},
             {"method": "POST", "path": "/api/chat", "kind": "action", "available": True, "auth": auth_mode},
+            {"method": "GET", "path": "/api/chat-control/readiness", "kind": "read", "available": True,
+             "auth": auth_mode},
+            {"method": "POST", "path": "/api/chat-control/chat", "kind": "action",
+             "available": chat_unavailable is None, "auth": auth_mode,
+             "reason_code": chat_unavailable},
             {"method": "GET", "path": "/api/slots", "kind": "read", "available": True, "auth": "none"},
             {"method": "POST", "path": "/api/slots", "kind": "write", "available": True, "auth": auth_mode},
             {"method": "GET", "path": "/api/permissions", "kind": "read", "available": True, "auth": "none"},
@@ -773,11 +820,15 @@ def create_app(
             {"method": "GET", "path": "/api/gui/backend-origin", "kind": "read", "available": True, "auth": "none"},
             {"method": "GET", "path": "/api/gui/capabilities", "kind": "read", "available": True, "auth": "none"},
         ]
+        for endpoint in endpoints:
+            if endpoint["path"] != "/health":
+                endpoint["auth"] = auth_mode
         pages = [
             {"id": "overview", "path": "/", "status": "configured", "missing": []},
             {"id": "tasks", "path": "/tasks", "status": "configured", "missing": []},
             {"id": "modules", "path": "/modules", "status": "configured", "missing": []},
-            {"id": "chat", "path": "/chat", "status": "configured", "missing": []},
+            {"id": "chat", "path": "/chat", "status": "configured" if chat_unavailable is None else "unavailable",
+             "missing": [] if chat_unavailable is None else [chat_unavailable]},
             {"id": "settings", "path": "/settings", "status": "configured", "missing": []},
         ]
         return {
@@ -790,12 +841,15 @@ def create_app(
                 "reason_code": g_info["reason_code"],
                 "source_commit": g_info.get("source_commit"),
                 "files_verified": g_info["files_verified"],
+                "integrity_verified": g_info["integrity_verified"],
+                "release_pin_verified": g_info["release_pin_verified"],
             },
             "kit": {
                 "installed": g_info["available"],
                 "served": g_info["available"],
                 "installed_files_verified": g_info["files_verified"],
                 "reason_code": g_info["reason_code"],
+                "release_pin_verified": g_info["release_pin_verified"],
             },
             "modules": modules_map,
             "pages": pages,
@@ -806,13 +860,10 @@ def create_app(
     # ---- Optional static GUI dist/ or fallback landing page ------------
     @app.get("/", include_in_schema=False)
     def root_page(request: Request) -> Response:
-        dist_root = app.state.gui_dist_dir
-        if dist_root is not None:
-            target = _resolve_static_file(dist_root, "/")
-            if target is not None:
-                return Response(content=target.read_bytes(), media_type=_media_type(target))
+        if dist is not None:
+            return Response(content=dist.files["index.html"], media_type="text/html; charset=utf-8")
         if "application/json" in request.headers.get("accept", "").lower():
-            return JSONResponse(_build_status_payload(store, registry, gui_info()))
+            return JSONResponse({"service": "mile201"})
         html = (
             "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
             "<title>mile201 Runtime Host</title></head><body>"
@@ -826,7 +877,8 @@ def create_app(
             "<li><a href='/api/chat/sessions'>/api/chat/sessions</a></li>"
             "<li><a href='/api/gui/capabilities'>/api/gui/capabilities</a></li>"
             "<li><a href='/docs'>/docs</a> (OpenAPI)</li>"
-            "</ul></body></html>"
+            + ("<li><a href='/token-dashboard'>Gerätezugang</a></li>" if device_auth else "")
+            + "</ul></body></html>"
         )
         return HTMLResponse(content=html)
 
@@ -834,12 +886,11 @@ def create_app(
     def static_gui_catchall(full_path: str) -> Response:
         if full_path.startswith("api/") or full_path == "api":
             raise HTTPException(status_code=404, detail="api_route_not_found")
-        dist_root = app.state.gui_dist_dir
-        if dist_root is None:
+        if dist is None:
             raise HTTPException(status_code=404, detail="not_found")
-        target = _resolve_static_file(dist_root, f"/{full_path}")
-        if target is None:
+        asset = _serve_gui_asset(dist, f"/{full_path}")
+        if asset is None:
             raise HTTPException(status_code=404, detail="asset_not_found")
-        return Response(content=target.read_bytes(), media_type=_media_type(target))
+        return asset
 
     return app

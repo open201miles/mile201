@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from pathlib import Path
 from threading import Barrier
 
@@ -13,18 +14,34 @@ from fastapi.testclient import TestClient
 from mile201.adapters import AdapterRegistry
 from mile201.app import create_app, create_control_app
 from mile201.db import Mile201DB
+from mile201.device_auth import create_pairing_code
+from mile201.gui_dist import GuiDistError
+
+
+def local_client(app, *, raise_server_exceptions=True):
+    return TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000), raise_server_exceptions=raise_server_exceptions)
+
+
+def device_headers(client):
+    response = client.post(
+        "/api/device-auth/enroll",
+        headers={"Origin": str(client.base_url).rstrip("/")},
+        json={"code": create_pairing_code(client.app.state.db), "label": "Fixture device"},
+    )
+    assert response.status_code == 201
+    return {"Authorization": f"Bearer {response.json()['token']}"}
 
 
 def test_core_endpoints_crud_and_sessions(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "mile201.db")
-    client = TestClient(app)
+    client = local_client(app)
+    client.headers.update(device_headers(client))
 
     health = client.get("/health")
     assert health.status_code == 200
     h_data = health.json()
     assert h_data["status"] == "ok"
-    assert h_data["db_ok"] is True
-    assert h_data["journal_mode"] == "wal"
+    assert h_data == {"status": "ok", "service": "mile201"}
 
     status_resp = client.get("/api/status")
     assert status_resp.status_code == 200
@@ -111,8 +128,11 @@ def test_control_router_and_tray_compatibility(tmp_path: Path) -> None:
     main_app = create_app(db=db, adapters=adapters)
     ctrl_app = create_control_app(db=db, adapters=adapters)
 
-    main_client = TestClient(main_app)
-    ctrl_client = TestClient(ctrl_app)
+    main_client = local_client(main_app)
+    ctrl_client = local_client(ctrl_app)
+    headers = device_headers(main_client)
+    main_client.headers.update(headers)
+    ctrl_client.headers.update(headers)
 
     assert ctrl_client.post("/api/mode", json={"mode": "full"}).json()["mode"] == "full"
     assert ctrl_client.post("/api/think", json={"think": False}).json()["think"] is False
@@ -151,20 +171,33 @@ def test_control_router_and_tray_compatibility(tmp_path: Path) -> None:
     assert talk_res.json()["config"]["operating_mode"] == "handsfree"
 
 
-def test_static_gui_serving_and_path_traversal_guard(tmp_path: Path) -> None:
+@pytest.fixture
+def release_dist(tmp_path: Path) -> Path:
     dist_dir = tmp_path / "dist"
     (dist_dir / "tasks").mkdir(parents=True)
-    (dist_dir / "index.html").write_text("<html><body>mile201 GUI</body></html>", encoding="utf-8")
-    (dist_dir / "tasks" / "index.html").write_text("<html><body>Tasks Page</body></html>", encoding="utf-8")
+    assets = {
+        "index.html": b"<html><body>mile201 GUI</body></html>",
+        "tasks/index.html": b"<html><body>Tasks Page</body></html>",
+    }
+    for path, data in assets.items():
+        (dist_dir / path).write_bytes(data)
     (dist_dir / "dist-manifest.json").write_text(
-        json.dumps({"commit": "abc1234", "files": {"index.html": "deadbeef", "tasks/index.html": "cafebabe"}}),
+        json.dumps({
+            "schema": "ellmos-system-gui.dist.v1",
+            "source_commit": "a" * 40,
+            "files": {path: sha256(data).hexdigest() for path, data in assets.items()},
+        }),
         encoding="utf-8",
     )
+    return dist_dir
+
+
+def test_static_gui_serving_and_path_traversal_guard(tmp_path: Path, release_dist: Path) -> None:
     secret_file = tmp_path / "secret.txt"
     secret_file.write_text("do-not-expose", encoding="utf-8")
 
-    app = create_app(db_path=tmp_path / "mile201.db", gui_dist_dir=dist_dir)
-    client = TestClient(app)
+    app = create_app(db_path=tmp_path / "mile201.db", gui_dist_dir=release_dist)
+    client = local_client(app)
 
     root = client.get("/")
     assert root.status_code == 200
@@ -174,9 +207,14 @@ def test_static_gui_serving_and_path_traversal_guard(tmp_path: Path) -> None:
     assert sub.status_code == 200
     assert "Tasks Page" in sub.text
 
-    caps = client.get("/api/gui/capabilities").json()
+    assert client.get("/api/gui/capabilities").status_code == 401
+    caps = client.get("/api/gui/capabilities", headers=device_headers(client)).json()
     assert caps["gui"]["status"] == "installed"
     assert caps["gui"]["files_verified"] == 2
+    assert caps["gui"]["integrity_verified"] is True
+    assert caps["gui"]["release_pin_verified"] is None
+    assert caps["gui"]["source_commit"] == "a" * 40
+    assert client.get("/dist-manifest.json").content == (release_dist / "dist-manifest.json").read_bytes()
 
     # Path traversal blocked
     traversal = client.get("/../secret.txt")
@@ -185,12 +223,114 @@ def test_static_gui_serving_and_path_traversal_guard(tmp_path: Path) -> None:
     assert encoded_traversal.status_code == 404
 
 
+@pytest.mark.parametrize(("damage", "reason"), [
+    ("modified", "gui_dist_asset_hash_mismatch"),
+    ("missing", "gui_dist_file_set_mismatch"),
+    ("undeclared", "gui_dist_file_set_mismatch"),
+    ("missing_manifest", "gui_dist_manifest_missing"),
+    ("invalid_manifest", "gui_dist_manifest_invalid"),
+    ("duplicate_manifest_key", "gui_dist_manifest_invalid"),
+])
+def test_configured_gui_must_pass_manifest_verification(
+    tmp_path: Path, release_dist: Path, damage: str, reason: str,
+) -> None:
+    asset = release_dist / "tasks/index.html"
+    manifest = release_dist / "dist-manifest.json"
+    if damage == "modified":
+        asset.write_bytes(b"edited")
+    elif damage == "missing":
+        asset.unlink()
+    elif damage == "undeclared":
+        (release_dist / "undeclared.js").write_bytes(b"// unlisted")
+    elif damage == "missing_manifest":
+        manifest.unlink()
+    elif damage == "invalid_manifest":
+        manifest.write_text('{"schema":"wrong","files":{}}', encoding="utf-8")
+    else:
+        original = manifest.read_text(encoding="utf-8")
+        manifest.write_text(original.replace('"index.html":', '"index.html":"old","index.html":'), encoding="utf-8")
+    database = tmp_path / "mile201.db"
+    with pytest.raises(GuiDistError, match=reason):
+        create_app(db_path=database, gui_dist_dir=release_dist)
+    assert not database.exists()
+
+
+def test_gui_serves_only_startup_verified_bytes(tmp_path: Path, release_dist: Path) -> None:
+    app = create_app(db_path=tmp_path / "mile201.db", gui_dist_dir=release_dist)
+    client = local_client(app)
+    old_index = client.get("/").content
+    old_task = client.get("/tasks").content
+    old_manifest = client.get("/dist-manifest.json").content
+    (release_dist / "index.html").write_bytes(b"changed")
+    (release_dist / "tasks/index.html").unlink()
+    (release_dist / "dist-manifest.json").write_bytes(b"changed manifest")
+    (release_dist / "undeclared.js").write_bytes(b"// unlisted")
+
+    assert client.get("/").content == old_index
+    assert client.get("/tasks").content == old_task
+    assert client.get("/dist-manifest.json").content == old_manifest
+    assert client.get("/undeclared.js").status_code == 404
+
+
+def test_gui_accepts_external_manifest_pin_from_environment(
+    tmp_path: Path, release_dist: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = release_dist / "dist-manifest.json"
+    monkeypatch.setenv("MILE201_GUI_DIST", str(release_dist))
+    monkeypatch.setenv("MILE201_GUI_MANIFEST_SHA256", sha256(manifest.read_bytes()).hexdigest().upper())
+    with local_client(create_app(db_path=tmp_path / "mile201.db")) as client:
+        assert client.get("/").status_code == 200
+        headers = device_headers(client)
+        caps = client.get("/api/gui/capabilities", headers=headers).json()
+        assert caps["gui"]["integrity_verified"] is True
+        assert caps["gui"]["release_pin_verified"] is True
+        assert caps["kit"]["release_pin_verified"] is True
+        assert client.get("/api/status", headers=headers).json()["gui"]["release_pin_verified"] is True
+
+
+def test_gui_pin_rejects_replaced_manifest_even_if_assets_match(
+    tmp_path: Path, release_dist: Path,
+) -> None:
+    manifest = release_dist / "dist-manifest.json"
+    expected = sha256(manifest.read_bytes()).hexdigest()
+    modified = b"edited payload"
+    record = json.loads(manifest.read_bytes())
+    record["files"]["index.html"] = sha256(modified).hexdigest()
+    (release_dist / "index.html").write_bytes(modified)
+    manifest.write_text(json.dumps(record), encoding="utf-8")
+    db_file = tmp_path / "mile201.db"
+    with pytest.raises(GuiDistError, match="gui_dist_manifest_pin_mismatch"):
+        create_app(db_path=db_file, gui_dist_dir=release_dist, gui_manifest_sha256=expected)
+    assert not db_file.exists()
+
+
+@pytest.mark.parametrize("invalid", ["", "a" * 63, "g" * 64, "sha256:" + "a" * 64])
+def test_gui_rejects_malformed_pin(tmp_path: Path, release_dist: Path, invalid: str) -> None:
+    db_file = tmp_path / "mile201.db"
+    with pytest.raises(GuiDistError, match="gui_dist_manifest_pin_invalid"):
+        create_app(db_path=db_file, gui_dist_dir=release_dist, gui_manifest_sha256=invalid)
+    assert not db_file.exists()
+
+
+def test_gui_rejects_linked_asset_even_when_target_bytes_match(tmp_path: Path, release_dist: Path) -> None:
+    index = release_dist / "index.html"
+    outside = tmp_path / "outside.html"
+    outside.write_bytes(index.read_bytes())
+    index.unlink()
+    try:
+        index.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation unavailable")
+    with pytest.raises(GuiDistError, match="gui_dist_path_invalid"):
+        create_app(db_path=tmp_path / "mile201.db", gui_dist_dir=release_dist)
+
+
 def test_bearer_auth_protects_mutations(tmp_path: Path) -> None:
-    app = create_app(db_path=tmp_path / "mile201.db", auth_token="secret-token-201")
-    client = TestClient(app)
+    app = create_app(db_path=tmp_path / "mile201.db", auth_token="secret-token-201", device_auth=False)
+    client = local_client(app)
 
     assert client.get("/health").status_code == 200
-    assert client.get("/api/tasks").status_code == 200
+    assert client.get("/api/tasks").status_code == 401
     assert client.post("/api/tasks", json={"title": "Blocked"}).status_code == 401
     assert client.post(
         "/api/tasks",
@@ -210,7 +350,7 @@ def test_bearer_auth_protects_mutations(tmp_path: Path) -> None:
 def test_blank_prompt_has_field_error_and_writes_no_session(tmp_path: Path, prompt: str) -> None:
     db = Mile201DB(tmp_path / "shared.db")
     token = "synthetic-token"
-    with TestClient(create_control_app(db=db, auth_token=token)) as control:
+    with local_client(create_control_app(db=db, auth_token=token, device_auth=False)) as control:
         response = control.post(
             "/api/chat", headers={"Authorization": f"Bearer {token}"},
             json={"prompt": prompt, "chat_id": "blank"},
@@ -231,8 +371,8 @@ def test_chat_uses_canonical_session_id_on_both_listeners(tmp_path: Path) -> Non
     headers = {"Authorization": f"Bearer {token}"}
 
     with (
-        TestClient(create_app(db=db, auth_token=token, adapters=adapters)) as main,
-        TestClient(create_control_app(db=db, auth_token=token, adapters=adapters)) as control,
+        local_client(create_app(db=db, auth_token=token, device_auth=False, adapters=adapters)) as main,
+        local_client(create_control_app(db=db, auth_token=token, device_auth=False, adapters=adapters)) as control,
     ):
         for client, payload, expected_id in (
             (control, {"chat_id": "  session-1  "}, "session-1"),
@@ -286,11 +426,11 @@ def test_parallel_chat_turns_share_one_session(
         return client.post("/api/chat", headers=headers, json={"chat_id": chat_id, "prompt": prompt})
 
     with (
-        TestClient(
-            create_app(db_path=db_path, auth_token=token, adapters=adapters), raise_server_exceptions=False,
+        local_client(
+            create_app(db_path=db_path, auth_token=token, device_auth=False, adapters=adapters), raise_server_exceptions=False,
         ) as main,
-        TestClient(
-            create_control_app(db_path=db_path, auth_token=token, adapters=adapters),
+        local_client(
+            create_control_app(db_path=db_path, auth_token=token, device_auth=False, adapters=adapters),
             raise_server_exceptions=False,
         ) as control,
     ):
@@ -320,12 +460,12 @@ def test_parallel_chat_turns_share_one_session(
                 assert entry["content"] == message
                 expected_messages[entry["id"]] = entry
 
-        sessions = main.get("/api/chat/sessions").json()["sessions"]
+        sessions = main.get("/api/chat/sessions", headers=headers).json()["sessions"]
         assert [(session["id"], session["message_count"]) for session in sessions] == [(session_id, 4)]
         if existing:
             assert sessions[0]["title"] == "Original title"
             assert sessions[0]["metadata"] == {"source": "fixture"}
-        history = control.get("/api/history", params={"chat_id": session_id}).json()["messages"]
+        history = control.get("/api/history", headers=headers, params={"chat_id": session_id}).json()["messages"]
         assert {entry["id"]: entry for entry in history} == expected_messages
 
         duplicate = main.post("/api/chat/sessions", headers=headers, json={"id": f" {session_id} "})
@@ -343,7 +483,7 @@ def test_invalid_chat_id_is_rejected_before_chat_actions(tmp_path: Path, chat_id
 
     adapters = AdapterRegistry(specs=(), chat_handler=handle_chat)
     token = "synthetic-token"
-    with TestClient(create_control_app(db=db, auth_token=token, adapters=adapters)) as control:
+    with local_client(create_control_app(db=db, auth_token=token, device_auth=False, adapters=adapters)) as control:
         response = control.post(
             "/api/chat",
             headers={"Authorization": f"Bearer {token}"},

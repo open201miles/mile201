@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 
 VALID_TASK_STATUSES = ("open", "in_progress", "blocked", "review", "done", "cancelled")
 VALID_TASK_PRIORITIES = ("low", "normal", "high", "critical")
@@ -129,6 +129,27 @@ CREATE TABLE IF NOT EXISTS kv_state (
 );
 """
 
+_SCHEMA_V2_SQL = """
+CREATE TABLE IF NOT EXISTS gui_chat_turns (
+    chat_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    binding TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    PRIMARY KEY (chat_id, sequence)
+)
+"""
+
+_SCHEMA_V3_SQL = (
+    """CREATE TABLE IF NOT EXISTS device_credentials (
+        id TEXT PRIMARY KEY, label TEXT NOT NULL, digest TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL, revoked_at TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS device_pairings (
+        digest TEXT PRIMARY KEY, expires_at INTEGER NOT NULL
+    )""",
+)
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -136,11 +157,11 @@ def _utc_now() -> str:
 
 def default_db_path(workspace: Path | None = None) -> Path:
     """Resolve the default user-local ``mile201.db`` path."""
+    if workspace is not None:
+        return (Path(workspace).expanduser().resolve() / "state" / "mile201.db").resolve()
     env_path = os.environ.get("MILE201_DB_PATH")
     if env_path:
         return Path(env_path).expanduser().resolve()
-    if workspace is not None:
-        return (Path(workspace).expanduser().resolve() / "state" / "mile201.db").resolve()
     return (Path.home() / ".mile201" / "mile201.db").resolve()
 
 
@@ -250,16 +271,15 @@ class Mile201DB:
         """Create schema tables, enable WAL mode, record migration, and seed defaults."""
         with self._lock, self._connect(wal=True) as conn:
             conn.executescript(_SCHEMA_V1_SQL)
+            conn.execute("BEGIN")
+            conn.execute(_SCHEMA_V2_SQL)
+            for statement in _SCHEMA_V3_SQL:
+                conn.execute(statement)
             now = _utc_now()
-            existing = conn.execute(
-                "SELECT version FROM schema_migrations WHERE version = ?",
-                (SCHEMA_VERSION,),
-            ).fetchone()
-            if existing is None:
-                conn.execute(
-                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-                    (SCHEMA_VERSION, "initial_core_schema", now),
-                )
+            conn.executemany(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                [(1, "initial_core_schema", now), (2, "isolated_gui_chat_turns", now), (3, "local_device_auth", now)],
+            )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             for key, value in DEFAULT_KV_STATE.items():
                 conn.execute(
@@ -286,7 +306,10 @@ class Mile201DB:
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 ).fetchall()
             }
-        expected = {"schema_migrations", "tasks", "sessions", "messages", "modules", "kv_state"}
+        expected = {
+            "schema_migrations", "tasks", "sessions", "messages", "modules", "kv_state", "gui_chat_turns",
+            "device_credentials", "device_pairings",
+        }
         missing = sorted(expected - tables)
         return {
             "ok": len(missing) == 0,
@@ -297,16 +320,21 @@ class Mile201DB:
             "missing_tables": missing,
         }
 
-    def counts(self) -> dict[str, int]:
+    def counts(self, *, device_id: str | None = None) -> dict[str, int]:
         """Return lightweight row counts for core entities."""
+        prefix = f"device:{device_id}:" if device_id else ""
         with self._lock, self._connect() as conn:
             return {
                 "tasks": int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]),
                 "tasks_open": int(
                     conn.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('open', 'in_progress')").fetchone()[0]
                 ),
-                "sessions": int(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]),
-                "messages": int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]),
+                "sessions": int(conn.execute(
+                    "SELECT COUNT(*) FROM sessions WHERE substr(id, 1, ?) = ?", (len(prefix), prefix),
+                ).fetchone()[0]),
+                "messages": int(conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE substr(session_id, 1, ?) = ?", (len(prefix), prefix),
+                ).fetchone()[0]),
                 "modules": int(conn.execute("SELECT COUNT(*) FROM modules").fetchone()[0]),
                 "kv_keys": int(conn.execute("SELECT COUNT(*) FROM kv_state").fetchone()[0]),
             }
@@ -458,11 +486,20 @@ class Mile201DB:
         status: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        device_id: str | None = None,
     ) -> list[dict[str, Any]]:
         if status is not None and status not in VALID_SESSION_STATUSES:
             raise ValidationError(f"Unsupported session status: {status}")
-        where = "WHERE s.status = ?" if status is not None else ""
-        params: list[Any] = [status] if status is not None else []
+        if device_id is None:
+            where = "WHERE substr(s.id, 1, 7) != 'device:'"
+            params: list[Any] = []
+        else:
+            prefix = f"device:{device_id}:"
+            where = "WHERE substr(s.id, 1, ?) = ?"
+            params = [len(prefix), prefix]
+        if status is not None:
+            where += " AND s.status = ?"
+            params.append(status)
         params.extend([max(1, min(int(limit), 500)), max(0, int(offset))])
         sql = f"""
             SELECT s.*, COUNT(m.id) AS message_count
@@ -610,6 +647,66 @@ class Mile201DB:
                 (session_id, max(1, min(int(limit), 1000))),
             ).fetchall()
         return [_row_to_message(row) for row in rows]
+
+    def read_gui_chat_turns(self, chat_id: str, *, limit: int) -> list[sqlite3.Row]:
+        """Return recent private GUI turns in chronological order."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """SELECT sequence, binding, prompt, answer FROM gui_chat_turns
+                   WHERE chat_id = ? ORDER BY sequence DESC LIMIT ?""",
+                (chat_id, limit),
+            ).fetchall()
+        return rows[::-1]
+
+    def save_gui_chat_turn(self, chat_id: str, sequence: int, binding: str, prompt: str, answer: str) -> bool:
+        """Atomically commit a completed turn if its conversation has not advanced."""
+        with self._lock, self._connect() as conn:
+            result = conn.execute(
+                """INSERT INTO gui_chat_turns (chat_id, sequence, binding, prompt, answer)
+                   VALUES (?, ?, ?, ?, ?) ON CONFLICT(chat_id, sequence) DO NOTHING""",
+                (chat_id, sequence, binding, prompt, answer),
+            )
+            return result.rowcount == 1
+
+    def create_device_pairing(self, digest: str, *, now: int, expires_at: int) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM device_pairings WHERE expires_at <= ?", (now,))
+            conn.execute("INSERT INTO device_pairings VALUES (?, ?)", (digest, expires_at))
+
+    def enroll_device(self, pairing_digest: str, *, now: int, device_id: str, label: str, digest: str) -> bool:
+        with self._lock, self._connect() as conn:
+            claim = conn.execute(
+                "DELETE FROM device_pairings WHERE digest = ? AND expires_at > ?", (pairing_digest, now),
+            )
+            if claim.rowcount != 1:
+                return False
+            conn.execute(
+                "INSERT INTO device_credentials (id, label, digest, created_at) VALUES (?, ?, ?, ?)",
+                (device_id, label, digest, _utc_now()),
+            )
+            return True
+
+    def active_device(self, digest: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, label FROM device_credentials WHERE digest = ? AND revoked_at IS NULL", (digest,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, label, created_at, revoked_at FROM device_credentials ORDER BY created_at, id",
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def revoke_device(self, device_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            result = conn.execute(
+                "UPDATE device_credentials SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+                (_utc_now(), device_id),
+            )
+            return result.rowcount == 1
 
     # ------------------------------------------------------------------
     # Modules & KV State

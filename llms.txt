@@ -9,14 +9,14 @@ Last-checked: 2026-12-08
 ## What mile201 is
 
 mile201 is the slim, local-first public runtime host for the open201miles personal LLM assistant ecosystem.
-It provides a self-contained Python package (`mile201`), a SQLite WAL database (`mile201.db`), a FastAPI HTTP host (`:8000`) with optional static GUI `dist/` serving, a separate local control listener (`:8081`), fail-safe probes for optional `open201miles` modules, and a CLI (`mile201 init|status|doctor|serve`).
+It provides a self-contained Python package (`mile201`), a SQLite WAL database (`mile201.db`), a FastAPI HTTP host (`:8000`) with optional static GUI `dist/` serving, a separate local control listener (`:8081`), fail-safe probes for optional `open201miles` modules, and a CLI (`mile201 init|status|doctor|serve|devices`).
 
 ## Core package structure
 
 - `src/mile201/db.py`: SQLite WAL persistence (`mile201.db`) with versioned migrations and five core tables (`tasks`, `sessions`, `messages`, `modules`, `kv_state`).
-- `src/mile201/app.py`: FastAPI runtime host (`:8000`) and control API router (`:8081`) implementing `/health`, `/api/status`, `/api/tasks` (GET/POST/PATCH/PUT), `/api/modules`, `/api/chat/sessions`, `/api/chat`, `/api/history`, `/api/slots`, `/api/permissions`, `/api/talk/config`, `/api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin`, plus optional Bearer auth and path-traversal-safe static GUI `dist/` serving.
+- `src/mile201/app.py`: FastAPI runtime host (`:8000`) and control API router (`:8081`) implementing `/health`, `/api/status`, `/api/tasks` (GET/POST/PATCH/PUT), `/api/modules`, `/api/chat/sessions`, `/api/chat`, `/api/history`, `/api/slots`, `/api/permissions`, `/api/talk/config`, `/api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin`, with device authentication by default and path-traversal-safe static GUI `dist/` serving.
 - `src/mile201/adapters.py`: fail-safe optional adapter probes for `assistant-core`, `201miles-chat`, `usmc`, `lock-master`, `ticket-master`, `policy-registry`, `201miles-scheduler`, and `connectors`.
-- `src/mile201/cli.py`: CLI entry point (`mile201 init`, `mile201 status`, `mile201 doctor`, `mile201 serve`).
+- `src/mile201/cli.py`: CLI entry point (`mile201 init`, `mile201 status`, `mile201 doctor`, `mile201 serve`, `mile201 devices pair|list|revoke`).
 
 ## Key ecosystem repositories
 

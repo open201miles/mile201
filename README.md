@@ -117,11 +117,30 @@ mile201 status --json
 mile201 serve --host 127.0.0.1 --port 8000 --control-port 8081
 ```
 
-Optionally serve a static build from [`201miles-universal-gui`](https://github.com/open201miles/201miles-universal-gui) and protect mutations with a local Bearer token. Shared GUI and tray integration require separate verification.
+Optionally mount a verified static build from [`201miles-universal-gui`](https://github.com/open201miles/201miles-universal-gui) and pair a browser from the same workspace:
 
 ```bash
-mile201 serve --gui-dist /path/to/201miles-universal-gui/dist --auth-token your-local-token
+mile201 serve --workspace /path/to/workspace --gui-dist /path/to/201miles-universal-gui/dist
+# In a second local terminal:
+mile201 devices pair --workspace /path/to/workspace
 ```
+
+Open `http://127.0.0.1:8000/token-dashboard` and enter the one-time code within ten minutes.
+The host starts before any device is paired. Its minimal `/health` check is available without
+a device credential. The same credential authorizes protected endpoints on the main
+and Control ports. Use `mile201 devices list --workspace /path/to/workspace` to identify a
+device and `mile201 devices revoke DEVICE_ID --workspace /path/to/workspace` to revoke it.
+The dashboard also lets the current browser revoke its own credential.
+
+Database selection is the same for the host and all device commands. An explicit `--db` takes priority, followed by `--workspace`, then `MILE201_DB_PATH`. If an existing launch specifies both a workspace and an environment database elsewhere, pass that database with `--db` to keep using its existing data.
+
+The source manifest declares `runtime.host`. Start an API-only instance with an explicit workspace database:
+
+```bash
+python -m mile201 serve --db ./workspace/state/mile201.db --control-port 0
+```
+
+Starting this host through the adaptive installer still requires an exact public source binding and a runtime adapter.
 
 ### 2. Compose modular bundles with `201miles-adaptive-installer`
 
@@ -144,13 +163,36 @@ python tools/ocean_dev.py --rollback <workspace>/ocean-dev.activation-log.json
 
 ---
 
+## Local shared GUI chat
+
+Install the `201miles-chat` library in the runtime's Python environment and
+start the host with an explicitly selected local model:
+
+```bash
+mile201 serve --gui-dist /path/to/verified/dist --control-port 0 \
+  --gui-chat-base-url http://127.0.0.1:1234/v1 --gui-chat-model your-local-model
+```
+
+The model must expose an OpenAI-compatible API on the configured loopback
+address. The GUI sends to `POST /api/chat-control/chat` and checks
+`GET /api/chat-control/readiness`. The shared GUI forwards the paired browser's
+credential via its `device-fetch.js` helper. Completed turns are stored by
+device and conversation ID in the workspace database. Re-pairing the browser
+creates a new device identity. Changing the provider address or model requires
+a new chat. The transcript browser requires a separate integration.
+
+Existing API-only clients can use an explicitly enabled
+`mile201 serve --legacy-local-auth` instance with `MILE201_AUTH_TOKEN`.
+This mode requires the shared Bearer on reads and writes and starts only
+without a GUI distribution.
+
 ## HTTP & Control APIs
 
 When running `mile201 serve`, the runtime exposes real, database-backed read and write endpoints:
 
 | Method | Endpoint | Port | Purpose |
 |---|---|---|---|
-| `GET` | `/health` | `:8000`, `:8081` | Liveness, SQLite WAL status, schema version |
+| `GET` | `/health` | `:8000`, `:8081` | Public liveness check (status and service name) |
 | `GET` | `/api/status` | `:8000`, `:8081` | Combined runtime state, counts, adapter summary, active backend/mode |
 | `GET`, `POST` | `/api/tasks` | `:8000` | List/filter or create persistent tasks |
 | `GET`, `PATCH`, `PUT` | `/api/tasks/{id}` | `:8000` | Inspect or update tasks with optimistic `expected_version` CAS |
