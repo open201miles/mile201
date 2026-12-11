@@ -156,7 +156,8 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 | `GET`, `PATCH`, `PUT` | `/api/tasks/{id}` | `:8000` | Einzelne Aufgabe lesen oder per `expected_version`-CAS aktualisieren |
 | `GET`, `POST` | `/api/modules`, `/api/modules/refresh` | `:8000` | Status optionaler `open201miles`-Adapter lesen oder neu prüfen |
 | `GET`, `POST` | `/api/chat/sessions` | `:8000` | Persistente Chat-Sitzungen auflisten oder anlegen |
-| `GET`, `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Nachrichten einer Sitzung lesen oder speichern |
+| `GET` | `/api/chat/sessions/{id}` | `:8000` | Sitzung und Nachrichten lesen |
+| `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Eine Nachricht zur Sitzung hinzufügen |
 | `GET` | `/api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin` | `:8000` | Laufzeitfähigkeiten, Branding und Herkunftsangaben |
 | `GET`, `POST` | `/api/slots`, `/api/permissions`, `/api/talk/config` | `:8000`, `:8081` | Slot-Bindungen, Berechtigungen und Talk-Konfiguration |
 | `POST`, `GET` | `/api/chat`, `/api/history` | `:8000`, `:8081` | Chat-Prompt ausführen (`201miles-chat` oder lokaler Fallback) & Verlauf lesen |

@@ -156,7 +156,8 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `GET`, `PATCH`, `PUT` | `/api/tasks/{id}` | `:8000` | Inspect or update tasks with optimistic `expected_version` CAS |
 | `GET`, `POST` | `/api/modules`, `/api/modules/refresh` | `:8000` | Read or re-probe optional `open201miles` adapters |
 | `GET`, `POST` | `/api/chat/sessions` | `:8000` | List or create persistent chat sessions |
-| `GET`, `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Read or append session messages |
+| `GET` | `/api/chat/sessions/{id}` | `:8000` | Read a session and its messages |
+| `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Append a session message |
 | `GET` | `/api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin` | `:8000` | Runtime capability, branding, and origin metadata |
 | `GET`, `POST` | `/api/slots`, `/api/permissions`, `/api/talk/config` | `:8000`, `:8081` | Runtime slot bindings, capability permissions, and talk settings |
 | `POST`, `GET` | `/api/chat`, `/api/history` | `:8000`, `:8081` | Dispatch chat prompt (`201miles-chat` or local fallback) and fetch history |

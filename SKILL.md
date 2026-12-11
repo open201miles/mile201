@@ -25,7 +25,8 @@ description: "Schlanker, lokaler und öffentlicher Runtime-Host für das mile201
 - `GET /api/status` — Gesamtzustand, Zähler, Adapter-Statistik, aktiver Modus/Backend
 - `GET`, `POST /api/tasks` & `GET`, `PATCH`, `PUT /api/tasks/{id}` — Aufgabenverwaltung mit optionalem `expected_version`-CAS
 - `GET /api/modules` & `POST /api/modules/refresh` — Status der 8 öffentlichen Adapter (`assistant-core`, `201miles-chat`, `usmc`, `lock-master`, `ticket-master`, `policy-registry`, `201miles-scheduler`, `connectors`)
-- `GET`, `POST /api/chat/sessions` & `GET`, `POST /api/chat/sessions/{id}/messages` — Persistente Chat-Sitzungen und Nachrichten
+- Sitzungen auflisten und anlegen mit `GET /api/chat/sessions` und `POST /api/chat/sessions`.
+- Sitzung und Nachrichten lesen mit `GET /api/chat/sessions/{id}`. Eine Nachricht mit `POST /api/chat/sessions/{id}/messages` hinzufügen.
 - `GET /api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin` — Metadaten für `201miles-universal-gui`
 - Control-Endpunkte (`:8081` & `:8000`): `/api/chat`, `/api/history`, `/api/slots`, `/api/backends`, `/api/models`, `/api/mode`, `/api/think`, `/api/fackel`, `/api/permissions`, `/api/talk/config`
 
