@@ -140,6 +140,8 @@ Mit `mile201 devices revoke GERÄTE_ID --workspace /pfad/zum/workspace` kannst
 du ein einzelnes Gerät widerrufen. Im Dashboard kannst du den aktuellen Browser
 abmelden und seine Gerätekennung widerrufen.
 
+Host und Gerätebefehle wählen dieselbe Datenbank. Vorrang hat `--db`, danach folgen `--workspace` und die Umgebungsvariable `MILE201_DB_PATH`. Falls ein bestehender Startbefehl einen Workspace angibt und die Umgebungsvariable auf eine andere Datenbank verweist, gib deren Pfad mit `--db` an, um Deine vorhandenen Daten weiterzuverwenden.
+
 Für den Start über den adaptiven Installer fehlen noch die Bindung an einen exakten öffentlichen Quellcommit und der Laufzeitadapter.
 
 ### 2. Modulare Bundles über `201miles-adaptive-installer` zusammensetzen

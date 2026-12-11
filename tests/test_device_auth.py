@@ -161,7 +161,7 @@ def test_device_operator_explicit_workspace_and_db_override_inherited_database(t
     workspace = ["--workspace", str(tmp_path / "actual")]
     assert main(["devices", "pair", *workspace]) == 0
     passcode = re.search(r"m201p_[A-Za-z0-9_-]{43}", capsys.readouterr().out).group(0)
-    with local_client(create_app(db=inherited)) as other, local_client(create_app(db=workspace_db)) as actual:
+    with local_client(create_app(db=inherited)) as other, local_client(create_app(workspace=tmp_path / "actual")) as actual:
         assert _enroll(other, passcode).status_code == 403
         enrolled = _enroll(actual, passcode).json()
         assert main(["devices", "revoke", enrolled["id"], *workspace, "--db", str(inherited.path)]) == 1

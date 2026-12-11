@@ -157,11 +157,11 @@ def _utc_now() -> str:
 
 def default_db_path(workspace: Path | None = None) -> Path:
     """Resolve the default user-local ``mile201.db`` path."""
+    if workspace is not None:
+        return (Path(workspace).expanduser().resolve() / "state" / "mile201.db").resolve()
     env_path = os.environ.get("MILE201_DB_PATH")
     if env_path:
         return Path(env_path).expanduser().resolve()
-    if workspace is not None:
-        return (Path(workspace).expanduser().resolve() / "state" / "mile201.db").resolve()
     return (Path.home() / ".mile201" / "mile201.db").resolve()
 
 

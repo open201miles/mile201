@@ -132,6 +132,8 @@ and Control ports. Use `mile201 devices list --workspace /path/to/workspace` to 
 device and `mile201 devices revoke DEVICE_ID --workspace /path/to/workspace` to revoke it.
 The dashboard also lets the current browser revoke its own credential.
 
+Database selection is the same for the host and all device commands. An explicit `--db` takes priority, followed by `--workspace`, then `MILE201_DB_PATH`. If an existing launch specifies both a workspace and an environment database elsewhere, pass that database with `--db` to keep using its existing data.
+
 The source manifest declares `runtime.host`. Start an API-only instance with an explicit workspace database:
 
 ```bash

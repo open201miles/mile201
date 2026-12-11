@@ -270,12 +270,7 @@ def _cmd_devices(args: argparse.Namespace) -> int:
     if args.device_command == "pair" and not sys.stdout.isatty():
         print("mile201 devices pair: run this command in an interactive terminal", file=sys.stderr)
         return 1
-    if args.db:
-        db = Mile201DB(db_path=args.db)
-    elif args.workspace:
-        db = Mile201DB(db_path=Path(args.workspace).expanduser() / "state" / "mile201.db")
-    else:
-        db = _resolve_db(None, None)
+    db = _resolve_db(args.db, args.workspace)
     if not db.path.is_file():
         print("mile201 devices: start the runtime or initialize its workspace database first", file=sys.stderr)
         return 1

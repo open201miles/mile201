@@ -17,7 +17,7 @@ description: "Schlanker, lokaler und öffentlicher Runtime-Host für das mile201
 |---|---|---|---|
 | **A — Diagnose & Status** | `mile201 status --json`, `mile201 doctor --json` | Rein lesend (oder schreibgeschützter Health-Check), prüft DB, Web-Stack und optionale Adapter | Umgebungscheck, CI, automatische Bestandsaufnahme |
 | **B — Initialisierung & Python-API** | `mile201 init --json`, `Mile201DB`, `AdapterRegistry` | Legt `mile201.db` im WAL-Modus an, synchronisiert Adapter-Status, verwaltet `tasks`/`sessions`/`messages`/`kv_state` | Einbettung in Python-Skripte, lokale Tests, Workspace-Setup |
-| **C — HTTP Runtime & Control API** | `mile201 serve --host 127.0.0.1 --port 8000 --control-port 8081` | Startet FastAPI-Host (`:8000`) + Control-API (`:8081`) mit optionaler Bearer-Auth und optionaler statischer Dateiauslieferung | Lokaler Assistenz-Betrieb und lokale API-Clients |
+| **C — HTTP Runtime & Control API** | `mile201 serve --host 127.0.0.1 --port 8000 --control-port 8081` | Startet FastAPI-Host (`:8000`) + Control-API (`:8081`) mit standardmäßiger Geräteanmeldung und optionaler statischer Dateiauslieferung | Lokaler Assistenz-Betrieb und lokale API-Clients |
 
 ## Wichtige Endpunkte
 

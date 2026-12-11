@@ -41,6 +41,7 @@ def test_default_db_path_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     override = tmp_path / "custom.db"
     monkeypatch.setenv("MILE201_DB_PATH", str(override))
     assert default_db_path() == override.resolve()
+    assert default_db_path(tmp_path) == ws_path
 
 
 def test_tasks_crud_and_optimistic_locking(tmp_path: Path) -> None:
