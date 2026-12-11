@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -49,8 +51,6 @@ def test_cli_doctor_fails_when_gui_dist_missing(tmp_path: Path, capsys: pytest.C
 
 
 def test_python_module_entrypoint_version() -> None:
-    import os
-
     root = Path(__file__).resolve().parent.parent
     env = dict(os.environ)
     src_path = str(root / "src")
@@ -64,3 +64,21 @@ def test_python_module_entrypoint_version() -> None:
     )
     assert proc.returncode == 0
     assert "mile201" in proc.stdout
+
+
+def test_serve_aborts_when_its_control_port_cannot_bind(tmp_path: Path) -> None:
+    src = Path(__file__).resolve().parents[1] / "src"
+    env = {**os.environ, "PYTHONPATH": str(src)}
+    with socket.socket() as blocked:
+        if sys.platform == "win32":
+            blocked.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        blocked.bind(("127.0.0.1", 0))
+        blocked.listen()
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "mile201", "serve", "--workspace", str(tmp_path),
+             "--host", "127.0.0.1", "--port", "0", "--control-port", str(blocked.getsockname()[1])],
+            capture_output=True, text=True, env=env, timeout=20,
+        )
+
+    assert result.returncode == 1
+    assert "control listener did not start" in result.stderr

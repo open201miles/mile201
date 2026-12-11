@@ -13,7 +13,7 @@ from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from mile201.adapters import AdapterRegistry
 from mile201.db import (
@@ -111,6 +111,13 @@ class ChatPromptRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=100000)
     chat_id: str = Field(default="tray-prompt", min_length=1, max_length=120)
     mode: str | None = Field(default=None)
+
+    @field_validator("prompt")
+    @classmethod
+    def validate_prompt(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Prompt must not be blank")
+        return value
 
 
 class PermissionsUpdateRequest(BaseModel):

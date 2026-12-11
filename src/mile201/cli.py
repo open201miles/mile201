@@ -5,10 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import socket
 import sqlite3
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -197,41 +197,52 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         include_control_routes=True,
     )
 
-    control_server: uvicorn.Server | None = None
-    control_thread: threading.Thread | None = None
+    settings = dict(host=args.host, log_level=args.log_level, workers=1)
+    if not args.control_port or args.control_port == args.port:
+        uvicorn.run(main_app, port=args.port, **settings)
+        return 0
 
-    if args.control_port and args.control_port != args.port:
-        control_app = create_control_app(
-            db=db,
-            auth_token=args.auth_token,
-            adapters=adapters,
-        )
-        ctrl_cfg = uvicorn.Config(
-            control_app,
-            host=args.host,
-            port=args.control_port,
-            log_level=args.log_level,
-            workers=1,
-        )
-        control_server = uvicorn.Server(ctrl_cfg)
-        control_thread = threading.Thread(target=control_server.run, daemon=True, name="mile201-control-api")
-        control_thread.start()
-        time.sleep(0.05)
+    control_app = create_control_app(db=db, auth_token=args.auth_token, adapters=adapters)
+    main_server = uvicorn.Server(uvicorn.Config(main_app, port=args.port, **settings))
+    control_ready = threading.Event()
+    stopping = threading.Event()
+    control_failed = threading.Event()
 
+    class ControlServer(uvicorn.Server):
+        async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+            await super().startup(sockets)
+            control_ready.set()
+
+    control_server = ControlServer(uvicorn.Config(control_app, port=args.control_port, **settings))
+
+    def run_control() -> None:
+        try:
+            control_server.run()
+        finally:
+            if not stopping.is_set():
+                control_failed.set()
+                main_server.should_exit = True
+            control_ready.set()
+
+    control_thread = threading.Thread(target=run_control, daemon=True, name="mile201-control-api")
+    control_thread.start()
     try:
-        uvicorn.run(
-            main_app,
-            host=args.host,
-            port=args.port,
-            log_level=args.log_level,
-            workers=1,
-        )
+        # Uvicorn sets started only after binding the requested listener.
+        if not control_ready.wait(timeout=10) or not control_server.started or control_failed.is_set():
+            print(f"mile201 serve: control listener did not start on {args.host}:{args.control_port}", file=sys.stderr)
+            return 1
+        main_server.run()
+    except KeyboardInterrupt:
+        pass
     finally:
-        if control_server is not None:
-            control_server.should_exit = True
-        if control_thread is not None and control_thread.is_alive():
-            control_thread.join(timeout=3.0)
-    return 0
+        stopping.set()
+        control_server.should_exit = True
+        control_thread.join(timeout=3.0)
+
+    if control_failed.is_set():
+        print(f"mile201 serve: control listener stopped on {args.host}:{args.control_port}", file=sys.stderr)
+        return 1
+    return 0 if main_server.started else 1
 
 
 def build_parser() -> argparse.ArgumentParser:

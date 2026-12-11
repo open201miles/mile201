@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from mile201.adapters import AdapterRegistry
@@ -201,3 +202,18 @@ def test_bearer_auth_protects_mutations(tmp_path: Path) -> None:
         headers={"Authorization": "Bearer secret-token-201"},
     )
     assert allowed.status_code == 201
+
+
+@pytest.mark.parametrize("prompt", ["", " \t\n", "\u2003"])
+def test_blank_prompt_has_field_error_and_writes_no_session(tmp_path: Path, prompt: str) -> None:
+    db = Mile201DB(tmp_path / "shared.db")
+    token = "synthetic-token"
+    with TestClient(create_control_app(db=db, auth_token=token)) as control:
+        response = control.post(
+            "/api/chat", headers={"Authorization": f"Bearer {token}"},
+            json={"prompt": prompt, "chat_id": "blank"},
+        )
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "prompt"]
+    assert db.get_session("blank") is None

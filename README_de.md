@@ -33,11 +33,11 @@
 
 ## Was mile201 ist
 
-**mile201** ist der leichtgewichtige, öffentlich installierbare Laufzeitkern des [`open201miles`](https://github.com/open201miles)-Ökosystems. Statt eines unübersichtlichen Monolithen liefert **mile201** ein klares, prüfbares Python- + SQLite- + FastAPI-Fundament, das direkt mit den modularen Einzelpaketen aus `open201miles` zusammenspielt und die gemeinsame Oberfläche [`201miles-universal-gui`](https://github.com/open201miles/201miles-universal-gui) sowie [`201miles-tray`](https://github.com/open201miles/201miles-tray) bedient.
+**mile201** ist der leichtgewichtige, öffentlich installierbare Laufzeitkern des [`open201miles`](https://github.com/open201miles)-Ökosystems. Statt eines unübersichtlichen Monolithen liefert **mile201** ein klares, prüfbares Python- + SQLite- + FastAPI-Fundament, das direkt mit den modularen Einzelpaketen aus `open201miles` zusammenspielt. Diese eigenständige Fassung bietet eine Laufzeit-API, einen separaten lokalen Control-Listener und optionale statische Dateiauslieferung.
 
 - **100 % öffentlich & eigenständig** — installiert sauber aus öffentlichen Abhängigkeiten (`fastapi`, `uvicorn`, `pydantic`), ohne proprietäre oder private Laufzeitpakete.
 - **Schlanke SQLite-WAL-Datenbank (`mile201.db`)** — versioniertes Schema mit fünf klaren Kerntabellen (`tasks`, `sessions`, `messages`, `modules`, `kv_state`).
-- **Echte Schreib- und Lese-APIs** — bedient `:8000` (Kern-API + optionales statisches GUI-`dist/`) und `:8081` (Tray-kompatible Control-API) direkt nach dem Start.
+- **Echte Schreib- und Lese-APIs** — bedient `:8000` (Kern-API + optionales statisches GUI-`dist/`) und `:8081` (lokale Control-API) direkt nach dem Start.
 - **Ausfallsichere optionale Adapter** — erkennt installierte `open201miles`-Module (`assistant-core`, `201miles-chat`, `usmc`, `lock-master`, `ticket-master`, `policy-registry`, `201miles-scheduler`, `connectors`) und degradiert sauber, wenn ein Paket nicht installiert ist.
 - **Deklarativ komponierbar** — wird gemeinsam mit [`201miles-bundles`](https://github.com/open201miles/201miles-bundles) und [`201miles-adaptive-installer`](https://github.com/open201miles/201miles-adaptive-installer) SHA-256-verifiziert und rückrollbar zusammengesetzt.
 
@@ -53,8 +53,8 @@ flowchart TD
     classDef recipe fill:#f3e8ff,stroke:#9333ea,stroke-width:2px,color:#6b21a8
 
     subgraph Surfaces["1. Bedien- & Desktop-Oberflächen"]
-        GUI["201miles-universal-gui\n(Statisches dist/ auf :8000)"]:::surface
-        TRAY["201miles-tray\n(Desktop-Steuerung auf :8081)"]:::surface
+        GUI["Optionales statisches dist/\n(auf :8000)"]:::surface
+        TRAY["Lokale API-Clients\n(Control-API auf :8081)"]:::surface
         CLI["mile201 CLI\n(init | status | doctor | serve)"]:::surface
     end
 
@@ -113,11 +113,11 @@ mile201 init --json
 mile201 doctor --json
 mile201 status --json
 
-# 3. Runtime-Host (:8000) und Tray-kompatible Control-API (:8081) starten
+# 3. Runtime-Host (:8000) und lokale Control-API (:8081) starten
 mile201 serve --host 127.0.0.1 --port 8000 --control-port 8081
 ```
 
-Optional lässt sich ein verifizierter statischer Build aus [`201miles-universal-gui`](https://github.com/open201miles/201miles-universal-gui) direkt einbinden und Schreibzugriffe mit einem lokalen Bearer-Token schützen:
+Optional lässt sich ein statischer Build aus [`201miles-universal-gui`](https://github.com/open201miles/201miles-universal-gui) direkt einbinden und Schreibzugriffe mit einem lokalen Bearer-Token schützen. Die gemeinsame GUI und die Tray-Anbindung erfordern eine separate Abnahme.
 
 ```bash
 mile201 serve --gui-dist /pfad/zu/201miles-universal-gui/dist --auth-token lokales-token
@@ -157,10 +157,10 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 | `GET`, `POST` | `/api/modules`, `/api/modules/refresh` | `:8000` | Status optionaler `open201miles`-Adapter lesen oder neu prüfen |
 | `GET`, `POST` | `/api/chat/sessions` | `:8000` | Persistente Chat-Sitzungen auflisten oder anlegen |
 | `GET`, `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Nachrichten einer Sitzung lesen oder speichern |
-| `GET` | `/api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin` | `:8000` | GUI-Fähigkeiten, Branding und geprüfte Backend-Herkunft |
+| `GET` | `/api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin` | `:8000` | Laufzeitfähigkeiten, Branding und Herkunftsangaben |
 | `GET`, `POST` | `/api/slots`, `/api/permissions`, `/api/talk/config` | `:8000`, `:8081` | Slot-Bindungen, Berechtigungen und Talk-Konfiguration |
 | `POST`, `GET` | `/api/chat`, `/api/history` | `:8000`, `:8081` | Chat-Prompt ausführen (`201miles-chat` oder lokaler Fallback) & Verlauf lesen |
-| `POST` | `/api/backend`, `/api/model`, `/api/mode`, `/api/think`, `/api/fackel`, `/api/max_tool_rounds` | `:8000`, `:8081` | Steuer-Endpunkte kompatibel zu `201miles-tray` |
+| `POST` | `/api/backend`, `/api/model`, `/api/mode`, `/api/think`, `/api/fackel`, `/api/max_tool_rounds` | `:8000`, `:8081` | Lokale Runtime-Steuerung |
 
 ---
 
