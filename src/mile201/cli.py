@@ -1,0 +1,297 @@
+"""CLI for the mile201 local-first runtime host."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import platform
+import socket
+import sqlite3
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Sequence
+
+from mile201.adapters import AdapterRegistry
+from mile201.app import RUNTIME_VERSION, create_app, create_control_app
+from mile201.db import Mile201DB, default_db_path
+
+
+def _resolve_db(db_path: str | None, workspace: str | None) -> Mile201DB:
+    ws = Path(workspace).expanduser().resolve() if workspace else None
+    resolved = Path(db_path).expanduser().resolve() if db_path else default_db_path(ws)
+    return Mile201DB(db_path=resolved, workspace=ws)
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    db = _resolve_db(args.db, args.workspace)
+    init_info = db.init()
+    registry = AdapterRegistry()
+    synced = registry.sync_to_db(db)
+    payload = {
+        "ok": True,
+        "version": RUNTIME_VERSION,
+        "db_path": init_info["db_path"],
+        "schema_version": init_info["schema_version"],
+        "journal_mode": init_info["journal_mode"],
+        "adapters_probed": len(synced),
+        "adapters_available": sum(1 for m in synced if m["status"] == "available"),
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"mile201 initialized: {payload['db_path']}")
+        print(f"Schema v{payload['schema_version']} ({payload['journal_mode']} mode)")
+        print(f"Adapters: {payload['adapters_available']}/{payload['adapters_probed']} available")
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    db = _resolve_db(args.db, args.workspace)
+    initialized = db.path.exists()
+    if initialized:
+        health = db.health_check()
+        counts = db.counts()
+        modules = db.list_modules()
+        backend = db.get_kv("runtime.backend", "local")
+        model = db.get_kv("runtime.model", "")
+        mode = db.get_kv("runtime.mode", "safe")
+    else:
+        health = {"ok": False, "db_path": str(db.path), "journal_mode": "uninitialized", "schema_version": 0}
+        counts = {"tasks": 0, "tasks_open": 0, "sessions": 0, "messages": 0, "modules": 0, "kv_keys": 0}
+        modules = []
+        backend = "local"
+        model = ""
+        mode = "safe"
+    payload = {
+        "ok": bool(health["ok"]),
+        "initialized": initialized,
+        "version": RUNTIME_VERSION,
+        "db_path": str(db.path),
+        "schema_version": health["schema_version"],
+        "journal_mode": health["journal_mode"],
+        "runtime": {"backend": backend, "model": model, "mode": mode},
+        "counts": counts,
+        "modules": [
+            {"id": m["id"], "status": m["status"], "version": m["version"]}
+            for m in modules
+        ],
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        state = "ready" if initialized and health["ok"] else "not initialized (run 'mile201 init')"
+        print(f"mile201 v{RUNTIME_VERSION} [{state}]")
+        print(f"DB: {payload['db_path']} (schema v{payload['schema_version']}, {payload['journal_mode']})")
+        print(f"Mode: {mode} | Backend: {backend} | Tasks: {counts['tasks']} | Sessions: {counts['sessions']}")
+    return 0
+
+
+def _check_gui_dist(gui_dist: str | None) -> dict[str, Any]:
+    if not gui_dist:
+        return {"configured": False, "ok": True, "detail": "optional static GUI dist not configured"}
+    dist_path = Path(gui_dist).expanduser().resolve()
+    has_index = (dist_path / "index.html").is_file()
+    return {
+        "configured": True,
+        "ok": has_index,
+        "path": str(dist_path),
+        "detail": "index.html present" if has_index else "index.html missing",
+    }
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    db = _resolve_db(args.db, args.workspace)
+    checks: list[dict[str, Any]] = []
+
+    py_ok = sys.version_info >= (3, 10)
+    checks.append({
+        "name": "python_version",
+        "ok": py_ok,
+        "detail": f"{platform.python_version()} (>=3.10 required)",
+    })
+
+    checks.append({
+        "name": "sqlite3_runtime",
+        "ok": True,
+        "detail": f"SQLite {sqlite3.sqlite_version}",
+    })
+
+    try:
+        import fastapi  # noqa: F401
+        import uvicorn  # noqa: F401
+        web_ok = True
+        web_detail = "fastapi and uvicorn importable"
+    except Exception as exc:
+        web_ok = False
+        web_detail = f"import error: {exc}"
+    checks.append({"name": "web_stack", "ok": web_ok, "detail": web_detail})
+
+    db_parent_writable = False
+    try:
+        db.path.parent.mkdir(parents=True, exist_ok=True)
+        probe_file = db.path.parent / ".mile201_write_probe"
+        probe_file.write_text("ok", encoding="utf-8")
+        probe_file.unlink()
+        db_parent_writable = True
+        db_dir_detail = f"writable ({db.path.parent})"
+    except OSError as exc:
+        db_dir_detail = f"not writable ({exc})"
+    checks.append({"name": "state_directory", "ok": db_parent_writable, "detail": db_dir_detail})
+
+    if db.path.exists():
+        db_health = db.health_check()
+        checks.append({
+            "name": "database",
+            "ok": bool(db_health["ok"]),
+            "detail": f"schema v{db_health['schema_version']}, journal={db_health['journal_mode']}",
+        })
+    else:
+        checks.append({
+            "name": "database",
+            "ok": True,
+            "detail": "uninitialized (will be created on 'mile201 init' or 'serve')",
+        })
+
+    gui_check = _check_gui_dist(args.gui_dist)
+    checks.append({
+        "name": "gui_dist",
+        "ok": gui_check["ok"],
+        "detail": gui_check["detail"],
+    })
+
+    adapters = [item.to_dict() for item in AdapterRegistry().probe_all()]
+    healthy = all(item["ok"] for item in checks)
+    payload = {
+        "ok": healthy,
+        "version": RUNTIME_VERSION,
+        "checks": checks,
+        "adapters": adapters,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"mile201 doctor v{RUNTIME_VERSION} — {'PASS' if healthy else 'FAIL'}")
+        for item in checks:
+            mark = "PASS" if item["ok"] else "FAIL"
+            print(f"  [{mark}] {item['name']}: {item['detail']}")
+        avail = sum(1 for a in adapters if a["available"])
+        print(f"  [INFO] adapters: {avail}/{len(adapters)} optional open201miles modules installed")
+    return 0 if healthy else 1
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    db = _resolve_db(args.db, args.workspace)
+    db.init()
+    adapters = AdapterRegistry()
+    adapters.sync_to_db(db)
+
+    gui_dist = Path(args.gui_dist).expanduser().resolve() if args.gui_dist else None
+    main_app = create_app(
+        db=db,
+        gui_dist_dir=gui_dist,
+        auth_token=args.auth_token,
+        adapters=adapters,
+        include_control_routes=True,
+    )
+
+    settings = dict(host=args.host, log_level=args.log_level, workers=1)
+    if not args.control_port or args.control_port == args.port:
+        uvicorn.run(main_app, port=args.port, **settings)
+        return 0
+
+    control_app = create_control_app(db=db, auth_token=args.auth_token, adapters=adapters)
+    main_server = uvicorn.Server(uvicorn.Config(main_app, port=args.port, **settings))
+    control_ready = threading.Event()
+    stopping = threading.Event()
+    control_failed = threading.Event()
+
+    class ControlServer(uvicorn.Server):
+        async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+            await super().startup(sockets)
+            control_ready.set()
+
+    control_server = ControlServer(uvicorn.Config(control_app, port=args.control_port, **settings))
+
+    def run_control() -> None:
+        try:
+            control_server.run()
+        finally:
+            if not stopping.is_set():
+                control_failed.set()
+                main_server.should_exit = True
+            control_ready.set()
+
+    control_thread = threading.Thread(target=run_control, daemon=True, name="mile201-control-api")
+    control_thread.start()
+    try:
+        # Uvicorn sets started only after binding the requested listener.
+        if not control_ready.wait(timeout=10) or not control_server.started or control_failed.is_set():
+            print(f"mile201 serve: control listener did not start on {args.host}:{args.control_port}", file=sys.stderr)
+            return 1
+        main_server.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stopping.set()
+        control_server.should_exit = True
+        control_thread.join(timeout=3.0)
+
+    if control_failed.is_set():
+        print(f"mile201 serve: control listener stopped on {args.host}:{args.control_port}", file=sys.stderr)
+        return 1
+    return 0 if main_server.started else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mile201",
+        description="mile201 — slim local-first runtime host CLI",
+    )
+    parser.add_argument("--version", action="version", version=f"mile201 {RUNTIME_VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize mile201.db and probe optional ecosystem adapters")
+    p_init.add_argument("--workspace", default=None, help="Workspace directory for state/mile201.db")
+    p_init.add_argument("--db", default=None, help="Explicit path to mile201.db")
+    p_init.add_argument("--json", action="store_true", help="Output JSON")
+    p_init.set_defaults(func=_cmd_init)
+
+    p_status = sub.add_parser("status", help="Show database, runtime state, and adapter summary")
+    p_status.add_argument("--workspace", default=None, help="Workspace directory")
+    p_status.add_argument("--db", default=None, help="Explicit path to mile201.db")
+    p_status.add_argument("--json", action="store_true", help="Output JSON")
+    p_status.set_defaults(func=_cmd_status)
+
+    p_doctor = sub.add_parser("doctor", help="Run local runtime and optional adapter diagnostics")
+    p_doctor.add_argument("--workspace", default=None, help="Workspace directory")
+    p_doctor.add_argument("--db", default=None, help="Explicit path to mile201.db")
+    p_doctor.add_argument("--gui-dist", default=None, help="Optional static GUI dist directory")
+    p_doctor.add_argument("--json", action="store_true", help="Output JSON")
+    p_doctor.set_defaults(func=_cmd_doctor)
+
+    p_serve = sub.add_parser("serve", help="Run the mile201 FastAPI host (:8000) and control API (:8081)")
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_serve.add_argument("--port", type=int, default=8000, help="Main HTTP port (default: 8000)")
+    p_serve.add_argument(
+        "--control-port",
+        type=int,
+        default=8081,
+        help="Optional secondary control port for tray compatibility (default: 8081, 0 to disable)",
+    )
+    p_serve.add_argument("--workspace", default=None, help="Workspace directory")
+    p_serve.add_argument("--db", default=None, help="Explicit path to mile201.db")
+    p_serve.add_argument("--gui-dist", default=None, help="Optional static GUI dist directory to serve")
+    p_serve.add_argument("--auth-token", default=None, help="Optional Bearer token for write endpoints")
+    p_serve.add_argument("--log-level", default="info", help="Uvicorn log level")
+    p_serve.set_defaults(func=_cmd_serve)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))

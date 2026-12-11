@@ -1,252 +1,241 @@
 <img src="assets/banner-201miles.png" width="100%" alt="mile201 banner: a buoy marked 201 at sea">
 
-# ellmos -- Extra Large Language Model Operating Systems
+# mile201
 
-*From a spring to a stream -- LLM operating systems that flow.*
+**The slim, local-first public runtime host for your personal LLM assistant.**
 
 **English** | [Deutsch](README_de.md)
 
-![License](https://img.shields.io/badge/License-MIT-green)
-![Status](https://img.shields.io/badge/Status-Active-brightgreen)
-![Python](https://img.shields.io/badge/Python-3.10+-blue?logo=python)
-![SQLite](https://img.shields.io/badge/Database-SQLite-003B57?logo=sqlite)
-![LLM-Ready](https://img.shields.io/badge/LLM-Ready-blueviolet?logo=openai)
-![Local-First](https://img.shields.io/badge/Architecture-Local--First-informational)
-![MCP](https://img.shields.io/badge/MCP-Supported-8A2BE2?logo=anthropic)
+[![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)](pyproject.toml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/)
+[![CI](https://github.com/open201miles/mile201/actions/workflows/ci.yml/badge.svg)](https://github.com/open201miles/mile201/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Database: SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20Mode-003B57.svg)](src/mile201/db.py)
+[![API: FastAPI](https://img.shields.io/badge/API-FastAPI%20%3A8000%20%7C%20%3A8081-009688.svg)](src/mile201/app.py)
+[![Local-First](https://img.shields.io/badge/architecture-Local--First%20%7C%20Zero--Egress-brightgreen.svg)](README.md#guarantees)
+[![LLM Ready](https://img.shields.io/badge/LLM--Ready-llms.txt%20%7C%20SKILL.md-orange.svg)](llms.txt)
 
-**ellmos** (XLLM-OS) is a local-first family of text-based operating systems for Large Language Models: agent memory, task state, MCP tools, skills, connector bridges, model routing, and multi-agent orchestration in small SQLite-backed projects. It is designed for people who want an AI operating layer they can inspect, run locally, and extend without a hosted platform.
+> **Quick Navigation:**
+> 1. [What mile201 is](#what-mile201-is)
+> 2. [Modular Architecture](#modular-architecture)
+> 3. [Quickstart Installation](#quickstart-installation)
+> 4. [HTTP & Control APIs](#http--control-apis)
+> 5. [Stages & Bundles (`marker` Recommended)](#stages--bundles-marker-recommended)
+> 6. [Core Ecosystem & Sister Utilities](#core-ecosystem--sister-utilities)
+> 7. [Guarantees](#guarantees)
+> 8. [Development & Testing](#development--testing)
+> 9. [License](#license)
 
 > [!NOTE]
-> **Machine-Readable Index**: For AI agents, LLM tool callers, and automated indexing engines, a full context directory and system breakdown is available in [`llms.txt`](llms.txt).
-
-> **Quick links:** [Organization](https://github.com/ellmos-ai) | [BACH](https://github.com/ellmos-ai/bach) | [Rinnsal](https://github.com/ellmos-ai/rinnsal) | [gardener](https://github.com/open201miles/gardener) | [llms.txt](llms.txt)
-
-## Start Here
-
-> [!TIP]
-> **🗺️ See it instead of reading it:** the interactive [module circuit map](https://ellmos-ai.github.io) shows all functional areas of the ecosystem, how they work together, and every public module — with a [skill library](https://ellmos-ai.github.io/skills.html) and a [stack composer](https://ellmos-ai.github.io/stack-composer.html) alongside.
-
-| If you are looking for... | Start with | Why |
-|---|---|---|
-| A full personal LLM operating system with GUI, skills, scheduler, bridges, and multi-agent workflows | [BACH](https://github.com/ellmos-ai/bach) | Largest ellmos system and the main integration point |
-| A lightweight Python infrastructure layer for memory, tasks, connectors, and chains | [Rinnsal](https://github.com/ellmos-ai/rinnsal) | Small, local-first, dependency-light foundation |
-| A minimal LLM-native SQLite experiment | [gardener](https://github.com/open201miles/gardener) | One-table operating substrate for simple agents |
-| Shared memory, model routing, chains, or parallel agent patterns | [USMC](https://github.com/open201miles/usmc), [clutch](https://github.com/open201miles/clutch), [MarbleRun](https://github.com/open201miles/marblerun), [swarm-ai](https://github.com/ellmos-ai/swarm-ai) | Standalone modules that can be combined with any OS tier |
-| MCP servers for Claude Code, Cursor, or other AI IDEs | [CodeCommander](https://github.com/open201miles/codecommander-mcp), [FileCommander](https://github.com/open201miles/filecommander-mcp), [n8n Manager](https://github.com/open201miles/n8n-manager-mcp), [ControlCenter](https://github.com/open201miles/controlcenter-mcp), [Homebase](https://github.com/open201miles/homebase-mcp), [ServerCommander](https://github.com/open201miles/servercommander-mcp) | Tool servers for code, files, workflows, local state, and local control planes |
+> Machine-readable index for AI agents: [`llms.txt`](llms.txt) · Agent skill definition: [`SKILL.md`](SKILL.md) · Interactive ecosystem map: [open201miles.github.io](https://open201miles.github.io) · Changes: [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 
-## Which OS Should I Use?
+## What mile201 is
 
-| Question | BACH | Rinnsal | gardener |
-|----------|------|---------|----------|
-| I want a full-featured agent OS with GUI, skills, and multi-agent orchestration | **Yes** | | |
-| I want lightweight LLM infrastructure with zero dependencies | | **Yes** | |
-| I want the simplest possible LLM-native OS (1 table, 4 functions) | | | **Yes** |
-| I need Telegram/Email/WhatsApp connectors | **Yes** | **Yes** | Planned |
-| I want to self-extend with new skills at runtime | **Yes** | | |
-| I want minimal footprint (~2k lines) | | **Yes** | **Yes** |
+**mile201** is the lightweight, publicly installable runtime kernel of the [`open201miles`](https://github.com/open201miles) ecosystem. Instead of forcing you into a large monolith, **mile201** gives you a clean, inspectable Python + SQLite + FastAPI foundation that connects directly to modular, standalone `open201miles` packages. This standalone release provides a runtime API, a separate local control listener, and optional static file serving.
 
----
-
-## The ellmos Family
-
-### BACH -- The stream that unites everything
-
-The full LLM operating system. 113+ handlers, 550+ tools, 1870+ skills, 71 workflow templates, 11 boss agents with 22 experts, PySide6 desktop GUI, scheduler, bridge system, and self-extension via `bach skills create`.
-
-```bash
-git clone https://github.com/ellmos-ai/bach.git
-cd bach && pip install -r requirements.txt
-python system/setup.py
-python bach.py --startup
-```
-
-**[Full BACH Documentation](https://github.com/ellmos-ai/bach)**
-
-### Rinnsal -- The trickle
-
-Lightweight LLM infrastructure: memory, tasks, connectors, chains. Zero external dependencies. Everything BACH does conceptually, but in ~2,000 lines for developers who want to build their own agent on top.
-
-```bash
-git clone https://github.com/ellmos-ai/rinnsal.git
-cd rinnsal && pip install -r requirements.txt
-```
-
-**[Full Rinnsal Documentation](https://github.com/ellmos-ai/rinnsal)**
-
-### gardener -- The zen garden
-
-LLM-native OS: one `everything` table, 4 functions, FTS5 full-text search -- split across two databases (`gardener.db` for system knowledge, `user.db` for your data) that one query searches together. Everything is searchable. The LLM *is* the agent -- gardener just provides the soil.
-
-```bash
-git clone https://github.com/open201miles/gardener.git
-cd gardener && pip install -r requirements.txt
-```
-
-**[Full gardener Documentation](https://github.com/open201miles/gardener)**
+- **100% public & self-contained** — installs cleanly from public dependencies (`fastapi`, `uvicorn`, `pydantic`) with zero proprietary or private runtime requirements.
+- **Slim SQLite WAL state (`mile201.db`)** — versioned schema across five clear core tables (`tasks`, `sessions`, `messages`, `modules`, `kv_state`).
+- **Real read/write runtime APIs** — serves `:8000` (core REST API + optional static GUI `dist/`) and `:8081` (local control API) out of the box.
+- **Fail-safe modular adapters** — discovers optional public `open201miles` modules (`assistant-core`, `201miles-chat`, `usmc`, `lock-master`, `ticket-master`, `policy-registry`, `201miles-scheduler`, `connectors`) and degrades cleanly when a module is not installed.
+- **Composable via recipes** — assembled alongside [`201miles-bundles`](https://github.com/open201miles/201miles-bundles) and [`201miles-adaptive-installer`](https://github.com/open201miles/201miles-adaptive-installer) with SHA-256 verification and exact rollback.
 
 ---
 
-## Architecture: 3 OS Layers + Pluggable Modules
+## Modular Architecture
 
+```mermaid
+flowchart TD
+    classDef surface fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,color:#0369a1
+    classDef kernel fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#92400e
+    classDef adapter fill:#ecfdf5,stroke:#059669,stroke-width:2px,color:#065f46
+    classDef recipe fill:#f3e8ff,stroke:#9333ea,stroke-width:2px,color:#6b21a8
+
+    subgraph Surfaces["1. Operator & Desktop Surfaces"]
+        GUI["Optional static dist/\n(via :8000)"]:::surface
+        TRAY["Local API clients\n(Control API via :8081)"]:::surface
+        CLI["mile201 CLI\n(init | status | doctor | serve)"]:::surface
+    end
+
+    subgraph Kernel["2. mile201 Runtime Host (src/mile201)"]
+        API["FastAPI Runtime Host :8000\n(/health, /api/tasks, /api/chat/sessions, /api/gui/*)"]:::kernel
+        CTRL["Control Router :8081\n(/api/status, /api/slots, /api/chat, /api/mode)"]:::kernel
+        DB["SQLite WAL State (mile201.db)\ntasks | sessions | messages | modules | kv_state"]:::kernel
+        ADP["AdapterRegistry (adapters.py)\nFail-safe probe & degradation"]:::kernel
+        API --> DB
+        CTRL --> DB
+        API --> ADP
+        CTRL --> ADP
+    end
+
+    subgraph Modules["3. Optional Public open201miles Modules"]
+        CHAT["201miles-chat & assistant-core\n(Chat Runtime & Notifications)"]:::adapter
+        MEM["usmc & policy-registry\n(Curated Memory & Policies)"]:::adapter
+        COORD["lock-master & ticket-master\n(Locks & Live Issue Capture)"]:::adapter
+        SCHED["201miles-scheduler & connectors\n(Jobs & Messaging Bridges)"]:::adapter
+    end
+
+    subgraph Composition["4. Declarative Composition & Standalone Tools"]
+        INST["201miles-adaptive-installer\n(Resolve, Verify SHA-256, Activate, Rollback)"]:::recipe
+        BUND["201miles-bundles\n(Ring 1, Ring 2 & marker Stage)"]:::recipe
+        TOOLS["13upto200\n(40+ Standalone File, Doc & Dev Utilities)"]:::recipe
+        BUND --> INST
+        INST --> CLI
+    end
+
+    GUI --> API
+    TRAY --> CTRL
+    CLI --> API
+    ADP -.->|"Optional hook"| CHAT
+    ADP -.->|"Optional hook"| MEM
+    ADP -.->|"Optional hook"| COORD
+    ADP -.->|"Optional hook"| SCHED
 ```
-+-------------------------------------------------+
-|              Choose Your OS Layer               |
-|                                                 |
-|   BACH (full)   Rinnsal (light)  gardener (min) |
-|   +---------+   +------------+   +----------+  |
-|   | 1870+   |   | Zero deps  |   | 1 table  |  |
-|   | skills  |   | Connectors |   | 4 funcs  |  |
-|   | 11 boss |   | Chains     |   | FTS5     |  |
-|   | agents  |   | Events     |   | = search |  |
-|   +----+----+   +-----+------+   +-----+----+  |
-|        +---------------+----------------+       |
-|                        |                        |
-|        +---------------+---------------+        |
-|        |    Pluggable Modules          |        |
-|        |                               |        |
-|        |  USMC      -- shared memory   |        |
-|        |  clutch    -- model routing   |        |
-|        |  MarbleRun -- agent chains    |        |
-|        |  swarm-ai  -- parallel LLMs   |        |
-|        +-------------------------------+        |
-+-------------------------------------------------+
+
+---
+
+## Quickstart Installation
+
+`mile201` requires **Python 3.10+**.
+
+### 1. Run the `mile201` Runtime Host directly
+
+```bash
+git clone https://github.com/open201miles/mile201.git
+cd mile201
+pip install -e .
+
+# 1. Initialize user-local mile201.db (WAL mode) and probe installed adapters
+mile201 init --json
+
+# 2. Check runtime health and optional ecosystem modules
+mile201 doctor --json
+mile201 status --json
+
+# 3. Start the runtime host (:8000) and local control API (:8081)
+mile201 serve --host 127.0.0.1 --port 8000 --control-port 8081
 ```
 
-### Detailed Comparison
+Optionally serve a static build from [`201miles-universal-gui`](https://github.com/open201miles/201miles-universal-gui) and protect mutations with a local Bearer token. Shared GUI and tray integration require separate verification.
 
-| | **BACH** | **Rinnsal** | **gardener** |
+```bash
+mile201 serve --gui-dist /path/to/201miles-universal-gui/dist --auth-token your-local-token
+```
+
+### 2. Compose modular bundles with `201miles-adaptive-installer`
+
+To assemble a reproducible workspace from cryptographic recipes (`SHA-256` pinned, dry-run first, transactionally reversible):
+
+```bash
+git clone https://github.com/open201miles/201miles-adaptive-installer.git
+git clone https://github.com/open201miles/201miles-bundles.git
+cd 201miles-adaptive-installer && pip install -e .
+
+# Preview Ring 1 composition (dry-run, zero filesystem mutations)
+python tools/ocean_dev.py --bundles-root ../201miles-bundles --ring 1
+
+# Apply into a sandboxed workspace
+python tools/ocean_dev.py --bundles-root ../201miles-bundles --ring 1 --apply
+
+# Roll back in strict reverse order
+python tools/ocean_dev.py --rollback <workspace>/ocean-dev.activation-log.json
+```
+
+---
+
+## HTTP & Control APIs
+
+When running `mile201 serve`, the runtime exposes real, database-backed read and write endpoints:
+
+| Method | Endpoint | Port | Purpose |
 |---|---|---|---|
-| **Philosophy** | Maximalist: everything integrated | Lightweight: zero dependencies | Minimalist: 1 table, 4 functions |
-| **Database** | SQLite (210+ tables) | SQLite (structured) | SQLite (1 table `everything` + FTS5, across 2 files) |
-| **Memory** | 6 memory types with decay, conflict detection, consolidation | Facts/Notes/Lessons/Sessions | Unified (memo/lesson/recall + decay) |
-| **Tasks** | Full GTD (priority, deadline, tags) | Priority + Status + Agent assignment | type='task' in everything |
-| **Tools** | 550+ specialized tools | CLI commands | 6 bridge+skin tools (extensible) |
-| **Skills/Agents** | 1870+ skills, 11 boss agents, 22 experts | None | None (the LLM is the agent) |
-| **Connectors** | Telegram, Email, WhatsApp | Telegram, Discord, Home Assistant | Planned (v0.2+) |
-| **GUI** | PySide6 Desktop + Web | CLI only | CLI only |
-| **Self-Extension** | `bach skills create` | No | No |
-| **Codebase** | ~50,000+ lines | ~2,000 lines | ~1,600 lines |
-| **Best for** | Power users, all-in-one | Developers wanting light infra | Minimalists, LLM-native experiments |
+| `GET` | `/health` | `:8000`, `:8081` | Liveness, SQLite WAL status, schema version |
+| `GET` | `/api/status` | `:8000`, `:8081` | Combined runtime state, counts, adapter summary, active backend/mode |
+| `GET`, `POST` | `/api/tasks` | `:8000` | List/filter or create persistent tasks |
+| `GET`, `PATCH`, `PUT` | `/api/tasks/{id}` | `:8000` | Inspect or update tasks with optimistic `expected_version` CAS |
+| `GET`, `POST` | `/api/modules`, `/api/modules/refresh` | `:8000` | Read or re-probe optional `open201miles` adapters |
+| `GET`, `POST` | `/api/chat/sessions` | `:8000` | List or create persistent chat sessions |
+| `GET` | `/api/chat/sessions/{id}` | `:8000` | Read a session and its messages |
+| `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Append a session message |
+| `GET` | `/api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin` | `:8000` | Runtime capability, branding, and origin metadata |
+| `GET`, `POST` | `/api/slots`, `/api/permissions`, `/api/talk/config` | `:8000`, `:8081` | Runtime slot bindings, capability permissions, and talk settings |
+| `POST`, `GET` | `/api/chat`, `/api/history` | `:8000`, `:8081` | Dispatch chat prompt (`201miles-chat` or local fallback) and fetch history |
+| `POST` | `/api/backend`, `/api/model`, `/api/mode`, `/api/think`, `/api/fackel`, `/api/max_tool_rounds` | `:8000`, `:8081` | Local runtime control endpoints |
 
 ---
 
-## Pluggable Modules
+## Stages & Bundles (`marker` Recommended)
 
-These modules integrate into any ellmos OS -- or work standalone:
+In the [`open201miles`](https://github.com/open201miles) ecosystem, **mile201** is assembled from declarative recipe bundles in [`201miles-bundles`](https://github.com/open201miles/201miles-bundles) and installed via [`201miles-adaptive-installer`](https://github.com/open201miles/201miles-adaptive-installer):
 
-| Module | Purpose | Key Feature | Repo |
+| Stage | Scope | Description | Status |
 |---|---|---|---|
-| **USMC** | Cross-agent shared memory | Confidence-based conflict resolution, change tracking | [open201miles/usmc](https://github.com/open201miles/usmc) |
-| **clutch** | Provider-neutral model routing | Auto-learning which model fits which task, budget zones | [open201miles/clutch](https://github.com/open201miles/clutch) |
-| **MarbleRun** | Chain orchestration | Autonomous multi-round agent loops with context handoff | [open201miles/marblerun](https://github.com/open201miles/marblerun) |
-| **swarm-ai** | Parallel LLM coordination | 5 patterns: Epstein, Hierarchy, Stigmergy, Consensus, Specialist | [ellmos-ai/swarm-ai](https://github.com/ellmos-ai/swarm-ai) |
+| **`marker` (Recommended)** | Runtime host + Universal GUI + Core modules | Curated full-experience tier combining `mile201` as `runtime.host`, `201miles-universal-gui`, Ring-1 core modules, and everyday integrations | In preparation in [`201miles-bundles`](https://github.com/open201miles/201miles-bundles) |
+| **Core (Ring 1)** | 5 core bundles | Working Memory, Memory & Human Context, Agents, Coordination Choice, Knowledge | Available in `201miles-bundles` |
+| **Breadth (Rings 1 + 2)** | 13 bundles | Adds Document Handler, Media Production, Daily Life, Voice & Media Assist, Health Assist, Finance Assist, Briefing, Knowledge Search Choice | Available in `201miles-bundles` |
 
-> **gardener has two roles, and both are current.** Run standalone, it is the minimal OS tier
-> described above: one table, four functions, FTS5 search. Composed into the **.MEMORY pillar**, it
-> is the organic cross-source index alongside [usmc](https://github.com/open201miles/usmc) (the curated
-> façade) and [taskplan](https://github.com/ellmos-ai/taskplan) (task state). Which role applies
-> depends on how you deploy it — see the [organization profile](https://github.com/ellmos-ai) for
-> the pillar view.
+Tailored domain stacks combine the core with single Ring-2 bundles (such as Document Handling, Media Production, Daily Life, Voice & Media Assist, Health Assist, Finance Assist, Briefing, or Knowledge Search).
 
 ---
 
-## MCP Servers
+## Core Ecosystem & Sister Utilities
 
-ellmos provides [Model Context Protocol](https://modelcontextprotocol.io/) servers for integration with Claude Code, Cursor, and other AI-powered IDEs:
+### Core `open201miles` Repositories
 
-| Server | Tools | Description | Install |
-|--------|-------|-------------|---------|
-| **[CodeCommander](https://github.com/open201miles/codecommander-mcp)** | 22 | Code analysis, refactoring, import management, JSON/encoding repair | `npm i -g ellmos-codecommander-mcp` |
-| **[FileCommander](https://github.com/open201miles/filecommander-mcp)** | 46 | File management, batch operations, process control, async search, cloud-lock checks | `npm i -g ellmos-filecommander-mcp` |
-| **[Clatcher](https://github.com/open201miles/clatcher-mcp)** | 12 | File repair, format conversion, duplicate detection, batch operations | `npm i -g ellmos-clatcher-mcp` |
-| **[n8n Manager](https://github.com/open201miles/n8n-manager-mcp)** | 18 | Create, update, back up, and manage n8n workflows | `npm i -g n8n-manager-mcp` |
-| **[ControlCenter](https://github.com/open201miles/controlcenter-mcp)** | 20 | Alpha control plane for local MCP servers, Claude profiles, policy audits | `npm i -g ellmos-controlcenter-mcp` |
-| **[Homebase](https://github.com/open201miles/homebase-mcp)** | 45 | Alpha MCP server for local LLM memory, knowledge, state, routing, testing, and orchestration | See repo README |
-| **[ServerCommander](https://github.com/open201miles/servercommander-mcp)** | 8 | Alpha MCP server for deploy dry-runs, mail status, log analysis, and server health checks | See repo README |
-| **[Blender-Use](https://github.com/open201miles/blender-use-mcp)** | 3 | Headless Blender asset QA: background render, FBX re-import verification, script execution | `npm i -g ellmos-blender-use-mcp` |
-| **[open-compute](https://github.com/open201miles/open-compute-mcp)** | 10 | Computer-use over MCP: screen capture, semantic UI targeting via Windows UIA, canonical actions | `npm i -g open-compute-mcp` |
+| Repository | Role |
+|---|---|
+| [`open201miles/mile201`](https://github.com/open201miles/mile201) | Slim public runtime host (`mile201` Python package, SQLite WAL state, FastAPI `:8000` / `:8081`) |
+| [`open201miles/201miles-adaptive-installer`](https://github.com/open201miles/201miles-adaptive-installer) | Verifiable recipe resolver, SHA-256 fetcher, sandboxed skill activator, and rollback engine |
+| [`open201miles/201miles-bundles`](https://github.com/open201miles/201miles-bundles) | Declarative recipe layer: bundle manifests, catalogs, and composition contracts (`marker` stage target) |
+| [`open201miles/201miles-universal-gui`](https://github.com/open201miles/201miles-universal-gui) | Shared Astro + Tauri desktop/web user interface for `mile201` |
+| [`open201miles/201miles-tray`](https://github.com/open201miles/201miles-tray) | Cross-platform system tray & quick-control client (`:8081` / `:8000`) |
+| [`open201miles/assistant-core`](https://github.com/open201miles/assistant-core) | Message orders and multi-channel notifications |
+| [`open201miles/201miles-chat`](https://github.com/open201miles/201miles-chat) | Provider-agnostic chat runtime and tool-use loop |
+| [`open201miles/usmc`](https://github.com/open201miles/usmc) | Shared SQLite memory for facts, notes, and lessons across agents |
+| [`open201miles/gardener`](https://github.com/open201miles/gardener) | Minimalist two-file SQLite knowledge & memory index |
+| [`open201miles/task-master`](https://github.com/open201miles/task-master) | Deterministic task selection and backlog tracking |
+| [`open201miles/lock-master`](https://github.com/open201miles/lock-master) | Portable multi-agent `LOCK*.txt` file-lock coordination and permissions |
+| [`open201miles/ticket-master`](https://github.com/open201miles/ticket-master) | Live issue capture and ticket routing |
+| [`open201miles/policy-registry`](https://github.com/open201miles/policy-registry) | Local-first policy, rule, and decision registry |
+| [`open201miles/201miles-scheduler`](https://github.com/open201miles/201miles-scheduler) | Deterministic interval and cron task scheduler |
+| [`open201miles/connectors`](https://github.com/open201miles/connectors) | Portable messaging bridges (Telegram, Discord, Signal, WhatsApp, Home Assistant, Webhook) |
+| [`open201miles/201miles-resources`](https://github.com/open201miles/201miles-resources) | Local RAM/compute arbitration and workload scheduling |
+| [`open201miles/skills`](https://github.com/open201miles/skills) | Portable `SKILL.md` library for agent workflows |
+| [`open201miles.github.io`](https://open201miles.github.io) | Interactive ecosystem circuit map, skill library, and stack composer |
 
----
+### Sister Organization: Standalone Tools ([`13upto200`](https://github.com/13upto200))
 
-## More Projects
-
-| Project | Description | Repo |
-|---|---|---|
-| **skills** | Pluggable skill library (dev, research, education, infrastructure) | [open201miles/skills](https://github.com/open201miles/skills) |
-| **n8n Workflow Manager** | Local-first manager for n8n workflows: graph viewer and editor, version history with a decision log, rollback, and multi-server sync (web UI, REST API, CLI) | [open201miles/n8n-workflow-manager](https://github.com/open201miles/n8n-workflow-manager) |
-| **ellmos-stack** | Self-hosted AI stack (Docker, Ollama, n8n, memory, knowledge base) | [open201miles/201miles-stack](https://github.com/open201miles/201miles-stack) |
-| **ellmos-tests** | Cross-OS test suite and benchmark reports | [open201miles/201miles-tests](https://github.com/open201miles/201miles-tests) |
-| **stacks** | Catalog and shared manifest schema for every stack in the family | [open201miles/stacks](https://github.com/open201miles/stacks) |
-| **agent-ops-stack** | Manifest-driven composition of the local agent-ops ecosystem | [open201miles/agent-ops-stack](https://github.com/open201miles/agent-ops-stack) |
-| **connectors** | Portable messaging connectors: Telegram, Discord, Signal, WhatsApp, Home Assistant, Webhook | [open201miles/connectors](https://github.com/open201miles/connectors) |
-| **open-compute** | Model-agnostic computer-use core for Claude, OpenAI CUA and mock backends | [open201miles/open-compute](https://github.com/open201miles/open-compute) |
-| **web-scraper** | Standalone web scraper with SSRF guard, extracted from BACH | [open201miles/web-scraper](https://github.com/open201miles/web-scraper) |
-| **taskplan** | Deterministic task selection so the backlog cannot hide | [ellmos-ai/taskplan](https://github.com/ellmos-ai/taskplan) |
-| **anonymizer** | Local-first document pseudonymization with fail-closed NER | [open201miles/anonymizer](https://github.com/open201miles/anonymizer) |
-| **report-forge** | Domain-neutral core for anonymizable report pipelines | [open201miles/report-forge](https://github.com/open201miles/report-forge) |
-| **project-docs-template** | Agent-ready project documentation template (START/STATE/TODO/DONE) | [open201miles/project-docs-template](https://github.com/open201miles/project-docs-template) |
-| **clirec** | Human-readable GUI demonstration recordings for CLI and agent workflows | [open201miles/clirec](https://github.com/open201miles/clirec) |
-| **ai-media-editor** | Local AI editing for video, audio and podcasts with local transcription | [open201miles/ai-media-editor](https://github.com/open201miles/ai-media-editor) |
-| **law-checker** | Source-grounded first-look legal assessments for German law | [ellmos-ai/law-checker](https://github.com/ellmos-ai/law-checker) |
-| **steuer-assistent** | Offline-first worksheet for German employee income-related expenses | [open201miles/steuer-assistent](https://github.com/open201miles/steuer-assistent) |
-| **worksheet-generator** | ICF-aware worksheets for pedagogical and therapeutic use | [open201miles/worksheet-generator](https://github.com/open201miles/worksheet-generator) |
-| **build-your-users-mind** | Per-user theory of mind: a decision avatar built from interaction logs | [open201miles/build-your-users-mind](https://github.com/open201miles/build-your-users-mind) |
+Outside the assistant core, [`13upto200`](https://github.com/13upto200) provides 40+ standalone, local-first desktop and CLI utilities for documents (`DokuZen`, `DokuReader`, `CleanMarkdown`, `LitZentrum`, `llm-note`), files & prompts (`ExplorerPro`, `KnowledgeDigest`, `ProFiler`, `ProSync`, `promptboard`, `SQLiteViewer`), and developer tooling (`DevCenter`, `CodeBox`, `ApiProber`, `githubbot-core`, `CareCenter-for-Codex`). Every tool runs independently without requiring `mile201`.
 
 ---
 
-## Related Organizations
+## Guarantees
 
-`ellmos-ai` is the AI-infrastructure part of a wider family of local-first projects. All four organizations below already link here; this is the way back.
-
-| Organization | What lives there | Why it matters here |
-|---|---|---|
-| **[open-bricks](https://github.com/open-bricks)** | Umbrella profile for the whole family | Start here if you want the desktop, document, research and civic-tech projects alongside the AI infrastructure |
-| **[dev-bricks](https://github.com/dev-bricks)** | Developer and multi-agent tooling: [lock-master](https://github.com/dev-bricks/lock-master), [ticket-master](https://github.com/dev-bricks/ticket-master), [sync-master](https://github.com/dev-bricks/sync-master) | [agent-ops-stack](https://github.com/open201miles/agent-ops-stack) composes exactly these three as its coordination layer -- file locking, ticket routing and cross-machine sync -- and each of them also runs standalone |
-| **[file-bricks](https://github.com/file-bricks)** | Local-first desktop tools for files, prompts and knowledge work: [knowledgedigest](https://github.com/file-bricks/knowledgedigest), [promptboard](https://github.com/file-bricks/promptboard) | [ellmos-stack](https://github.com/open201miles/201miles-stack) uses KnowledgeDigest as its document search layer |
-| **[doc-bricks](https://github.com/doc-bricks)** | Document, mail, literature and note tools: [llm-note](https://github.com/doc-bricks/llm-note) | llm-note was extracted from BACH's notebook patterns and remains usable as a standalone agent-notes tool |
+- **Local-First & Zero-Telemetry:** Runtime state lives exclusively in your local `mile201.db`; binds to loopback (`127.0.0.1`) by default.
+- **No Unbounded Legacy Monolith:** Zero dependencies on private runtimes or legacy monolith databases.
+- **Fail-Safe Degradation:** Missing optional ecosystem modules are reported cleanly as `unavailable` in `/api/modules` and `mile201 doctor --json` without breaking core APIs.
+- **Optimistic Concurrency & Path Safety:** Task updates support `expected_version` CAS (`409` on conflict); optional static GUI serving validates resolved paths against traversal.
+- **Cross-Platform CI:** Verified via GitHub Actions across `ubuntu-latest`, `windows-latest`, and `macos-latest` on Python 3.10–3.13.
 
 ---
 
-## Getting Started
+## Development & Testing
 
-1. **Pick your OS tier** using the comparison table above
-2. **Clone and install** using the quick-start commands
-3. **Optionally add modules** (USMC for shared memory, clutch for model routing, etc.)
-4. **Add MCP servers** for IDE integration: `npm i -g ellmos-codecommander-mcp ellmos-filecommander-mcp`
-
-All projects: **Python 3.10+** | **SQLite** | **MIT License** | **Zero or minimal dependencies**
-
----
-
-## Search and Disambiguation
-
-ellmos is the `ellmos-ai` local-first LLM operating-system family. It is not Eclipse LMOS, AllenAI OLMo, ELMo embeddings, Elmo Software, or a hosted agent platform. Useful search phrases include:
-
-- `ellmos-ai ellmos local-first LLM operating system`
-- `ellmos BACH Rinnsal gardener SQLite agent OS`
-- `ellmos MCP CodeCommander FileCommander n8n Manager`
-- `local-first LLM OS SQLite memory skills MCP`
-- `Claude Code MCP local filesystem code analysis ellmos`
-- `ellmos-ai ellmos canonical LLM OS namespace`
-
-The canonical GitHub namespace is `ellmos-ai`. Older search-index snippets may still show `lukisch/ellmos` or legacy `bach-*` package names; use the `ellmos-ai/*` repositories and current `ellmos-*` MCP package names for new installs.
-
-For automated indexing and AI assistants, see [`llms.txt`](llms.txt).
+```bash
+pip install -e ".[test]"
+python -m ruff check .
+python -m pytest -ra -v
+python -m compileall -q src tests
+python -m pip wheel --no-deps --wheel-dir dist .
+```
 
 ---
 
 ## License
 
-All ellmos projects are released under the [MIT License](LICENSE).
-
-## Links
-
-- **Organization:** [github.com/ellmos-ai](https://github.com/ellmos-ai)
-- **Author:** [Lukas Geiger](https://github.com/lukisch)
+Released under the **MIT License** ([`LICENSE`](LICENSE)).
 
 ---
 
-*ellmos -- Extra Large Language Model Operating Systems*
-*The stream that unites everything.*
+<sub>Idea & review: Geiger · Text assistance: LLM-assisted</sub>

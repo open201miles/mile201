@@ -1,0 +1,356 @@
+"""API tests for mile201 FastAPI host (:8000) and control router (:8081)."""
+
+from __future__ import annotations
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+from fastapi.testclient import TestClient
+
+from mile201.adapters import AdapterRegistry
+from mile201.app import create_app, create_control_app
+from mile201.db import Mile201DB
+
+
+def test_core_endpoints_crud_and_sessions(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "mile201.db")
+    client = TestClient(app)
+
+    health = client.get("/health")
+    assert health.status_code == 200
+    h_data = health.json()
+    assert h_data["status"] == "ok"
+    assert h_data["db_ok"] is True
+    assert h_data["journal_mode"] == "wal"
+
+    status_resp = client.get("/api/status")
+    assert status_resp.status_code == 200
+    assert status_resp.json()["service"] == "mile201"
+
+    # Tasks GET + POST + PATCH
+    empty_tasks = client.get("/api/tasks")
+    assert empty_tasks.status_code == 200
+    assert empty_tasks.json()["tasks"] == []
+
+    created = client.post(
+        "/api/tasks",
+        json={"title": "Wire marker bundle", "priority": "high", "tags": ["bundles"]},
+    )
+    assert created.status_code == 201
+    task = created.json()["task"]
+    assert task["title"] == "Wire marker bundle"
+    assert task["version"] == 1
+
+    patched = client.patch(
+        f"/api/tasks/{task['id']}",
+        json={"status": "done", "expected_version": 1},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["task"]["status"] == "done"
+    assert patched.json()["task"]["version"] == 2
+
+    conflict = client.patch(
+        f"/api/tasks/{task['id']}",
+        json={"status": "open", "expected_version": 1},
+    )
+    assert conflict.status_code == 409
+
+    # Modules & Capabilities
+    modules = client.get("/api/modules")
+    assert modules.status_code == 200
+    assert modules.json()["summary"]["total"] == 8
+
+    caps = client.get("/api/gui/capabilities")
+    assert caps.status_code == 200
+    caps_data = caps.json()
+    assert caps_data["schema"] == "mile201.gui.capabilities.v1"
+    assert caps_data["gui"]["status"] == "unavailable"
+    assert "assistant-core" in caps_data["modules"]
+
+    brand = client.get("/api/gui/brand")
+    assert brand.status_code == 200
+    assert brand.json()["product"] == "mile201"
+
+    origin = client.get("/api/gui/backend-origin")
+    assert origin.status_code == 200
+    assert origin.json()["mode"] == "local"
+    assert origin.json()["connection_verified"] is True
+
+    # Chat sessions & messages
+    sess_resp = client.post(
+        "/api/chat/sessions",
+        json={"id": "demo-1", "title": "Milestone chat", "mode": "safe"},
+    )
+    assert sess_resp.status_code == 201
+
+    msg_resp = client.post(
+        "/api/chat/sessions/demo-1/messages",
+        json={"role": "user", "content": "Verify persistence"},
+    )
+    assert msg_resp.status_code == 201
+
+    sessions_list = client.get("/api/chat/sessions")
+    assert sessions_list.status_code == 200
+    assert sessions_list.json()["total"] == 1
+    assert sessions_list.json()["sessions"][0]["message_count"] == 1
+
+    session_detail = client.get("/api/chat/sessions/demo-1")
+    assert session_detail.status_code == 200
+    assert len(session_detail.json()["messages"]) == 1
+
+
+def test_control_router_and_tray_compatibility(tmp_path: Path) -> None:
+    db = Mile201DB(tmp_path / "shared.db")
+    db.init()
+    adapters = AdapterRegistry(
+        chat_handler=lambda prompt, sid, backend, mode: {"ok": True, "answer": f"Reply to: {prompt}", "adapter": "test"}
+    )
+    main_app = create_app(db=db, adapters=adapters)
+    ctrl_app = create_control_app(db=db, adapters=adapters)
+
+    main_client = TestClient(main_app)
+    ctrl_client = TestClient(ctrl_app)
+
+    assert ctrl_client.post("/api/mode", json={"mode": "full"}).json()["mode"] == "full"
+    assert ctrl_client.post("/api/think", json={"think": False}).json()["think"] is False
+    assert ctrl_client.post("/api/fackel", json={"preference": "assistant"}).json()["preference"] == "assistant"
+    assert ctrl_client.post("/api/max_tool_rounds", json={"rounds": 8}).json()["max_tool_rounds"] == 8
+    assert ctrl_client.post("/api/model", json={"model": "qwen-local"}).json()["model"] == "qwen-local"
+    assert ctrl_client.post("/api/backend", json={"name": "ollama"}).json()["backend"] == "ollama"
+
+    slot_res = ctrl_client.post(
+        "/api/slots",
+        json={"slot_id": "worker_background", "updates": {"enabled": True}},
+    )
+    assert slot_res.status_code == 200
+    assert slot_res.json()["slot"]["enabled"] is True
+
+    chat_res = ctrl_client.post("/api/chat", json={"prompt": "Ping", "chat_id": "tray-1"})
+    assert chat_res.status_code == 200
+    assert chat_res.json()["answer"] == "Reply to: Ping"
+
+    hist_res = ctrl_client.get("/api/history", params={"chat_id": "tray-1"})
+    assert hist_res.status_code == 200
+    assert len(hist_res.json()["messages"]) == 2
+
+    # Shared SQLite state is immediately visible via main :8000 app
+    main_status = main_client.get("/api/status").json()
+    assert main_status["mode"] == "full"
+    assert main_status["backend"] == "ollama"
+    assert main_status["model"] == "qwen-local"
+
+    perms_res = main_client.post("/api/permissions", json={"permissions": {"camera": True}})
+    assert perms_res.status_code == 200
+    assert perms_res.json()["permissions"]["camera"] is True
+
+    talk_res = main_client.post("/api/talk/config", json={"operating_mode": "handsfree"})
+    assert talk_res.status_code == 200
+    assert talk_res.json()["config"]["operating_mode"] == "handsfree"
+
+
+def test_static_gui_serving_and_path_traversal_guard(tmp_path: Path) -> None:
+    dist_dir = tmp_path / "dist"
+    (dist_dir / "tasks").mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<html><body>mile201 GUI</body></html>", encoding="utf-8")
+    (dist_dir / "tasks" / "index.html").write_text("<html><body>Tasks Page</body></html>", encoding="utf-8")
+    (dist_dir / "dist-manifest.json").write_text(
+        json.dumps({"commit": "abc1234", "files": {"index.html": "deadbeef", "tasks/index.html": "cafebabe"}}),
+        encoding="utf-8",
+    )
+    secret_file = tmp_path / "secret.txt"
+    secret_file.write_text("do-not-expose", encoding="utf-8")
+
+    app = create_app(db_path=tmp_path / "mile201.db", gui_dist_dir=dist_dir)
+    client = TestClient(app)
+
+    root = client.get("/")
+    assert root.status_code == 200
+    assert "mile201 GUI" in root.text
+
+    sub = client.get("/tasks")
+    assert sub.status_code == 200
+    assert "Tasks Page" in sub.text
+
+    caps = client.get("/api/gui/capabilities").json()
+    assert caps["gui"]["status"] == "installed"
+    assert caps["gui"]["files_verified"] == 2
+
+    # Path traversal blocked
+    traversal = client.get("/../secret.txt")
+    assert traversal.status_code == 404
+    encoded_traversal = client.get("/%2e%2e/secret.txt")
+    assert encoded_traversal.status_code == 404
+
+
+def test_bearer_auth_protects_mutations(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "mile201.db", auth_token="secret-token-201")
+    client = TestClient(app)
+
+    assert client.get("/health").status_code == 200
+    assert client.get("/api/tasks").status_code == 200
+    assert client.post("/api/tasks", json={"title": "Blocked"}).status_code == 401
+    assert client.post(
+        "/api/tasks",
+        json={"title": "Allowed"},
+        headers={"Authorization": "Bearer wrong-token"},
+    ).status_code == 401
+
+    allowed = client.post(
+        "/api/tasks",
+        json={"title": "Allowed"},
+        headers={"Authorization": "Bearer secret-token-201"},
+    )
+    assert allowed.status_code == 201
+
+
+@pytest.mark.parametrize("prompt", ["", " \t\n", "\u2003"])
+def test_blank_prompt_has_field_error_and_writes_no_session(tmp_path: Path, prompt: str) -> None:
+    db = Mile201DB(tmp_path / "shared.db")
+    token = "synthetic-token"
+    with TestClient(create_control_app(db=db, auth_token=token)) as control:
+        response = control.post(
+            "/api/chat", headers={"Authorization": f"Bearer {token}"},
+            json={"prompt": prompt, "chat_id": "blank"},
+        )
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "prompt"]
+    assert db.get_session("blank") is None
+
+
+def test_chat_uses_canonical_session_id_on_both_listeners(tmp_path: Path) -> None:
+    db = Mile201DB(tmp_path / "shared.db")
+    adapters = AdapterRegistry(
+        specs=(),
+        chat_handler=lambda prompt, sid, backend, mode: {"answer": f"Reply for {sid}"},
+    )
+    token = "synthetic-token"
+    headers = {"Authorization": f"Bearer {token}"}
+
+    with (
+        TestClient(create_app(db=db, auth_token=token, adapters=adapters)) as main,
+        TestClient(create_control_app(db=db, auth_token=token, adapters=adapters)) as control,
+    ):
+        for client, payload, expected_id in (
+            (control, {"chat_id": "  session-1  "}, "session-1"),
+            (main, {"chat_id": "session-1"}, "session-1"),
+            (main, {"chat_id": " session-1 "}, "session-1"),
+            (control, {}, "tray-prompt"),
+        ):
+            prompt = "  Synthetic message  "
+            response = client.post("/api/chat", headers=headers, json={"prompt": prompt, **payload})
+            assert response.status_code == 200
+            turn = response.json()
+            assert turn["chat_id"] == expected_id
+            assert turn["user_message"]["session_id"] == expected_id
+            assert turn["user_message"]["content"] == prompt
+            assert turn["assistant_message"]["session_id"] == expected_id
+            assert turn["answer"] == f"Reply for {expected_id}"
+
+    assert {session["id"]: session["message_count"] for session in db.list_sessions()} == {
+        "session-1": 6,
+        "tray-prompt": 2,
+    }
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_parallel_chat_turns_share_one_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool,
+) -> None:
+    db_path = tmp_path / "shared.db"
+    session_id = "shared-session"
+    missing_lookup = Barrier(2)
+    original_get_session = Mile201DB.get_session
+
+    def synchronize_standalone_lookup(db: Mile201DB, lookup_id: str):
+        session = original_get_session(db, lookup_id)
+        if lookup_id == session_id and session is None:
+            # The former get-then-create path let both callers see an absent row.
+            missing_lookup.wait(timeout=5)
+        return session
+
+    monkeypatch.setattr(Mile201DB, "get_session", synchronize_standalone_lookup)
+    adapters = AdapterRegistry(
+        specs=(),
+        chat_handler=lambda prompt, sid, backend, mode: {"answer": f"Reply to {prompt}"},
+    )
+    token = "synthetic-token"
+    headers = {"Authorization": f"Bearer {token}"}
+    start = Barrier(2)
+
+    def send_turn(client: TestClient, chat_id: str, prompt: str):
+        start.wait(timeout=5)
+        return client.post("/api/chat", headers=headers, json={"chat_id": chat_id, "prompt": prompt})
+
+    with (
+        TestClient(
+            create_app(db_path=db_path, auth_token=token, adapters=adapters), raise_server_exceptions=False,
+        ) as main,
+        TestClient(
+            create_control_app(db_path=db_path, auth_token=token, adapters=adapters),
+            raise_server_exceptions=False,
+        ) as control,
+    ):
+        if existing:
+            created = main.post(
+                "/api/chat/sessions",
+                headers=headers,
+                json={"id": session_id, "title": "Original title", "metadata": {"source": "fixture"}},
+            )
+            assert created.status_code == 201
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            main_turn = pool.submit(send_turn, main, session_id, "Main message")
+            control_turn = pool.submit(send_turn, control, f" {session_id} ", "Control message")
+            responses = [main_turn.result(timeout=10), control_turn.result(timeout=10)]
+
+        expected_messages = {}
+        for response, prompt in zip(responses, ["Main message", "Control message"]):
+            assert response.status_code == 200, response.text
+            turn = response.json()
+            assert turn["chat_id"] == session_id
+            assert turn["answer"] == f"Reply to {prompt}"
+            for role, message in (("user", prompt), ("assistant", turn["answer"])):
+                entry = turn[f"{role}_message"]
+                assert entry["session_id"] == session_id
+                assert entry["role"] == role
+                assert entry["content"] == message
+                expected_messages[entry["id"]] = entry
+
+        sessions = main.get("/api/chat/sessions").json()["sessions"]
+        assert [(session["id"], session["message_count"]) for session in sessions] == [(session_id, 4)]
+        if existing:
+            assert sessions[0]["title"] == "Original title"
+            assert sessions[0]["metadata"] == {"source": "fixture"}
+        history = control.get("/api/history", params={"chat_id": session_id}).json()["messages"]
+        assert {entry["id"]: entry for entry in history} == expected_messages
+
+        duplicate = main.post("/api/chat/sessions", headers=headers, json={"id": f" {session_id} "})
+        assert duplicate.status_code == 409
+
+
+@pytest.mark.parametrize("chat_id", [None, "", " \t\u2003 ", 7, "x" * 121])
+def test_invalid_chat_id_is_rejected_before_chat_actions(tmp_path: Path, chat_id: str | int | None) -> None:
+    db = Mile201DB(tmp_path / "shared.db")
+    handled_session_ids: list[str] = []
+
+    def handle_chat(prompt: str, session_id: str, backend: str, mode: str) -> dict[str, str]:
+        handled_session_ids.append(session_id)
+        return {"answer": "Synthetic reply"}
+
+    adapters = AdapterRegistry(specs=(), chat_handler=handle_chat)
+    token = "synthetic-token"
+    with TestClient(create_control_app(db=db, auth_token=token, adapters=adapters)) as control:
+        response = control.post(
+            "/api/chat",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"prompt": "Synthetic message", "chat_id": chat_id},
+        )
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "chat_id"]
+    assert db.list_sessions() == []
+    assert handled_session_ids == []

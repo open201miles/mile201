@@ -1,0 +1,97 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mile201"
+version = "0.1.0"
+description = "Slim, local-first public runtime host for the mile201 assistant ecosystem"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Lukas Geiger" }]
+keywords = [
+  "mile201",
+  "open201miles",
+  "local-first",
+  "sqlite",
+  "fastapi",
+  "llm-runtime",
+  "agent-host",
+  "assistant",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Environment :: Web Environment",
+  "Framework :: FastAPI",
+  "Intended Audience :: Developers",
+  "Intended Audience :: End Users/Desktop",
+  "Operating System :: OS Independent",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: System :: Systems Administration",
+]
+dependencies = [
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.30,<1",
+  "pydantic>=2.0,<3",
+]
+
+[project.optional-dependencies]
+ecosystem = [
+  "assistant-core",
+  "201miles-chat",
+  "usmc",
+  "policy-registry",
+  "taskplan",
+]
+test = [
+  "pytest>=8.0",
+  "httpx>=0.27,<1",
+  "ruff>=0.6.0",
+  "tomli>=2.0; python_version < '3.11'",
+  "tzdata; platform_system == 'Windows'",
+]
+dev = [
+  "mile201[test]",
+]
+
+[project.scripts]
+mile201 = "mile201.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/open201miles/mile201"
+Documentation = "https://github.com/open201miles/mile201#readme"
+Repository = "https://github.com/open201miles/mile201.git"
+Issues = "https://github.com/open201miles/mile201/issues"
+Changelog = "https://github.com/open201miles/mile201/blob/master/CHANGELOG.md"
+Organization = "https://github.com/open201miles"
+"Sister Utilities" = "https://github.com/13upto200"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mile201 = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra -v"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]

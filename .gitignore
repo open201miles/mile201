@@ -1,9 +1,24 @@
-# Locally cloned sister repositories and bot-internal bookkeeping files
-# (they do not belong in the ellmos meta repository)
-/.github/
-/ellmos-ai-profile/
-COMMUNITY_MEMBERS.md
+# Build, packaging, and test artifacts
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.pytest_temp/
 
-# Multi-agent coordination locks and internal maintenance logs
+# Runtime SQLite databases (never commit live/runtime state)
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Coordination locks and local maintenance artifacts
 LOCK*.txt
 _after-care/
+COMMUNITY_MEMBERS.md

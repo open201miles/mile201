@@ -1,0 +1,845 @@
+"""FastAPI runtime host (:8000) and control router (:8081-compatible) for mile201."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import mimetypes
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
+
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from pydantic import BaseModel, Field, field_validator
+
+from mile201.adapters import AdapterRegistry
+from mile201.db import (
+    SCHEMA_VERSION,
+    VALID_FACKEL_PREFS,
+    VALID_MESSAGE_ROLES,
+    VALID_MODES,
+    VALID_TASK_PRIORITIES,
+    VALID_TASK_STATUSES,
+    Mile201DB,
+    TaskConflictError,
+    ValidationError,
+)
+
+RUNTIME_VERSION = "0.1.0"
+GUI_CAPABILITIES_SCHEMA = "mile201.gui.capabilities.v1"
+GUI_BRAND_SCHEMA = "mile201.gui.brand.v1"
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+# ----------------------------------------------------------------------
+# Request models
+# ----------------------------------------------------------------------
+class TaskCreateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=500)
+    description: str = Field(default="", max_length=20000)
+    status: str = Field(default="open")
+    priority: str = Field(default="normal")
+    assignee: str = Field(default="", max_length=200)
+    tags: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class TaskUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=500)
+    description: str | None = Field(default=None, max_length=20000)
+    status: str | None = Field(default=None)
+    priority: str | None = Field(default=None)
+    assignee: str | None = Field(default=None, max_length=200)
+    tags: list[str] | None = Field(default=None)
+    metadata: dict[str, Any] | None = Field(default=None)
+    expected_version: int | None = Field(default=None, ge=1)
+
+
+class SessionCreateRequest(BaseModel):
+    id: str | None = Field(default=None, max_length=120)
+    title: str = Field(default="", max_length=300)
+    agent_id: str = Field(default="assistant", max_length=120)
+    backend: str = Field(default="local", max_length=120)
+    model: str = Field(default="", max_length=200)
+    mode: str = Field(default="safe")
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class MessageCreateRequest(BaseModel):
+    role: str = Field(default="user")
+    content: str = Field(..., min_length=1, max_length=100000)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class SlotUpdateRequest(BaseModel):
+    slot_id: str = Field(..., min_length=1, max_length=120)
+    updates: dict[str, Any] = Field(default_factory=dict)
+
+
+class BackendSelectRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    model: str | None = Field(default=None, max_length=200)
+
+
+class ModelSelectRequest(BaseModel):
+    model: str = Field(..., min_length=1, max_length=200)
+
+
+class ModeSelectRequest(BaseModel):
+    mode: str
+
+
+class ThinkToggleRequest(BaseModel):
+    think: bool
+
+
+class MaxToolRoundsRequest(BaseModel):
+    rounds: int = Field(..., ge=0, le=1000)
+
+
+class FackelRequest(BaseModel):
+    preference: str
+
+
+class ChatPromptRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=100000)
+    chat_id: str = Field(default="tray-prompt", min_length=1, max_length=120)
+    mode: str | None = Field(default=None)
+
+    @field_validator("prompt")
+    @classmethod
+    def validate_prompt(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Prompt must not be blank")
+        return value
+
+    @field_validator("chat_id")
+    @classmethod
+    def validate_chat_id(cls, value: str) -> str:
+        chat_id = value.strip()
+        if not chat_id:
+            raise ValueError("Chat ID must not be blank")
+        return chat_id
+
+
+class PermissionsUpdateRequest(BaseModel):
+    permissions: dict[str, bool]
+
+
+class TalkConfigUpdateRequest(BaseModel):
+    persona: str | None = Field(default=None, max_length=120)
+    operating_mode: str | None = Field(default=None, max_length=64)
+    primary_model: str | None = Field(default=None, max_length=200)
+    fast_relay_model: str | None = Field(default=None, max_length=200)
+    summon_policy: str | None = Field(default=None, max_length=64)
+
+
+class KvPutRequest(BaseModel):
+    value: Any
+
+
+# ----------------------------------------------------------------------
+# Auth & GUI helpers
+# ----------------------------------------------------------------------
+def _make_auth_dependency(auth_token: str | None):
+    expected = auth_token.strip() if auth_token else None
+
+    def require_auth(request: Request) -> None:
+        if not expected:
+            return
+        header = request.headers.get("Authorization", "")
+        prefix = "Bearer "
+        if not header.startswith(prefix):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="missing_bearer_token")
+        candidate = header[len(prefix) :].strip()
+        if not candidate or not hmac.compare_digest(candidate, expected):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid_bearer_token")
+
+    return require_auth
+
+
+def _inspect_gui_dist(gui_dist_dir: Path | None) -> dict[str, Any]:
+    if gui_dist_dir is None:
+        return {
+            "configured": False,
+            "available": False,
+            "status": "unavailable",
+            "reason_code": "gui_dist_not_configured",
+            "files_verified": 0,
+        }
+    root = gui_dist_dir.resolve()
+    index_file = root / "index.html"
+    if not root.is_dir() or not index_file.is_file():
+        return {
+            "configured": True,
+            "available": False,
+            "status": "unavailable",
+            "reason_code": "gui_dist_index_missing",
+            "files_verified": 0,
+        }
+    manifest_file = root / "dist-manifest.json"
+    files_verified = 1
+    source_commit = None
+    if manifest_file.is_file():
+        try:
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            files = manifest.get("files")
+            if isinstance(files, dict):
+                files_verified = len(files)
+            source_commit = manifest.get("commit") or manifest.get("source_commit")
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {
+        "configured": True,
+        "available": True,
+        "status": "installed",
+        "reason_code": "verified_static_dist" if manifest_file.is_file() else "static_dist_ready",
+        "files_verified": files_verified,
+        "source_commit": source_commit,
+    }
+
+
+def _resolve_static_file(dist_root: Path, url_path: str) -> Path | None:
+    if "%" in url_path and ("%2f" in url_path.lower() or "%5c" in url_path.lower()):
+        return None
+    try:
+        decoded = unquote(url_path, encoding="utf-8", errors="strict")
+    except UnicodeError:
+        return None
+    if "\\" in decoded or "\x00" in decoded or ".." in decoded.split("/"):
+        return None
+    rel = "index.html" if decoded in ("", "/") else decoded.lstrip("/")
+    candidates = [rel]
+    if rel != "index.html" and "." not in Path(rel).name:
+        candidates = [f"{rel.rstrip('/')}/index.html", f"{rel.rstrip('/')}.html", rel]
+    root_resolved = dist_root.resolve()
+    for candidate in candidates:
+        target = (root_resolved / candidate).resolve()
+        if not target.is_relative_to(root_resolved):
+            continue
+        if target.is_file():
+            return target
+    return None
+
+
+def _media_type(file_path: Path) -> str:
+    suffix = file_path.suffix.lower()
+    if suffix == ".html":
+        return "text/html; charset=utf-8"
+    if suffix == ".js" or suffix == ".mjs":
+        return "text/javascript; charset=utf-8"
+    if suffix == ".css":
+        return "text/css; charset=utf-8"
+    guess = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+    return f"{guess}; charset=utf-8" if guess.startswith("text/") else guess
+
+
+def _build_status_payload(db: Mile201DB, adapters: AdapterRegistry, gui_info: dict[str, Any]) -> dict[str, Any]:
+    health = db.health_check()
+    counts = db.counts()
+    modules = db.list_modules()
+    available_count = sum(1 for item in modules if item["status"] == "available")
+    return {
+        "ok": health["ok"],
+        "service": "mile201",
+        "version": RUNTIME_VERSION,
+        "schema_version": health["schema_version"],
+        "journal_mode": health["journal_mode"],
+        "observed_at": _utc_now(),
+        "connected": True,
+        "backend": db.get_kv("runtime.backend", "local"),
+        "backend_cli": db.get_kv("runtime.backend_cli", ""),
+        "model": db.get_kv("runtime.model", ""),
+        "mode": db.get_kv("runtime.mode", "safe"),
+        "think": bool(db.get_kv("runtime.think", True)),
+        "max_tool_rounds": int(db.get_kv("runtime.max_tool_rounds", 12)),
+        "fackel_preference": db.get_kv("runtime.fackel_preference", "compute"),
+        "current_tool": db.get_kv("runtime.current_tool", ""),
+        "last_tools": db.get_kv("runtime.last_tools", []),
+        "sessions": counts["sessions"],
+        "counts": counts,
+        "gui": gui_info,
+        "adapters": {
+            "total": len(adapters.module_ids),
+            "available": available_count,
+            "unavailable": len(modules) - available_count,
+        },
+    }
+
+
+# ----------------------------------------------------------------------
+# Control API router (:8081-compatible, also mounted on :8000)
+# ----------------------------------------------------------------------
+def build_control_router(
+    db: Mile201DB,
+    adapters: AdapterRegistry,
+    *,
+    gui_info_fn: Any,
+    require_auth: Any,
+) -> APIRouter:
+    """Create the :8081-compatible Control API router for tray and local control."""
+    router = APIRouter(tags=["control"])
+
+    @router.get("/health")
+    def health() -> dict[str, Any]:
+        info = db.health_check()
+        return {
+            "status": "ok" if info["ok"] else "degraded",
+            "service": "mile201",
+            "version": RUNTIME_VERSION,
+            "db_ok": info["ok"],
+            "journal_mode": info["journal_mode"],
+            "schema_version": info["schema_version"],
+            "observed_at": _utc_now(),
+        }
+
+    @router.get("/api/status")
+    def api_status() -> dict[str, Any]:
+        return _build_status_payload(db, adapters, gui_info_fn())
+
+    @router.get("/api/backends")
+    def api_backends() -> dict[str, Any]:
+        backends = dict(db.get_kv("runtime.backends", {}))
+        chat_available = adapters.probe_one("201miles-chat").available
+        if "201miles-chat" in backends and isinstance(backends["201miles-chat"], dict):
+            backends["201miles-chat"] = {**backends["201miles-chat"], "available": chat_available}
+        return {"ok": True, "active": db.get_kv("runtime.backend", "local"), "backends": backends}
+
+    @router.post("/api/backend", dependencies=[Depends(require_auth)])
+    def api_set_backend(body: BackendSelectRequest) -> dict[str, Any]:
+        db.set_kv("runtime.backend", body.name.strip())
+        if body.model is not None:
+            db.set_kv("runtime.model", body.model.strip())
+        return {
+            "ok": True,
+            "backend": db.get_kv("runtime.backend"),
+            "model": db.get_kv("runtime.model", ""),
+        }
+
+    @router.get("/api/models")
+    def api_models() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "active": db.get_kv("runtime.model", ""),
+            "models": db.get_kv("runtime.models", []),
+        }
+
+    @router.post("/api/model", dependencies=[Depends(require_auth)])
+    def api_set_model(body: ModelSelectRequest) -> dict[str, Any]:
+        model = body.model.strip()
+        db.set_kv("runtime.model", model)
+        models = list(db.get_kv("runtime.models", []))
+        if model and model not in models:
+            models.append(model)
+            db.set_kv("runtime.models", models)
+        return {"ok": True, "model": model}
+
+    @router.post("/api/mode", dependencies=[Depends(require_auth)])
+    def api_set_mode(body: ModeSelectRequest) -> dict[str, Any]:
+        if body.mode not in VALID_MODES:
+            raise HTTPException(status_code=422, detail=f"Invalid mode: {body.mode}")
+        db.set_kv("runtime.mode", body.mode)
+        return {"ok": True, "mode": body.mode}
+
+    @router.post("/api/think", dependencies=[Depends(require_auth)])
+    def api_set_think(body: ThinkToggleRequest) -> dict[str, Any]:
+        db.set_kv("runtime.think", bool(body.think))
+        return {"ok": True, "think": bool(body.think)}
+
+    @router.post("/api/max_tool_rounds", dependencies=[Depends(require_auth)])
+    def api_set_max_tool_rounds(body: MaxToolRoundsRequest) -> dict[str, Any]:
+        db.set_kv("runtime.max_tool_rounds", int(body.rounds))
+        return {"ok": True, "max_tool_rounds": int(body.rounds)}
+
+    @router.post("/api/fackel", dependencies=[Depends(require_auth)])
+    def api_set_fackel(body: FackelRequest) -> dict[str, Any]:
+        if body.preference not in VALID_FACKEL_PREFS:
+            raise HTTPException(status_code=422, detail=f"Invalid fackel preference: {body.preference}")
+        db.set_kv("runtime.fackel_preference", body.preference)
+        return {"ok": True, "preference": body.preference}
+
+    @router.get("/api/slots")
+    def api_get_slots() -> dict[str, Any]:
+        return {"ok": True, "slots": db.get_kv("runtime.slots", {})}
+
+    @router.post("/api/slots", dependencies=[Depends(require_auth)])
+    def api_update_slot(body: SlotUpdateRequest) -> dict[str, Any]:
+        slots = dict(db.get_kv("runtime.slots", {}))
+        current = dict(slots.get(body.slot_id, {})) if isinstance(slots.get(body.slot_id), dict) else {}
+        current.update(body.updates)
+        slots[body.slot_id] = current
+        db.set_kv("runtime.slots", slots)
+        return {"ok": True, "slot_id": body.slot_id, "slot": current, "slots": slots}
+
+    @router.post("/api/chat", dependencies=[Depends(require_auth)])
+    def api_chat(body: ChatPromptRequest) -> dict[str, Any]:
+        mode = body.mode or str(db.get_kv("runtime.mode", "safe"))
+        if mode not in VALID_MODES:
+            raise HTTPException(status_code=422, detail=f"Invalid mode: {mode}")
+        backend = str(db.get_kv("runtime.backend", "local"))
+        model = str(db.get_kv("runtime.model", ""))
+        db.ensure_session(
+            body.chat_id,
+            title=body.chat_id,
+            backend=backend,
+            model=model,
+            mode=mode,
+        )
+        user_msg = db.append_message(body.chat_id, role="user", content=body.prompt)
+        turn = adapters.run_chat_turn(
+            body.prompt,
+            session_id=body.chat_id,
+            backend=backend,
+            model=model,
+            mode=mode,
+        )
+        assistant_msg = db.append_message(
+            body.chat_id,
+            role="assistant",
+            content=turn["answer"],
+            metadata={"adapter": turn["adapter"], "degraded": turn["degraded"]},
+        )
+        return {
+            "ok": turn["ok"],
+            "chat_id": body.chat_id,
+            "answer": turn["answer"],
+            "adapter": turn["adapter"],
+            "degraded": turn["degraded"],
+            "mode": mode,
+            "user_message": user_msg,
+            "assistant_message": assistant_msg,
+        }
+
+    @router.get("/api/history")
+    def api_history(chat_id: str = Query(..., min_length=1)) -> dict[str, Any]:
+        session = db.get_session(chat_id)
+        if session is None:
+            return {"ok": True, "chat_id": chat_id, "messages": []}
+        return {"ok": True, "chat_id": chat_id, "messages": db.list_messages(chat_id)}
+
+    @router.get("/api/permissions")
+    def api_get_permissions() -> dict[str, Any]:
+        return {"ok": True, "permissions": db.get_kv("runtime.permissions", {})}
+
+    @router.post("/api/permissions", dependencies=[Depends(require_auth)])
+    def api_update_permissions(body: PermissionsUpdateRequest) -> dict[str, Any]:
+        perms = dict(db.get_kv("runtime.permissions", {}))
+        for k, v in body.permissions.items():
+            perms[str(k)] = bool(v)
+        db.set_kv("runtime.permissions", perms)
+        return {"ok": True, "permissions": perms}
+
+    @router.get("/api/talk/config")
+    def api_get_talk_config() -> dict[str, Any]:
+        return {"ok": True, "config": db.get_kv("runtime.talk_config", {})}
+
+    @router.post("/api/talk/config", dependencies=[Depends(require_auth)])
+    def api_update_talk_config(body: TalkConfigUpdateRequest) -> dict[str, Any]:
+        cfg = dict(db.get_kv("runtime.talk_config", {}))
+        for field_name in ("persona", "operating_mode", "primary_model", "fast_relay_model", "summon_policy"):
+            val = getattr(body, field_name)
+            if val is not None:
+                cfg[field_name] = val
+        db.set_kv("runtime.talk_config", cfg)
+        return {"ok": True, "config": cfg}
+
+    return router
+
+
+# ----------------------------------------------------------------------
+# Main FastAPI app (:8000) + Control standalone app (:8081)
+# ----------------------------------------------------------------------
+def _configure_common_middleware(app: FastAPI) -> None:
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next: Any) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        return response
+
+
+def create_control_app(
+    db: Mile201DB | None = None,
+    *,
+    db_path: Path | str | None = None,
+    workspace: Path | None = None,
+    auth_token: str | None = None,
+    adapters: AdapterRegistry | None = None,
+) -> FastAPI:
+    """Create the standalone :8081 Control API FastAPI application."""
+    store = db or Mile201DB(db_path=db_path, workspace=workspace)
+    store.init()
+    registry = adapters or AdapterRegistry()
+    registry.sync_to_db(store)
+    token = auth_token if auth_token is not None else os.environ.get("MILE201_AUTH_TOKEN")
+    require_auth = _make_auth_dependency(token)
+
+    app = FastAPI(title="mile201 Control API", version=RUNTIME_VERSION)
+    _configure_common_middleware(app)
+    app.state.db = store
+    app.state.adapters = registry
+    app.state.auth_token = token
+
+    app.include_router(
+        build_control_router(
+            store,
+            registry,
+            gui_info_fn=lambda: {"configured": False, "available": False, "status": "unavailable"},
+            require_auth=require_auth,
+        )
+    )
+    return app
+
+
+def create_app(
+    db: Mile201DB | None = None,
+    *,
+    db_path: Path | str | None = None,
+    workspace: Path | None = None,
+    gui_dist_dir: Path | str | None = None,
+    auth_token: str | None = None,
+    adapters: AdapterRegistry | None = None,
+    include_control_routes: bool = True,
+    title: str = "mile201 Runtime Host",
+) -> FastAPI:
+    """Create the main FastAPI runtime host application (:8000)."""
+    store = db or Mile201DB(db_path=db_path, workspace=workspace)
+    store.init()
+    registry = adapters or AdapterRegistry()
+    registry.sync_to_db(store)
+
+    env_gui = os.environ.get("MILE201_GUI_DIST")
+    resolved_gui_dir: Path | None = None
+    if gui_dist_dir is not None:
+        resolved_gui_dir = Path(gui_dist_dir).expanduser().resolve()
+    elif env_gui:
+        resolved_gui_dir = Path(env_gui).expanduser().resolve()
+
+    token = auth_token if auth_token is not None else os.environ.get("MILE201_AUTH_TOKEN")
+    require_auth = _make_auth_dependency(token)
+
+    app = FastAPI(title=title, version=RUNTIME_VERSION)
+    _configure_common_middleware(app)
+    app.state.db = store
+    app.state.adapters = registry
+    app.state.gui_dist_dir = resolved_gui_dir
+    app.state.auth_token = token
+
+    def gui_info() -> dict[str, Any]:
+        return _inspect_gui_dist(app.state.gui_dist_dir)
+
+    if include_control_routes:
+        app.include_router(
+            build_control_router(store, registry, gui_info_fn=gui_info, require_auth=require_auth)
+        )
+
+    # ---- Tasks API ----------------------------------------------------
+    @app.get("/api/tasks")
+    def list_tasks(
+        task_status: str | None = Query(default=None, alias="status"),
+        priority: str | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        try:
+            items = store.list_tasks(status=task_status, priority=priority, limit=limit, offset=offset)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"ok": True, "tasks": items, "total": len(items)}
+
+    @app.post("/api/tasks", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_auth)])
+    def create_task(body: TaskCreateRequest) -> dict[str, Any]:
+        if body.status not in VALID_TASK_STATUSES:
+            raise HTTPException(status_code=422, detail=f"Unsupported task status: {body.status}")
+        if body.priority not in VALID_TASK_PRIORITIES:
+            raise HTTPException(status_code=422, detail=f"Unsupported task priority: {body.priority}")
+        try:
+            task = store.create_task(
+                title=body.title,
+                description=body.description,
+                status=body.status,
+                priority=body.priority,
+                assignee=body.assignee,
+                tags=body.tags,
+                metadata=body.metadata,
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"ok": True, "task": task}
+
+    @app.get("/api/tasks/{task_id}")
+    def get_task(task_id: int) -> dict[str, Any]:
+        task = store.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="task_not_found")
+        return {"ok": True, "task": task}
+
+    @app.patch("/api/tasks/{task_id}", dependencies=[Depends(require_auth)])
+    @app.put("/api/tasks/{task_id}", dependencies=[Depends(require_auth)])
+    def update_task(task_id: int, body: TaskUpdateRequest) -> dict[str, Any]:
+        try:
+            updated = store.update_task(
+                task_id,
+                title=body.title,
+                description=body.description,
+                status=body.status,
+                priority=body.priority,
+                assignee=body.assignee,
+                tags=body.tags,
+                metadata=body.metadata,
+                expected_version=body.expected_version,
+            )
+        except TaskConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="task_not_found")
+        return {"ok": True, "task": updated}
+
+    # ---- Modules API --------------------------------------------------
+    @app.get("/api/modules")
+    def list_modules() -> dict[str, Any]:
+        modules = store.list_modules()
+        available = sum(1 for item in modules if item["status"] == "available")
+        return {
+            "ok": True,
+            "modules": modules,
+            "summary": {
+                "total": len(modules),
+                "available": available,
+                "unavailable": len(modules) - available,
+            },
+        }
+
+    @app.post("/api/modules/refresh", dependencies=[Depends(require_auth)])
+    def refresh_modules() -> dict[str, Any]:
+        modules = registry.sync_to_db(store)
+        available = sum(1 for item in modules if item["status"] == "available")
+        return {
+            "ok": True,
+            "modules": modules,
+            "summary": {
+                "total": len(modules),
+                "available": available,
+                "unavailable": len(modules) - available,
+            },
+        }
+
+    # ---- Chat Sessions API --------------------------------------------
+    @app.get("/api/chat/sessions")
+    def list_chat_sessions(
+        session_status: str | None = Query(default=None, alias="status"),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        try:
+            sessions = store.list_sessions(status=session_status, limit=limit, offset=offset)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"ok": True, "sessions": sessions, "total": len(sessions)}
+
+    @app.post("/api/chat/sessions", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_auth)])
+    def create_chat_session(body: SessionCreateRequest) -> dict[str, Any]:
+        if body.mode not in VALID_MODES:
+            raise HTTPException(status_code=422, detail=f"Unsupported mode: {body.mode}")
+        try:
+            session = store.create_session(
+                session_id=body.id,
+                title=body.title,
+                agent_id=body.agent_id,
+                backend=body.backend,
+                model=body.model,
+                mode=body.mode,
+                metadata=body.metadata,
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=409 if "exists" in str(exc) else 422, detail=str(exc)) from exc
+        return {"ok": True, "session": session}
+
+    @app.get("/api/chat/sessions/{session_id}")
+    def get_chat_session(session_id: str) -> dict[str, Any]:
+        session = store.get_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="session_not_found")
+        return {"ok": True, "session": session, "messages": store.list_messages(session_id)}
+
+    @app.post(
+        "/api/chat/sessions/{session_id}/messages",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_auth)],
+    )
+    def post_chat_session_message(session_id: str, body: MessageCreateRequest) -> dict[str, Any]:
+        if body.role not in VALID_MESSAGE_ROLES:
+            raise HTTPException(status_code=422, detail=f"Unsupported role: {body.role}")
+        try:
+            msg = store.append_message(
+                session_id,
+                role=body.role,
+                content=body.content,
+                metadata=body.metadata,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="session_not_found") from exc
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"ok": True, "message": msg}
+
+    # ---- KV State API -------------------------------------------------
+    @app.get("/api/kv/{key}")
+    def get_kv(key: str) -> dict[str, Any]:
+        value = store.get_kv(key)
+        if value is None:
+            raise HTTPException(status_code=404, detail="kv_key_not_found")
+        return {"ok": True, "key": key, "value": value}
+
+    @app.put("/api/kv/{key}", dependencies=[Depends(require_auth)])
+    def put_kv(key: str, body: KvPutRequest) -> dict[str, Any]:
+        try:
+            value = store.set_kv(key, body.value)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"ok": True, "key": key, "value": value}
+
+    # ---- GUI Contract Endpoints ---------------------------------------
+    @app.get("/api/gui/brand")
+    def gui_brand() -> dict[str, Any]:
+        return {
+            "schema": GUI_BRAND_SCHEMA,
+            "label": "mile201",
+            "product": "mile201",
+            "logo_text": "201",
+            "logo_path": None,
+            "theme": "ocean",
+        }
+
+    @app.get("/api/gui/backend-origin")
+    def gui_backend_origin() -> dict[str, Any]:
+        health = store.health_check()
+        verified = bool(health["ok"])
+        return {
+            "mode": "local" if verified else "unknown",
+            "declared_mode": "local",
+            "connection_verified": verified,
+            "schema_verified": verified,
+            "instance_verified": verified,
+            "adapter_binding_verified": True,
+            "instance_label": "mile201",
+            "reason_code": None if verified else "db_schema_incomplete",
+            "observed_at": _utc_now(),
+        }
+
+    @app.get("/api/gui/capabilities")
+    def gui_capabilities() -> dict[str, Any]:
+        g_info = gui_info()
+        db_modules = store.list_modules()
+        modules_map: dict[str, Any] = {}
+        missing_adapters: list[str] = []
+        for mod in db_modules:
+            is_avail = mod["status"] == "available"
+            modules_map[mod["id"]] = {
+                "adapter_registered": True,
+                "available": is_avail,
+                "runtime_verified": is_avail,
+                "version": mod["version"] or None,
+                "package_name": mod["package_name"] or None,
+                "capabilities": mod["capabilities"],
+                "reason_code": mod["detail"].get("reason") if not is_avail else "installed",
+            }
+            if not is_avail:
+                missing_adapters.append(mod["id"])
+
+        auth_mode = "bearer-token" if app.state.auth_token else "none"
+        endpoints = [
+            {"method": "GET", "path": "/health", "kind": "read", "available": True, "auth": "none"},
+            {"method": "GET", "path": "/api/status", "kind": "read", "available": True, "auth": "none"},
+            {"method": "GET", "path": "/api/tasks", "kind": "read", "available": True, "auth": "none"},
+            {"method": "POST", "path": "/api/tasks", "kind": "write", "available": True, "auth": auth_mode},
+            {"method": "PATCH", "path": "/api/tasks/{id}", "kind": "write", "available": True, "auth": auth_mode},
+            {"method": "GET", "path": "/api/modules", "kind": "read", "available": True, "auth": "none"},
+            {"method": "GET", "path": "/api/chat/sessions", "kind": "read", "available": True, "auth": "none"},
+            {"method": "POST", "path": "/api/chat/sessions", "kind": "write", "available": True, "auth": auth_mode},
+            {"method": "POST", "path": "/api/chat", "kind": "action", "available": True, "auth": auth_mode},
+            {"method": "GET", "path": "/api/slots", "kind": "read", "available": True, "auth": "none"},
+            {"method": "POST", "path": "/api/slots", "kind": "write", "available": True, "auth": auth_mode},
+            {"method": "GET", "path": "/api/permissions", "kind": "read", "available": True, "auth": "none"},
+            {"method": "POST", "path": "/api/permissions", "kind": "write", "available": True, "auth": auth_mode},
+            {"method": "GET", "path": "/api/gui/brand", "kind": "read", "available": True, "auth": "none"},
+            {"method": "GET", "path": "/api/gui/backend-origin", "kind": "read", "available": True, "auth": "none"},
+            {"method": "GET", "path": "/api/gui/capabilities", "kind": "read", "available": True, "auth": "none"},
+        ]
+        pages = [
+            {"id": "overview", "path": "/", "status": "configured", "missing": []},
+            {"id": "tasks", "path": "/tasks", "status": "configured", "missing": []},
+            {"id": "modules", "path": "/modules", "status": "configured", "missing": []},
+            {"id": "chat", "path": "/chat", "status": "configured", "missing": []},
+            {"id": "settings", "path": "/settings", "status": "configured", "missing": []},
+        ]
+        return {
+            "schema": GUI_CAPABILITIES_SCHEMA,
+            "schema_version": SCHEMA_VERSION,
+            "observed_at": _utc_now(),
+            "system": {"id": "mile201", "adapter_version": RUNTIME_VERSION},
+            "gui": {
+                "status": g_info["status"],
+                "reason_code": g_info["reason_code"],
+                "source_commit": g_info.get("source_commit"),
+                "files_verified": g_info["files_verified"],
+            },
+            "kit": {
+                "installed": g_info["available"],
+                "served": g_info["available"],
+                "installed_files_verified": g_info["files_verified"],
+                "reason_code": g_info["reason_code"],
+            },
+            "modules": modules_map,
+            "pages": pages,
+            "endpoints": endpoints,
+            "missing_adapters": missing_adapters,
+        }
+
+    # ---- Optional static GUI dist/ or fallback landing page ------------
+    @app.get("/", include_in_schema=False)
+    def root_page(request: Request) -> Response:
+        dist_root = app.state.gui_dist_dir
+        if dist_root is not None:
+            target = _resolve_static_file(dist_root, "/")
+            if target is not None:
+                return Response(content=target.read_bytes(), media_type=_media_type(target))
+        if "application/json" in request.headers.get("accept", "").lower():
+            return JSONResponse(_build_status_payload(store, registry, gui_info()))
+        html = (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<title>mile201 Runtime Host</title></head><body>"
+            "<h1>mile201 Runtime Host</h1>"
+            "<p>Local-first runtime host active. No static GUI <code>dist/</code> mounted.</p>"
+            "<ul>"
+            "<li><a href='/health'>/health</a></li>"
+            "<li><a href='/api/status'>/api/status</a></li>"
+            "<li><a href='/api/tasks'>/api/tasks</a></li>"
+            "<li><a href='/api/modules'>/api/modules</a></li>"
+            "<li><a href='/api/chat/sessions'>/api/chat/sessions</a></li>"
+            "<li><a href='/api/gui/capabilities'>/api/gui/capabilities</a></li>"
+            "<li><a href='/docs'>/docs</a> (OpenAPI)</li>"
+            "</ul></body></html>"
+        )
+        return HTMLResponse(content=html)
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def static_gui_catchall(full_path: str) -> Response:
+        if full_path.startswith("api/") or full_path == "api":
+            raise HTTPException(status_code=404, detail="api_route_not_found")
+        dist_root = app.state.gui_dist_dir
+        if dist_root is None:
+            raise HTTPException(status_code=404, detail="not_found")
+        target = _resolve_static_file(dist_root, f"/{full_path}")
+        if target is None:
+            raise HTTPException(status_code=404, detail="asset_not_found")
+        return Response(content=target.read_bytes(), media_type=_media_type(target))
+
+    return app
