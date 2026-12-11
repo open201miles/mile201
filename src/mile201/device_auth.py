@@ -78,7 +78,7 @@ async def _enrollment_body(request: Request) -> tuple[str, str]:
         data.extend(chunk)
     try:
         document = json.loads(data)
-    except (ValueError, UnicodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise HTTPException(422, "device_enrollment_invalid") from exc
     if not isinstance(document, dict) or set(document) != {"code", "label"}:
         raise HTTPException(422, "device_enrollment_invalid")

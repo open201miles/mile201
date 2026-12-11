@@ -192,7 +192,7 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 
 | Method | Endpoint | Port | Purpose |
 |---|---|---|---|
-| `GET` | `/health` | `:8000`, `:8081` | Liveness, SQLite WAL status, schema version |
+| `GET` | `/health` | `:8000`, `:8081` | Public liveness check (status and service name) |
 | `GET` | `/api/status` | `:8000`, `:8081` | Combined runtime state, counts, adapter summary, active backend/mode |
 | `GET`, `POST` | `/api/tasks` | `:8000` | List/filter or create persistent tasks |
 | `GET`, `PATCH`, `PUT` | `/api/tasks/{id}` | `:8000` | Inspect or update tasks with optimistic `expected_version` CAS |

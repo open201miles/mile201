@@ -195,7 +195,7 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 
 | Methode | Endpunkt | Port | Funktion |
 |---|---|---|---|
-| `GET` | `/health` | `:8000`, `:8081` | Betriebsbereitschaft, SQLite-WAL-Status, Schema-Version |
+| `GET` | `/health` | `:8000`, `:8081` | Öffentliche Prüfung der Erreichbarkeit (Status und Dienstname) |
 | `GET` | `/api/status` | `:8000`, `:8081` | Gesamtzustand, Zähler, Adapter-Übersicht, aktives Backend/Modus |
 | `GET`, `POST` | `/api/tasks` | `:8000` | Persistente Aufgaben auflisten, filtern oder anlegen |
 | `GET`, `PATCH`, `PUT` | `/api/tasks/{id}` | `:8000` | Einzelne Aufgabe lesen oder per `expected_version`-CAS aktualisieren |
