@@ -479,16 +479,20 @@ class Mile201DB:
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT s.*, COUNT(m.id) AS message_count
-                FROM sessions s
-                LEFT JOIN messages m ON m.session_id = s.id
-                WHERE s.id = ?
-                GROUP BY s.id
-                """,
-                (session_id,),
-            ).fetchone()
+            return self._get_session(conn, session_id)
+
+    @staticmethod
+    def _get_session(conn: sqlite3.Connection, session_id: str) -> dict[str, Any] | None:
+        row = conn.execute(
+            """
+            SELECT s.*, COUNT(m.id) AS message_count
+            FROM sessions s
+            LEFT JOIN messages m ON m.session_id = s.id
+            WHERE s.id = ?
+            GROUP BY s.id
+            """,
+            (session_id,),
+        ).fetchone()
         return _row_to_session(row, message_count=row["message_count"]) if row is not None else None
 
     def create_session(
@@ -502,44 +506,73 @@ class Mile201DB:
         mode: str = "safe",
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return self._create_session(
+                conn,
+                session_id=session_id,
+                title=title,
+                agent_id=agent_id,
+                backend=backend,
+                model=model,
+                mode=mode,
+                metadata=metadata,
+            )
+
+    @staticmethod
+    def _create_session(
+        conn: sqlite3.Connection,
+        *,
+        session_id: str | None,
+        title: str = "",
+        agent_id: str = "assistant",
+        backend: str = "local",
+        model: str = "",
+        mode: str = "safe",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if mode not in VALID_MODES:
             raise ValidationError(f"Unsupported mode: {mode}")
         sid = (session_id or f"sess-{uuid.uuid4().hex[:12]}").strip()
         if not sid:
             raise ValidationError("Session id must not be empty.")
         now = _utc_now()
-        with self._lock, self._connect() as conn:
-            existing = conn.execute("SELECT id FROM sessions WHERE id = ?", (sid,)).fetchone()
-            if existing is not None:
-                raise ValidationError(f"Session already exists: {sid}")
-            conn.execute(
-                """
-                INSERT INTO sessions (
-                    id, title, agent_id, backend, model, mode, status,
-                    metadata_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
-                """,
-                (
-                    sid,
-                    title.strip() or sid,
-                    agent_id.strip() or "assistant",
-                    backend.strip() or "local",
-                    model.strip(),
-                    mode,
-                    json.dumps(dict(metadata or {}), ensure_ascii=False),
-                    now,
-                    now,
-                ),
-            )
-            row = conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+        existing = conn.execute("SELECT id FROM sessions WHERE id = ?", (sid,)).fetchone()
+        if existing is not None:
+            raise ValidationError(f"Session already exists: {sid}")
+        conn.execute(
+            """
+            INSERT INTO sessions (
+                id, title, agent_id, backend, model, mode, status,
+                metadata_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+            """,
+            (
+                sid,
+                title.strip() or sid,
+                agent_id.strip() or "assistant",
+                backend.strip() or "local",
+                model.strip(),
+                mode,
+                json.dumps(dict(metadata or {}), ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
         assert row is not None
         return _row_to_session(row, message_count=0)
 
     def ensure_session(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
-        existing = self.get_session(session_id)
-        if existing is not None:
-            return existing
-        return self.create_session(session_id=session_id, **kwargs)
+        sid = session_id.strip() if session_id else session_id
+        with self._lock, self._connect() as conn:
+            # Reserve the write transaction before looking up the session. Other
+            # Mile201DB instances have their own process-local locks.
+            conn.execute("BEGIN IMMEDIATE")
+            existing = self._get_session(conn, sid)
+            if existing is not None:
+                return existing
+            return self._create_session(conn, session_id=session_id, **kwargs)
 
     def append_message(
         self,

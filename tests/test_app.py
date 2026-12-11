@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
@@ -252,6 +254,82 @@ def test_chat_uses_canonical_session_id_on_both_listeners(tmp_path: Path) -> Non
         "session-1": 6,
         "tray-prompt": 2,
     }
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_parallel_chat_turns_share_one_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool,
+) -> None:
+    db_path = tmp_path / "shared.db"
+    session_id = "shared-session"
+    missing_lookup = Barrier(2)
+    original_get_session = Mile201DB.get_session
+
+    def synchronize_standalone_lookup(db: Mile201DB, lookup_id: str):
+        session = original_get_session(db, lookup_id)
+        if lookup_id == session_id and session is None:
+            # The former get-then-create path let both callers see an absent row.
+            missing_lookup.wait(timeout=5)
+        return session
+
+    monkeypatch.setattr(Mile201DB, "get_session", synchronize_standalone_lookup)
+    adapters = AdapterRegistry(
+        specs=(),
+        chat_handler=lambda prompt, sid, backend, mode: {"answer": f"Reply to {prompt}"},
+    )
+    token = "synthetic-token"
+    headers = {"Authorization": f"Bearer {token}"}
+    start = Barrier(2)
+
+    def send_turn(client: TestClient, chat_id: str, prompt: str):
+        start.wait(timeout=5)
+        return client.post("/api/chat", headers=headers, json={"chat_id": chat_id, "prompt": prompt})
+
+    with (
+        TestClient(
+            create_app(db_path=db_path, auth_token=token, adapters=adapters), raise_server_exceptions=False,
+        ) as main,
+        TestClient(
+            create_control_app(db_path=db_path, auth_token=token, adapters=adapters),
+            raise_server_exceptions=False,
+        ) as control,
+    ):
+        if existing:
+            created = main.post(
+                "/api/chat/sessions",
+                headers=headers,
+                json={"id": session_id, "title": "Original title", "metadata": {"source": "fixture"}},
+            )
+            assert created.status_code == 201
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            main_turn = pool.submit(send_turn, main, session_id, "Main message")
+            control_turn = pool.submit(send_turn, control, f" {session_id} ", "Control message")
+            responses = [main_turn.result(timeout=10), control_turn.result(timeout=10)]
+
+        expected_messages = {}
+        for response, prompt in zip(responses, ["Main message", "Control message"]):
+            assert response.status_code == 200, response.text
+            turn = response.json()
+            assert turn["chat_id"] == session_id
+            assert turn["answer"] == f"Reply to {prompt}"
+            for role, message in (("user", prompt), ("assistant", turn["answer"])):
+                entry = turn[f"{role}_message"]
+                assert entry["session_id"] == session_id
+                assert entry["role"] == role
+                assert entry["content"] == message
+                expected_messages[entry["id"]] = entry
+
+        sessions = main.get("/api/chat/sessions").json()["sessions"]
+        assert [(session["id"], session["message_count"]) for session in sessions] == [(session_id, 4)]
+        if existing:
+            assert sessions[0]["title"] == "Original title"
+            assert sessions[0]["metadata"] == {"source": "fixture"}
+        history = control.get("/api/history", params={"chat_id": session_id}).json()["messages"]
+        assert {entry["id"]: entry for entry in history} == expected_messages
+
+        duplicate = main.post("/api/chat/sessions", headers=headers, json={"id": f" {session_id} "})
+        assert duplicate.status_code == 409
 
 
 @pytest.mark.parametrize("chat_id", [None, "", " \t\u2003 ", 7, "x" * 121])
