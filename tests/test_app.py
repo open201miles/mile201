@@ -18,8 +18,8 @@ from mile201.device_auth import create_pairing_code
 from mile201.gui_dist import GuiDistError
 
 
-def local_client(app):
-    return TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))
+def local_client(app, *, raise_server_exceptions=True):
+    return TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000), raise_server_exceptions=raise_server_exceptions)
 
 
 def device_headers(client):
@@ -350,7 +350,7 @@ def test_bearer_auth_protects_mutations(tmp_path: Path) -> None:
 def test_blank_prompt_has_field_error_and_writes_no_session(tmp_path: Path, prompt: str) -> None:
     db = Mile201DB(tmp_path / "shared.db")
     token = "synthetic-token"
-    with TestClient(create_control_app(db=db, auth_token=token)) as control:
+    with local_client(create_control_app(db=db, auth_token=token, device_auth=False)) as control:
         response = control.post(
             "/api/chat", headers={"Authorization": f"Bearer {token}"},
             json={"prompt": prompt, "chat_id": "blank"},
@@ -371,8 +371,8 @@ def test_chat_uses_canonical_session_id_on_both_listeners(tmp_path: Path) -> Non
     headers = {"Authorization": f"Bearer {token}"}
 
     with (
-        TestClient(create_app(db=db, auth_token=token, adapters=adapters)) as main,
-        TestClient(create_control_app(db=db, auth_token=token, adapters=adapters)) as control,
+        local_client(create_app(db=db, auth_token=token, device_auth=False, adapters=adapters)) as main,
+        local_client(create_control_app(db=db, auth_token=token, device_auth=False, adapters=adapters)) as control,
     ):
         for client, payload, expected_id in (
             (control, {"chat_id": "  session-1  "}, "session-1"),
@@ -426,11 +426,11 @@ def test_parallel_chat_turns_share_one_session(
         return client.post("/api/chat", headers=headers, json={"chat_id": chat_id, "prompt": prompt})
 
     with (
-        TestClient(
-            create_app(db_path=db_path, auth_token=token, adapters=adapters), raise_server_exceptions=False,
+        local_client(
+            create_app(db_path=db_path, auth_token=token, device_auth=False, adapters=adapters), raise_server_exceptions=False,
         ) as main,
-        TestClient(
-            create_control_app(db_path=db_path, auth_token=token, adapters=adapters),
+        local_client(
+            create_control_app(db_path=db_path, auth_token=token, device_auth=False, adapters=adapters),
             raise_server_exceptions=False,
         ) as control,
     ):
@@ -460,12 +460,12 @@ def test_parallel_chat_turns_share_one_session(
                 assert entry["content"] == message
                 expected_messages[entry["id"]] = entry
 
-        sessions = main.get("/api/chat/sessions").json()["sessions"]
+        sessions = main.get("/api/chat/sessions", headers=headers).json()["sessions"]
         assert [(session["id"], session["message_count"]) for session in sessions] == [(session_id, 4)]
         if existing:
             assert sessions[0]["title"] == "Original title"
             assert sessions[0]["metadata"] == {"source": "fixture"}
-        history = control.get("/api/history", params={"chat_id": session_id}).json()["messages"]
+        history = control.get("/api/history", headers=headers, params={"chat_id": session_id}).json()["messages"]
         assert {entry["id"]: entry for entry in history} == expected_messages
 
         duplicate = main.post("/api/chat/sessions", headers=headers, json={"id": f" {session_id} "})
@@ -483,7 +483,7 @@ def test_invalid_chat_id_is_rejected_before_chat_actions(tmp_path: Path, chat_id
 
     adapters = AdapterRegistry(specs=(), chat_handler=handle_chat)
     token = "synthetic-token"
-    with TestClient(create_control_app(db=db, auth_token=token, adapters=adapters)) as control:
+    with local_client(create_control_app(db=db, auth_token=token, device_auth=False, adapters=adapters)) as control:
         response = control.post(
             "/api/chat",
             headers={"Authorization": f"Bearer {token}"},
