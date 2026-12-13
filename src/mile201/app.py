@@ -230,6 +230,8 @@ def _build_status_payload(
     health = db.health_check()
     counts = db.counts(device_id=device_id)
     modules, _ = adapters.module_api_snapshot(db.list_modules())
+    if adapters.profile is not None:
+        counts["modules"] = len(modules)
     available_count = sum(1 for item in modules if item["status"] == "available")
     return {
         "ok": health["ok"],
@@ -541,7 +543,7 @@ def create_app(
     chat_config = gui_chat_config or configured_gui_chat()
     store = db or Mile201DB(db_path=db_path, workspace=workspace)
     store.init()
-    registry = adapters or AdapterRegistry()
+    registry = adapters or AdapterRegistry(gui_dist_dir=dist_path)
     registry.sync_to_db(store)
 
     require_auth = _make_auth_dependency(token)

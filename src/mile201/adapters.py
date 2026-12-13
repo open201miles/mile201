@@ -320,51 +320,12 @@ MARKER_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
 )
 
 
-def _top_level_packages(dist: importlib_metadata.Distribution) -> list[str]:
-    top_level = dist.read_text("top_level.txt")
-    if top_level:
-        return [line.strip() for line in top_level.splitlines() if line.strip() and not line.strip().startswith("#")]
-    names: list[str] = []
-    for item in dist.files or ():
-        parts = item.parts
-        if len(parts) >= 2 and parts[1] == "__init__.py" and parts[0].isidentifier():
-            if parts[0] not in names:
-                names.append(parts[0])
-    return names
+def _normalize_distribution_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).casefold()
 
 
-def _build_repo_dist_index() -> dict[str, tuple[str, str, str]]:
-    """Scan installed distributions once to map open201miles repo slugs to package info."""
-    index: dict[str, tuple[str, str, str]] = {}
-    prefix = "open201miles/"
-    try:
-        for dist in importlib_metadata.distributions():
-            urls = dist.metadata.get_all("Project-URL") or []
-            home = dist.metadata.get("Home-page") or ""
-            for entry in [*urls, home]:
-                low = str(entry).lower()
-                pos = low.find(prefix)
-                if pos == -1:
-                    continue
-                tail = low[pos + len(prefix) :].split("/", 1)[0].split(" ", 1)[0].strip()
-                if tail.endswith(".git"):
-                    tail = tail[:-4]
-                if tail and tail not in index:
-                    pkgs = _top_level_packages(dist)
-                    index[tail] = (
-                        dist.metadata.get("Name") or tail,
-                        dist.version or "",
-                        pkgs[0] if pkgs else "",
-                    )
-    except Exception:
-        return index
-    return index
-
-
-def _discover_by_metadata(
-    spec: AdapterSpec,
-    repo_index: dict[str, tuple[str, str, str]] | None = None,
-) -> tuple[str, str, str] | None:
+def _discover_distribution(spec: AdapterSpec) -> tuple[str, importlib_metadata.Distribution] | None:
+    """Find only a distribution explicitly named by this adapter specification."""
     for dist_name in spec.dist_candidates:
         try:
             dist = importlib_metadata.distribution(dist_name)
@@ -372,16 +333,58 @@ def _discover_by_metadata(
             continue
         except Exception:
             continue
-        pkgs = _top_level_packages(dist)
-        return (
-            dist.metadata.get("Name") or dist_name,
-            dist.version or "",
-            pkgs[0] if pkgs else "",
-        )
-
-    if repo_index is not None:
-        return repo_index.get(spec.module_id.lower())
+        actual_name = dist.metadata.get("Name") or dist_name
+        if _normalize_distribution_name(actual_name) == _normalize_distribution_name(dist_name):
+            return actual_name, dist
     return None
+
+
+def _distribution_owns_import(
+    dist: importlib_metadata.Distribution,
+    module_name: str,
+    module_spec: Any,
+) -> bool:
+    """Require the import path returned by find_spec to match this distribution's RECORD files."""
+    try:
+        files = tuple(dist.files or ())
+    except Exception:
+        return False
+    if not files:
+        return False
+
+    owned_paths: set[Path] = set()
+    for item in files:
+        try:
+            owned_paths.add(Path(dist.locate_file(item)).resolve())
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+
+    origin = getattr(module_spec, "origin", None)
+    if origin and origin not in {"built-in", "frozen"}:
+        try:
+            return Path(origin).resolve() in owned_paths
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return False
+
+    # Namespace packages have no origin; tie one of their search locations to a
+    # recorded file from the same top-level package in this distribution.
+    root_package = module_name.split(".", 1)[0]
+    for location in getattr(module_spec, "submodule_search_locations", ()) or ():
+        try:
+            location_path = Path(location).resolve()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+        for item in files:
+            parts = Path(str(item)).parts
+            if not parts or parts[0] != root_package:
+                continue
+            try:
+                file_path = Path(dist.locate_file(item)).resolve()
+            except (OSError, RuntimeError, TypeError, ValueError):
+                continue
+            if file_path == location_path or location_path in file_path.parents:
+                return True
+    return False
 
 
 def _runtime_python_version() -> tuple[int, int]:
@@ -392,7 +395,9 @@ def _python_floor(requires_python: str | None) -> tuple[int, int] | None:
     if not requires_python:
         return None
     match = re.fullmatch(r"\s*>=\s*(\d+)\.(\d+)\s*", requires_python)
-    return (int(match.group(1)), int(match.group(2))) if match else None
+    if match is None:
+        raise ValueError("unsupported_requires_python")
+    return int(match.group(1)), int(match.group(2))
 
 
 def _python_floor_reason(floor: tuple[int, int]) -> str:
@@ -420,14 +425,8 @@ class AdapterRegistry:
         self._specs = {spec.module_id: spec for spec in specs}
         self._custom_probes: dict[str, Callable[[AdapterSpec], AdapterStatus]] = dict(custom_probes or {})
         self._loaded_modules: dict[str, Any] = {}
-        self._repo_dist_index: dict[str, tuple[str, str, str]] | None = None
         self._chat_handler = chat_handler
         self._gui_dist_dir = configured_gui_dist(gui_dist_dir)
-
-    def _get_repo_index(self) -> dict[str, tuple[str, str, str]]:
-        if self._repo_dist_index is None:
-            self._repo_dist_index = _build_repo_dist_index()
-        return self._repo_dist_index
 
     @property
     def module_ids(self) -> list[str]:
@@ -483,6 +482,8 @@ class AdapterRegistry:
             item["distribution_names"] = list(spec.dist_candidates)
             item["source_commit"] = spec.source_commit or None
             modules.append(item)
+        if self._profile is None:
+            modules.sort(key=lambda item: item["id"])
         composition = self.composition_summary({item["id"]: item["available"] for item in modules})
         return modules, composition
 
@@ -514,7 +515,19 @@ class AdapterRegistry:
                 reason="unknown_module_id",
             )
 
-        floor = _python_floor(spec.requires_python)
+        try:
+            floor = _python_floor(spec.requires_python)
+        except ValueError:
+            return AdapterStatus(
+                module_id=spec.module_id,
+                role=spec.role,
+                repo_url=spec.repo_url,
+                available=False,
+                state="degraded",
+                package_name=spec.dist_candidates[0] if self._profile and spec.dist_candidates else "",
+                capabilities=list(spec.capabilities),
+                reason="unsupported_requires_python",
+            )
         if floor is not None and _runtime_python_version() < floor:
             return AdapterStatus(
                 module_id=spec.module_id,
@@ -522,7 +535,7 @@ class AdapterRegistry:
                 repo_url=spec.repo_url,
                 available=False,
                 state="unavailable",
-                package_name=spec.dist_candidates[0] if spec.dist_candidates else spec.module_id,
+                package_name=spec.dist_candidates[0] if self._profile and spec.dist_candidates else "",
                 capabilities=list(spec.capabilities),
                 reason=_python_floor_reason(floor),
             )
@@ -540,19 +553,6 @@ class AdapterRegistry:
                     capabilities=list(spec.capabilities),
                     reason=f"probe_failed:{type(exc).__name__}",
                 )
-
-        if spec.module_kind == "runtime_host":
-            return AdapterStatus(
-                module_id=spec.module_id,
-                role=spec.role,
-                repo_url=spec.repo_url,
-                available=True,
-                state="available",
-                package_name=spec.dist_candidates[0],
-                import_name=spec.import_candidates[0],
-                version=spec.version,
-                capabilities=list(spec.capabilities),
-            )
 
         if spec.module_kind == "web_bundle":
             if self._gui_dist_dir is None:
@@ -608,7 +608,20 @@ class AdapterRegistry:
                 capabilities=list(spec.capabilities),
             )
 
-        dist_info = _discover_by_metadata(spec, self._get_repo_index())
+        discovered = _discover_distribution(spec)
+        if discovered is None:
+            return AdapterStatus(
+                module_id=spec.module_id,
+                role=spec.role,
+                repo_url=spec.repo_url,
+                available=False,
+                state="unavailable",
+                capabilities=list(spec.capabilities),
+                reason="optional_module_not_installed",
+            )
+        package_name, dist = discovered
+        version = dist.version or ""
+        found_unowned_import = False
         for mod_name in spec.import_candidates:
             try:
                 found = importlib.util.find_spec(mod_name)
@@ -619,38 +632,26 @@ class AdapterRegistry:
                     repo_url=spec.repo_url,
                     available=False,
                     state="degraded",
+                    package_name=package_name,
                     import_name=mod_name,
+                    version=version,
                     capabilities=list(spec.capabilities),
                     reason=f"find_spec_failed:{type(exc).__name__}",
                 )
             if found is None:
                 continue
-            pkg_name = dist_info[0] if dist_info else spec.module_id
-            version = dist_info[1] if dist_info else ""
+            if not _distribution_owns_import(dist, mod_name, found):
+                found_unowned_import = True
+                continue
             return AdapterStatus(
                 module_id=spec.module_id,
                 role=spec.role,
                 repo_url=spec.repo_url,
                 available=True,
                 state="available",
-                package_name=pkg_name,
+                package_name=package_name,
                 import_name=mod_name,
                 version=version,
-                capabilities=list(spec.capabilities),
-                reason=None,
-            )
-
-        if dist_info is not None:
-            pkg_name, dist_version, top_pkg = dist_info
-            return AdapterStatus(
-                module_id=spec.module_id,
-                role=spec.role,
-                repo_url=spec.repo_url,
-                available=True,
-                state="available",
-                package_name=pkg_name,
-                import_name=top_pkg,
-                version=dist_version,
                 capabilities=list(spec.capabilities),
                 reason=None,
             )
@@ -661,8 +662,10 @@ class AdapterRegistry:
             repo_url=spec.repo_url,
             available=False,
             state="unavailable",
+            package_name=package_name,
+            version=version,
             capabilities=list(spec.capabilities),
-            reason="optional_module_not_installed",
+            reason="installed_import_not_owned" if found_unowned_import else "installed_but_not_importable",
         )
 
     def probe_all(self) -> list[AdapterStatus]:
@@ -673,10 +676,15 @@ class AdapterRegistry:
         persisted: list[dict[str, Any]] = []
         for item in statuses:
             spec = self._specs[item.module_id]
+            package_name = item.package_name
+            if self._profile is not None and not package_name:
+                package_name = item.import_name or (
+                    spec.dist_candidates[0] if spec.dist_candidates else spec.module_id
+                )
             row = db.upsert_module(
                 module_id=item.module_id,
                 kind=spec.module_kind,
-                package_name=item.package_name or item.import_name or (spec.dist_candidates[0] if spec.dist_candidates else spec.module_id),
+                package_name=package_name,
                 version=item.version,
                 enabled=item.available,
                 status=item.state,

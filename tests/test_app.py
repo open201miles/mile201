@@ -11,6 +11,7 @@ from threading import Barrier
 import pytest
 from fastapi.testclient import TestClient
 
+import mile201.app as app_module
 from mile201.adapters import AdapterRegistry, AdapterStatus
 from mile201.app import create_app, create_control_app
 from mile201.db import Mile201DB
@@ -503,6 +504,50 @@ def test_invalid_chat_id_is_rejected_before_chat_actions(tmp_path: Path, chat_id
     assert handled_session_ids == []
 
 
+def test_legacy_modules_keep_sorted_rows_and_empty_missing_package_names(tmp_path: Path) -> None:
+    db = Mile201DB(tmp_path / "legacy-modules.db")
+    registry = AdapterRegistry()
+    for spec in registry.specs:
+        registry.register_probe(
+            spec.module_id,
+            lambda item: AdapterStatus(
+                module_id=item.module_id,
+                role=item.role,
+                repo_url=item.repo_url,
+                available=False,
+                state="unavailable",
+                reason="optional_module_not_installed",
+            ),
+        )
+
+    app = create_app(db=db, adapters=registry, auth_token="test-token", device_auth=False)
+    client = local_client(app)
+    client.headers.update({"Authorization": "Bearer test-token"})
+    payload = client.get("/api/modules").json()
+
+    expected_ids = sorted(spec.module_id for spec in registry.specs)
+    assert [module["id"] for module in payload["modules"]] == expected_ids
+    assert all(module["package_name"] == "" for module in payload["modules"])
+    assert payload["summary"] == {"total": 8, "available": 0, "unavailable": 8}
+    assert payload["composition"]["state"] == "not_configured"
+
+
+def test_create_app_passes_gui_dist_to_default_adapter_registry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(app_module, "verify_gui_dist", lambda _root, **_kwargs: None)
+
+    app = create_app(
+        db_path=tmp_path / "gui-dist.db",
+        gui_dist_dir=tmp_path,
+        auth_token="test-token",
+        device_auth=False,
+    )
+
+    assert app.state.adapters._gui_dist_dir == tmp_path
+
+
 def test_marker_modules_api_reports_required_status_and_filters_stale_non_profile_rows(tmp_path: Path) -> None:
     db = Mile201DB(tmp_path / "marker.db")
     registry = AdapterRegistry(profile="marker")
@@ -552,6 +597,10 @@ def test_marker_modules_api_reports_required_status_and_filters_stale_non_profil
     gui_capabilities = client.get("/api/gui/capabilities").json()
     assert "ticket-master" not in gui_capabilities["modules"]
     assert "ticket-master" not in gui_capabilities["missing_adapters"]
+
+    status_payload = client.get("/api/status").json()
+    assert status_payload["counts"]["modules"] == 13
+    assert status_payload["adapters"] == {"total": 13, "available": 13, "unavailable": 0}
 
     db.upsert_module(
         module_id="ocean-resources",

@@ -116,6 +116,148 @@ def test_python_floor_reason_is_reported_for_marker_module(monkeypatch: pytest.M
     assert status.reason == "requires_python_3_11"
 
 
+@pytest.mark.parametrize("profile", ["", "MARKER", "../marker"])
+def test_invalid_profiles_are_rejected_closed(profile: str) -> None:
+    with pytest.raises(ValueError, match="unknown_profile"):
+        AdapterRegistry(profile=profile)
+
+
+@pytest.mark.parametrize(
+    ("module_id", "foreign_import"),
+    [("GARDENER", "i18n"), ("lock-master", "permissions"), ("connectors", "connectors")],
+)
+def test_foreign_same_named_import_does_not_make_module_available(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    module_id: str,
+    foreign_import: str,
+) -> None:
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+
+    def missing_distribution(name: str):
+        raise adapters_module.importlib_metadata.PackageNotFoundError(name)
+
+    foreign = SimpleNamespace(origin=str(tmp_path / foreign_import / "__init__.py"), submodule_search_locations=None)
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", missing_distribution)
+    monkeypatch.setattr(
+        adapters_module.importlib.util,
+        "find_spec",
+        lambda name: foreign if name == foreign_import else None,
+    )
+
+    status = AdapterRegistry(profile="marker").probe_one(module_id)
+
+    assert status.available is False
+    assert status.state == "unavailable"
+    assert status.reason == "optional_module_not_installed"
+
+
+def test_distribution_without_importable_module_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+    dist = SimpleNamespace(
+        metadata={"Name": "gardener-os"},
+        version="1.0",
+        files=[],
+        read_text=lambda _name: None,
+    )
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
+    monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: None)
+
+    status = AdapterRegistry(profile="marker").probe_one("GARDENER")
+
+    assert status.available is False
+    assert status.state == "unavailable"
+    assert status.reason == "installed_but_not_importable"
+
+
+def test_import_must_be_owned_by_the_matching_distribution(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "site-packages"
+    module_file = root / "isolated_pkg" / "__init__.py"
+    spec = AdapterSpec(
+        module_id="isolated",
+        role="Ownership fixture",
+        repo_url="https://github.com/open201miles/isolated",
+        capabilities=(),
+        import_candidates=("isolated_pkg",),
+        dist_candidates=("isolated-dist",),
+    )
+    dist = SimpleNamespace(
+        metadata={"Name": "isolated-dist"},
+        version="1.0",
+        files=[Path("isolated_pkg/__init__.py")],
+        read_text=lambda _name: "isolated_pkg\n",
+        locate_file=lambda relative: root / Path(relative),
+    )
+    found = SimpleNamespace(origin=str(module_file), submodule_search_locations=[str(module_file.parent)])
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
+    monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: found)
+
+    status = AdapterRegistry(specs=(spec,)).probe_one("isolated")
+
+    assert status.available is True
+    assert status.package_name == "isolated-dist"
+    assert status.import_name == "isolated_pkg"
+
+
+def test_python_floor_accepts_38_on_python_310(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 10))
+
+    def missing_distribution(name: str):
+        raise adapters_module.importlib_metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", missing_distribution)
+    monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: None)
+    spec = AdapterSpec(
+        module_id="connectors-38",
+        role="Python 3.8 compatible fixture",
+        repo_url="https://github.com/open201miles/connectors-38",
+        capabilities=(),
+        import_candidates=("uninstalled_connectors_38",),
+        dist_candidates=("uninstalled-connectors-38",),
+        requires_python=">=3.8",
+    )
+
+    status = AdapterRegistry(specs=(spec,)).probe_one("connectors-38")
+
+    assert status.available is False
+    assert status.reason == "optional_module_not_installed"
+
+
+def test_unsupported_python_requirement_fails_honestly() -> None:
+    with pytest.raises(ValueError, match="unsupported_requires_python"):
+        adapters_module._python_floor("~=3.10")
+
+
+def test_ellmos_talk_is_optional_when_not_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+
+    def missing_distribution(name: str):
+        raise adapters_module.importlib_metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", missing_distribution)
+    monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: None)
+    registry = AdapterRegistry(profile="marker")
+    talk = registry.probe_one("ellmos-talk")
+    available_required = {
+        spec.module_id: True for spec in registry.specs if spec.requirement == "required"
+    }
+
+    assert next(spec for spec in registry.specs if spec.module_id == "ellmos-talk").requirement == "optional"
+    assert talk.available is False
+    assert talk.state == "unavailable"
+    assert talk.reason == "optional_module_not_installed"
+    assert registry.composition_summary(available_required)["all_required_available"] is True
+
+
 def test_gui_marker_component_is_probed_as_verified_static_bundle(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
