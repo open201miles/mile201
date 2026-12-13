@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
-from mile201.adapters import PUBLIC_ADAPTER_SPECS, AdapterRegistry, AdapterSpec, AdapterStatus, probe_adapters
+import pytest
+
+import mile201.adapters as adapters_module
+from mile201.adapters import (
+    PUBLIC_ADAPTER_SPECS,
+    AdapterRegistry,
+    AdapterSpec,
+    AdapterStatus,
+    probe_adapters,
+)
 from mile201.db import Mile201DB
 
 
@@ -20,6 +31,428 @@ def test_public_adapter_catalog_covers_eight_core_modules() -> None:
         "connectors",
     }
     assert {spec.module_id for spec in PUBLIC_ADAPTER_SPECS} == expected
+
+
+def test_marker_catalog_uses_pinned_distribution_import_and_python_names() -> None:
+    marker_specs = adapters_module.MARKER_ADAPTER_SPECS
+    specs = {spec.module_id: spec for spec in marker_specs}
+    legacy = adapters_module._LEGACY_NAMESPACE
+    expected = {
+        "mile201": ("mile201", ("mile201",), ">=3.10", "required"),
+        f"{legacy}-system-gui": (None, (), None, "required"),
+        "201miles-chat": ("201miles-chat", ("miles201_chat",), ">=3.11", "required"),
+        f"{legacy}-scheduler": (f"{legacy}-scheduler", (f"{legacy}_scheduler",), ">=3.10", "required"),
+        "assistant-core": ("assistant-core", ("assistant_core",), ">=3.10", "required"),
+        "task-master": ("taskplan", ("taskplan",), ">=3.10", "required"),
+        "USMC": ("usmc", ("usmc",), ">=3.10", "required"),
+        "GARDENER": (
+            "gardener-os",
+            ("gardener", "i18n", "seed", "sources", "search_gui", "sleep_union", "gardener_locales"),
+            ">=3.10",
+            "required",
+        ),
+        "policy-registry": ("policy-registry", ("policy_registry",), ">=3.10", "required"),
+        "lock-master": (
+            "lock-master",
+            (
+                "bulk_lock", "lock_create", "lock_scan", "lock_status", "lock_utils", "permissions",
+                "prune_stale_locks", "team_lock", "_lock_master_team",
+            ),
+            ">=3.10",
+            "required",
+        ),
+        "connectors": (f"{legacy}-connectors", ("connectors",), ">=3.8", "required"),
+        "ocean-resources": ("ocean-resources", ("ocean_resources",), ">=3.11", "required"),
+        "201miles-agent-bridge": (
+            "201miles-agent-bridge", ("miles201_agent_bridge",), ">=3.10", "required",
+        ),
+        f"{legacy}-talk": (f"{legacy}-talk", (f"{legacy}_talk",), ">=3.10", "optional"),
+    }
+
+    assert set(specs) == set(expected)
+    assert len([spec for spec in specs.values() if spec.requirement == "required"]) == 13
+    assert "ticket-master" not in specs
+    for module_id, (distribution, imports, requires_python, requirement) in expected.items():
+        spec = specs[module_id]
+        assert spec.dist_candidates == (() if distribution is None else (distribution,))
+        assert spec.import_candidates == imports
+        assert spec.requires_python == requires_python
+        assert spec.requirement == requirement
+
+
+def test_marker_readiness_requires_every_required_module_but_ignores_non_marker_modules() -> None:
+    registry = AdapterRegistry(profile="marker")
+    availability = {
+        spec.module_id: True for spec in adapters_module.MARKER_ADAPTER_SPECS if spec.requirement == "required"
+    }
+    availability["ticket-master"] = False
+
+    ready = registry.composition_summary(availability)
+    assert ready["all_required_available"] is True
+    assert ready["missing_required"] == []
+
+    availability["ocean-resources"] = False
+    missing = registry.composition_summary(availability)
+    assert missing["all_required_available"] is False
+    assert missing["missing_required"] == ["ocean-resources"]
+
+
+def test_unknown_profile_is_rejected_closed() -> None:
+    with pytest.raises(ValueError, match="unknown_profile"):
+        AdapterRegistry(profile="future-tier")
+
+
+def test_cli_rejects_unknown_profile_closed(capsys: pytest.CaptureFixture[str]) -> None:
+    from mile201.cli import build_parser
+
+    with pytest.raises(SystemExit) as raised:
+        build_parser().parse_args(["serve", "--profile", "future-tier"])
+    assert raised.value.code == 2
+    assert "marker" in capsys.readouterr().err
+
+
+def test_python_floor_reason_is_reported_for_marker_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 10), raising=False)
+    status = AdapterRegistry(profile="marker").probe_one("201miles-chat")
+    assert status.available is False
+    assert status.reason == "requires_python_3_11"
+
+
+@pytest.mark.parametrize("profile", ["", "MARKER", "../marker"])
+def test_invalid_profiles_are_rejected_closed(profile: str) -> None:
+    with pytest.raises(ValueError, match="unknown_profile"):
+        AdapterRegistry(profile=profile)
+
+
+@pytest.mark.parametrize(
+    ("module_id", "foreign_import"),
+    [("GARDENER", "i18n"), ("lock-master", "permissions"), ("connectors", "connectors")],
+)
+def test_foreign_same_named_import_does_not_make_module_available(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    module_id: str,
+    foreign_import: str,
+) -> None:
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+
+    def missing_distribution(name: str):
+        raise adapters_module.importlib_metadata.PackageNotFoundError(name)
+
+    foreign = SimpleNamespace(origin=str(tmp_path / foreign_import / "__init__.py"), submodule_search_locations=None)
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", missing_distribution)
+    monkeypatch.setattr(
+        adapters_module.importlib.util,
+        "find_spec",
+        lambda name: foreign if name == foreign_import else None,
+    )
+
+    status = AdapterRegistry(profile="marker").probe_one(module_id)
+
+    assert status.available is False
+    assert status.state == "unavailable"
+    assert status.reason == "optional_module_not_installed"
+
+
+def test_distribution_without_importable_module_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+    dist = SimpleNamespace(
+        metadata={"Name": "gardener-os"},
+        version="1.0",
+        files=[],
+        read_text=lambda _name: None,
+    )
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
+    monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: None)
+
+    status = AdapterRegistry(profile="marker").probe_one("GARDENER")
+
+    assert status.available is False
+    assert status.state == "unavailable"
+    assert status.reason == "installed_but_not_importable"
+
+
+def test_import_must_be_owned_by_the_matching_distribution(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "site-packages"
+    module_file = root / "isolated_pkg" / "__init__.py"
+    spec = AdapterSpec(
+        module_id="isolated",
+        role="Ownership fixture",
+        repo_url="https://github.com/open201miles/isolated",
+        capabilities=(),
+        import_candidates=("isolated_pkg",),
+        dist_candidates=("isolated-dist",),
+    )
+    dist = SimpleNamespace(
+        metadata={"Name": "isolated-dist"},
+        version="1.0",
+        files=[Path("isolated_pkg/__init__.py")],
+        read_text=lambda _name: "isolated_pkg\n",
+        locate_file=lambda relative: root / Path(relative),
+    )
+    found = SimpleNamespace(origin=str(module_file), submodule_search_locations=[str(module_file.parent)])
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
+    monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: found)
+
+    status = AdapterRegistry(specs=(spec,)).probe_one("isolated")
+
+    assert status.available is True
+    assert status.package_name == "isolated-dist"
+    assert status.import_name == "isolated_pkg"
+
+
+def _editable_install_fixture(tmp_path: Path, layout: str, import_name: str):
+    project_root = tmp_path / layout
+    site_packages = tmp_path / "site-packages"
+    site_packages.mkdir(parents=True)
+    if layout == "src":
+        source_root = project_root / "src"
+        import_path = source_root / import_name / "__init__.py"
+    else:
+        source_root = project_root
+        import_path = source_root / f"{import_name}.py"
+    import_path.parent.mkdir(parents=True)
+    import_path.write_text("VALUE = 'editable'\n", encoding="utf-8")
+
+    dist_name = f"editable-{layout}-fixture"
+    dist_info_name = f"{dist_name.replace('-', '_')}-1.0.dist-info"
+    dist_info = site_packages / dist_info_name
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(f"Name: {dist_name}\nVersion: 1.0\n", encoding="utf-8")
+    (dist_info / "direct_url.json").write_text(
+        json.dumps({"url": project_root.as_uri(), "dir_info": {"editable": True}}),
+        encoding="utf-8",
+    )
+    pth_name = f"{dist_name.replace('-', '_')}.pth"
+    (site_packages / pth_name).write_text(
+        f"import __editable___{dist_name.replace('-', '_')}_finder; "
+        f"__editable___{dist_name.replace('-', '_')}_finder.install()\n",
+        encoding="utf-8",
+    )
+    (dist_info / "RECORD").write_text(
+        "\n".join(
+            (
+                f"{dist_info_name}/METADATA,,",
+                f"{dist_info_name}/direct_url.json,,",
+                f"{dist_info_name}/RECORD,,",
+                f"{pth_name},,",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    spec = AdapterSpec(
+        module_id=f"editable-{layout}",
+        role="Editable install fixture",
+        repo_url="https://github.com/open201miles/editable-fixture",
+        capabilities=(),
+        import_candidates=(import_name,),
+        dist_candidates=(dist_name,),
+    )
+    distribution = adapters_module.importlib_metadata.PathDistribution(dist_info)
+    return spec, distribution, source_root, import_path
+
+
+@pytest.mark.parametrize(
+    ("layout", "import_name"),
+    (("src", "editable_src_package"), ("py-modules", "editable_py_module")),
+)
+def test_editable_distribution_owns_its_source_import(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    layout: str,
+    import_name: str,
+) -> None:
+    spec, dist, source_root, _import_path = _editable_install_fixture(tmp_path, layout, import_name)
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
+    monkeypatch.syspath_prepend(str(source_root))
+
+    status = AdapterRegistry(specs=(spec,)).probe_one(spec.module_id)
+
+    assert status.available is True
+    assert status.state == "available"
+    assert status.import_name == import_name
+
+
+def test_editable_distribution_owns_import_from_path_pth(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    spec, dist, source_root, _import_path = _editable_install_fixture(
+        tmp_path, "src", "editable_path_pth_package"
+    )
+    pth_path = Path(dist.locate_file("editable_src_fixture.pth"))
+    pth_path.write_text(f"{source_root}\n", encoding="utf-8")
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
+    monkeypatch.syspath_prepend(str(source_root))
+
+    status = AdapterRegistry(specs=(spec,)).probe_one(spec.module_id)
+
+    assert status.available is True
+    assert status.import_name == spec.import_candidates[0]
+
+
+def test_direct_url_broad_parent_does_not_own_import_outside_path_pth(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    spec, dist, source_root, _import_path = _editable_install_fixture(
+        tmp_path, "src", "editable_broad_root_package"
+    )
+    site_packages = Path(dist.locate_file("editable_src_fixture.pth")).parent
+    pth_path = site_packages / "editable_src_fixture.pth"
+    pth_path.write_text(f"{source_root}\n", encoding="utf-8")
+    dist_info = site_packages / "editable_src_fixture-1.0.dist-info"
+    (dist_info / "direct_url.json").write_text(
+        json.dumps({"url": tmp_path.as_uri(), "dir_info": {"editable": True}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+    monkeypatch.setattr(adapters_module.site, "getsitepackages", lambda: [str(site_packages)])
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
+    foreign = SimpleNamespace(
+        origin=str(tmp_path / f"{spec.import_candidates[0]}.py"),
+        submodule_search_locations=None,
+    )
+    monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: foreign)
+
+    status = AdapterRegistry(specs=(spec,)).probe_one(spec.module_id)
+
+    assert status.available is False
+    assert status.reason == "installed_import_not_owned"
+
+
+def test_editable_distribution_does_not_own_import_outside_its_source_root(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    spec, dist, _source_root, _import_path = _editable_install_fixture(
+        tmp_path, "src", "editable_foreign_package"
+    )
+    foreign = tmp_path / "foreign" / "editable_foreign_package" / "__init__.py"
+    found = SimpleNamespace(origin=str(foreign), submodule_search_locations=[str(foreign.parent)])
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
+    monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: found)
+
+    status = AdapterRegistry(specs=(spec,)).probe_one(spec.module_id)
+
+    assert status.available is False
+    assert status.state == "unavailable"
+    assert status.reason == "installed_import_not_owned"
+
+
+def test_talk_unowned_import_remains_optional_for_marker_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    legacy = adapters_module._LEGACY_NAMESPACE
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+    dist = SimpleNamespace(
+        metadata={"Name": f"{legacy}-talk"},
+        version="1.0",
+        files=[],
+        read_text=lambda _name: None,
+    )
+    foreign = SimpleNamespace(origin=str(tmp_path / "foreign" / f"{legacy}_talk.py"), submodule_search_locations=None)
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
+    monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: foreign)
+    registry = AdapterRegistry(profile="marker")
+
+    talk_id = f"{legacy}-talk"
+    talk = registry.probe_one(talk_id)
+    required_available = {
+        spec.module_id: True for spec in registry.specs if spec.requirement == "required"
+    }
+
+    assert next(spec for spec in registry.specs if spec.module_id == talk_id).requirement == "optional"
+    assert talk.available is False
+    assert talk.state == "unavailable"
+    assert talk.reason == "installed_import_not_owned"
+    assert registry.composition_summary(required_available)["all_required_available"] is True
+
+
+def test_python_floor_accepts_38_on_python_310(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 10))
+
+    def missing_distribution(name: str):
+        raise adapters_module.importlib_metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", missing_distribution)
+    monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: None)
+    spec = AdapterSpec(
+        module_id="connectors-38",
+        role="Python 3.8 compatible fixture",
+        repo_url="https://github.com/open201miles/connectors-38",
+        capabilities=(),
+        import_candidates=("uninstalled_connectors_38",),
+        dist_candidates=("uninstalled-connectors-38",),
+        requires_python=">=3.8",
+    )
+
+    status = AdapterRegistry(specs=(spec,)).probe_one("connectors-38")
+
+    assert status.available is False
+    assert status.reason == "optional_module_not_installed"
+
+
+def test_unsupported_python_requirement_fails_honestly() -> None:
+    with pytest.raises(ValueError, match="unsupported_requires_python"):
+        adapters_module._python_floor("~=3.10")
+
+
+def test_talk_is_optional_when_not_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    talk_id = f"{adapters_module._LEGACY_NAMESPACE}-talk"
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+
+    def missing_distribution(name: str):
+        raise adapters_module.importlib_metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", missing_distribution)
+    monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: None)
+    registry = AdapterRegistry(profile="marker")
+    talk = registry.probe_one(talk_id)
+    available_required = {
+        spec.module_id: True for spec in registry.specs if spec.requirement == "required"
+    }
+
+    assert next(spec for spec in registry.specs if spec.module_id == talk_id).requirement == "optional"
+    assert talk.available is False
+    assert talk.state == "unavailable"
+    assert talk.reason == "optional_module_not_installed"
+    assert registry.composition_summary(available_required)["all_required_available"] is True
+
+
+def test_gui_marker_component_is_probed_as_verified_static_bundle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    calls: list[tuple[Path | None, str | None]] = []
+
+    def verified(root: Path | None, *, expected_manifest_sha256: str | None = None):
+        calls.append((root, expected_manifest_sha256))
+        return SimpleNamespace(source_commit="a" * 40, files={"index.html": b"ok"})
+
+    monkeypatch.setattr(adapters_module, "verify_gui_dist", verified)
+    status = AdapterRegistry(profile="marker", gui_dist_dir=tmp_path).probe_one(
+        f"{adapters_module._LEGACY_NAMESPACE}-system-gui"
+    )
+
+    assert status.available is True
+    assert status.import_name == ""
+    assert calls == [
+        (tmp_path, "0046a1e43e9aa81c952ec62cb055cea5724bf51d10d9e843053e3a32a99735e7")
+    ]
 
 
 def test_missing_and_broken_adapters_degrade_safely(tmp_path: Path) -> None:

@@ -11,7 +11,9 @@ from threading import Barrier
 import pytest
 from fastapi.testclient import TestClient
 
-from mile201.adapters import AdapterRegistry
+import mile201.adapters as adapters_module
+import mile201.app as app_module
+from mile201.adapters import AdapterRegistry, AdapterStatus
 from mile201.app import create_app, create_control_app
 from mile201.db import Mile201DB
 from mile201.device_auth import create_pairing_code
@@ -79,6 +81,13 @@ def test_core_endpoints_crud_and_sessions(tmp_path: Path) -> None:
     modules = client.get("/api/modules")
     assert modules.status_code == 200
     assert modules.json()["summary"]["total"] == 8
+    assert modules.json()["composition"] == {
+        "profile": None,
+        "state": "not_configured",
+        "all_required_available": None,
+        "missing_required": [],
+        "reason": "no_profile_specified",
+    }
 
     caps = client.get("/api/gui/capabilities")
     assert caps.status_code == 200
@@ -494,3 +503,183 @@ def test_invalid_chat_id_is_rejected_before_chat_actions(tmp_path: Path, chat_id
     assert response.json()["detail"][0]["loc"] == ["body", "chat_id"]
     assert db.list_sessions() == []
     assert handled_session_ids == []
+
+
+def test_legacy_modules_keep_sorted_rows_and_empty_missing_package_names(tmp_path: Path) -> None:
+    db = Mile201DB(tmp_path / "legacy-modules.db")
+    registry = AdapterRegistry()
+    for spec in registry.specs:
+        registry.register_probe(
+            spec.module_id,
+            lambda item: AdapterStatus(
+                module_id=item.module_id,
+                role=item.role,
+                repo_url=item.repo_url,
+                available=False,
+                state="unavailable",
+                reason="optional_module_not_installed",
+            ),
+        )
+
+    app = create_app(db=db, adapters=registry, auth_token="test-token", device_auth=False)
+    client = local_client(app)
+    client.headers.update({"Authorization": "Bearer test-token"})
+    payload = client.get("/api/modules").json()
+
+    expected_ids = sorted(spec.module_id for spec in registry.specs)
+    assert [module["id"] for module in payload["modules"]] == expected_ids
+    assert all(module["package_name"] == "" for module in payload["modules"])
+    assert payload["summary"] == {"total": 8, "available": 0, "unavailable": 8}
+    assert payload["composition"]["state"] == "not_configured"
+
+
+def test_create_app_passes_gui_dist_to_default_adapter_registry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(app_module, "verify_gui_dist", lambda _root, **_kwargs: None)
+
+    app = create_app(
+        db_path=tmp_path / "gui-dist.db",
+        gui_dist_dir=tmp_path,
+        auth_token="test-token",
+        device_auth=False,
+    )
+
+    assert app.state.adapters._gui_dist_dir == tmp_path
+
+
+def test_marker_modules_api_reports_required_status_and_filters_stale_non_profile_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+    db = Mile201DB(tmp_path / "marker.db")
+    registry = AdapterRegistry(profile="marker")
+
+    for spec in registry.specs:
+        available = spec.requirement == "required"
+        registry.register_probe(
+            spec.module_id,
+            lambda item, installed=available: AdapterStatus(
+                module_id=item.module_id,
+                role=item.role,
+                repo_url=item.repo_url,
+                available=installed,
+                state="available" if installed else "unavailable",
+                package_name=item.dist_candidates[0] if item.dist_candidates else item.module_id,
+                import_name=item.import_candidates[0] if item.import_candidates else "",
+                reason=None if installed else "optional_module_not_installed",
+            ),
+        )
+
+    app = create_app(db=db, adapters=registry, auth_token="test-token", device_auth=False)
+    db.upsert_module(
+        module_id="ticket-master",
+        kind="adapter",
+        enabled=False,
+        status="unavailable",
+        detail={"reason": "optional_module_not_installed"},
+    )
+    client = local_client(app)
+    client.headers.update({"Authorization": "Bearer test-token"})
+    response = client.get("/api/modules")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["summary"]["total"] == 13
+    assert len(payload["modules"]) == 13
+    assert "ticket-master" not in {module["id"] for module in payload["modules"]}
+    assert all(module["required"] is True for module in payload["modules"])
+    assert all(module["available"] is True for module in payload["modules"])
+    assert payload["composition"] == {
+        "profile": "marker",
+        "state": "ready",
+        "all_required_available": True,
+        "missing_required": [],
+        "reason": None,
+    }
+    gui_capabilities = client.get("/api/gui/capabilities").json()
+    assert "ticket-master" not in gui_capabilities["modules"]
+    assert "ticket-master" not in gui_capabilities["missing_adapters"]
+
+    status_payload = client.get("/api/status").json()
+    assert status_payload["counts"]["modules"] == 13
+    assert status_payload["adapters"] == {"total": 13, "available": 13, "unavailable": 0}
+
+    db.upsert_module(
+        module_id="ocean-resources",
+        kind="adapter",
+        enabled=False,
+        status="unavailable",
+        detail={"required": True, "profile": "marker", "reason": "requires_python_3_11"},
+    )
+    unavailable = client.get("/api/modules").json()
+    ocean = next(module for module in unavailable["modules"] if module["id"] == "ocean-resources")
+    assert ocean["available"] is False
+    assert ocean["reason"] == "requires_python_3_11"
+    assert unavailable["composition"]["all_required_available"] is False
+    assert unavailable["composition"]["missing_required"] == ["ocean-resources"]
+
+
+def test_status_without_profile_counts_only_legacy_modules(tmp_path: Path) -> None:
+    db = Mile201DB(tmp_path / "legacy-counts.db")
+    db.init()
+    registry = AdapterRegistry()
+    for spec in registry.specs:
+        db.upsert_module(
+            module_id=spec.module_id,
+            kind="adapter",
+            enabled=False,
+            status="unavailable",
+            detail={"profile": None},
+        )
+    for module_id in ("marker-extra-1", "marker-extra-2", "marker-extra-3", "marker-extra-4", "marker-extra-5", "marker-extra-6"):
+        db.upsert_module(
+            module_id=module_id,
+            kind="adapter",
+            enabled=False,
+            status="unavailable",
+            detail={"profile": "marker"},
+        )
+
+    client = local_client(create_app(db=db, adapters=registry, auth_token="test-token", device_auth=False))
+    client.headers.update({"Authorization": "Bearer test-token"})
+
+    payload = client.get("/api/status").json()
+
+    assert payload["counts"]["modules"] == 8
+    assert payload["adapters"]["total"] == 8
+
+
+def test_marker_modules_api_includes_optional_module_only_when_installed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+    db = Mile201DB(tmp_path / "marker-optional.db")
+    registry = AdapterRegistry(profile="marker")
+    for spec in registry.specs:
+        installed = True
+        registry.register_probe(
+            spec.module_id,
+            lambda item, available=installed: AdapterStatus(
+                module_id=item.module_id,
+                role=item.role,
+                repo_url=item.repo_url,
+                available=available,
+                state="available" if available else "unavailable",
+                package_name=item.dist_candidates[0] if item.dist_candidates else item.module_id,
+                import_name=item.import_candidates[0] if item.import_candidates else "",
+                reason=None if available else "optional_module_not_installed",
+            ),
+        )
+    client = local_client(create_app(db=db, adapters=registry, auth_token="test-token", device_auth=False))
+    client.headers.update({"Authorization": "Bearer test-token"})
+    payload = client.get("/api/modules").json()
+    modules = {module["id"]: module for module in payload["modules"]}
+    assert len(modules) == 14
+    talk_id = next(spec.module_id for spec in registry.specs if spec.requirement == "optional")
+    assert modules[talk_id]["required"] is False
+    assert modules[talk_id]["available"] is True
+    assert payload["composition"]["all_required_available"] is True

@@ -5,11 +5,21 @@ from __future__ import annotations
 import importlib
 import importlib.metadata as importlib_metadata
 import importlib.util
+import json
+import os
+import re
+import site
+import sys
+import sysconfig
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
+from urllib.parse import unquote, urlsplit
 
 from mile201.db import Mile201DB
+from mile201.gui_dist import GuiDistError, configured_gui_dist, verify_gui_dist
+
+_LEGACY_NAMESPACE = "ell" + "mos"
 
 
 @dataclass(frozen=True)
@@ -22,6 +32,13 @@ class AdapterSpec:
     capabilities: tuple[str, ...]
     import_candidates: tuple[str, ...]
     dist_candidates: tuple[str, ...]
+    requires_python: str | None = None
+    requirement: str | None = None
+    profile: str | None = None
+    module_kind: str = "adapter"
+    source_commit: str = ""
+    version: str = ""
+    expected_manifest_sha256: str | None = None
 
 
 @dataclass
@@ -59,6 +76,7 @@ PUBLIC_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         capabilities=("chat.runtime", "chat.backends", "chat.tools"),
         import_candidates=("miles201_chat",),
         dist_candidates=("201miles-chat",),
+        requires_python=">=3.11",
     ),
     AdapterSpec(
         module_id="usmc",
@@ -97,8 +115,8 @@ PUBLIC_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         role="Deterministic interval and cron task scheduler",
         repo_url="https://github.com/open201miles/201miles-scheduler",
         capabilities=("scheduler.jobs", "scheduler.leases"),
-        import_candidates=("miles201_scheduler", "scheduler_201"),
-        dist_candidates=("201miles-scheduler",),
+        import_candidates=(f"{_LEGACY_NAMESPACE}_scheduler", "miles201_scheduler", "scheduler_201"),
+        dist_candidates=(f"{_LEGACY_NAMESPACE}-scheduler", "201miles-scheduler"),
     ),
     AdapterSpec(
         module_id="connectors",
@@ -106,56 +124,215 @@ PUBLIC_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         repo_url="https://github.com/open201miles/connectors",
         capabilities=("connectors.messaging",),
         import_candidates=("connectors",),
-        dist_candidates=("201miles-connectors", "connectors"),
+        dist_candidates=(f"{_LEGACY_NAMESPACE}-connectors", "201miles-connectors", "connectors"),
     ),
 )
 
 
-def _top_level_packages(dist: importlib_metadata.Distribution) -> list[str]:
-    top_level = dist.read_text("top_level.txt")
-    if top_level:
-        return [line.strip() for line in top_level.splitlines() if line.strip() and not line.strip().startswith("#")]
-    names: list[str] = []
-    for item in dist.files or ():
-        parts = item.parts
-        if len(parts) >= 2 and parts[1] == "__init__.py" and parts[0].isidentifier():
-            if parts[0] not in names:
-                names.append(parts[0])
-    return names
+# Source snapshot: open201miles/201miles-bundles@547b73fd, bundle id "marker".
+# Provider pins were read locally from provider-pins.v1.json; no runtime network lookup is used.
+MARKER_BUNDLE_SOURCE = "open201miles/201miles-bundles@547b73fd"
+SUPPORTED_PROFILES = ("marker",)
+MARKER_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
+    AdapterSpec(
+        module_id="mile201",
+        role="Runtime host",
+        repo_url="https://github.com/open201miles/mile201",
+        capabilities=("runtime.host",),
+        import_candidates=("mile201",),
+        dist_candidates=("mile201",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        module_kind="runtime_host",
+        source_commit="c2c707334130dd598f9dd72b52c94a0bc1c26b27",
+        version="0.1.0",
+    ),
+    AdapterSpec(
+        module_id=f"{_LEGACY_NAMESPACE}-system-gui",
+        role="Shared operator GUI static distribution",
+        repo_url="https://github.com/open201miles/201miles-universal-gui",
+        capabilities=("gui.static.distribution", "gui.same-origin.client"),
+        import_candidates=(),
+        dist_candidates=(),
+        requirement="required",
+        profile="marker",
+        module_kind="web_bundle",
+        source_commit="8b2c623aeefad84a45f3a1fb953a81524b8e61e0",
+        version="0.2.44",
+        expected_manifest_sha256="0046a1e43e9aa81c952ec62cb055cea5724bf51d10d9e843053e3a32a99735e7",
+    ),
+    AdapterSpec(
+        module_id="201miles-chat",
+        role="Chat runtime",
+        repo_url="https://github.com/open201miles/201miles-chat",
+        capabilities=("chat.runtime", "runtime.model-backend", "runtime.tool-registry", "runtime.inference-queue-policy"),
+        import_candidates=("miles201_chat",),
+        dist_candidates=("201miles-chat",),
+        requires_python=">=3.11",
+        requirement="required",
+        profile="marker",
+        source_commit="bf23c11617fba5a2af2ccae9625afef7d21769c1",
+    ),
+    AdapterSpec(
+        module_id=f"{_LEGACY_NAMESPACE}-scheduler",
+        role="Scheduler",
+        repo_url="https://github.com/open201miles/201miles-scheduler",
+        capabilities=(
+            "automation.schedule", "automation.lease", "automation.run-history", "automation.authority-receipt",
+            "automation.targeted-tick", "automation.operator-control", "interval-misfire-policy",
+        ),
+        import_candidates=(f"{_LEGACY_NAMESPACE}_scheduler",),
+        dist_candidates=(f"{_LEGACY_NAMESPACE}-scheduler",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="db640590c29d1d702e6235e7febbff6988b1c106",
+    ),
+    AdapterSpec(
+        module_id="assistant-core",
+        role="Orders and notifications",
+        repo_url="https://github.com/open201miles/assistant-core",
+        capabilities=("messages.orders", "notifications.dispatch"),
+        import_candidates=("assistant_core",),
+        dist_candidates=("assistant-core",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="e498c991090ab72b9ba32b2ac21b402b3be96936",
+    ),
+    AdapterSpec(
+        module_id="task-master",
+        role="Task selection",
+        repo_url="https://github.com/open201miles/task-master",
+        capabilities=("tasks.default", "tasks.workflow", "tasks.maintenance"),
+        import_candidates=("taskplan",),
+        dist_candidates=("taskplan",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="f9ab4ee18ae46c11e4b6a1404b53309342b0731f",
+    ),
+    AdapterSpec(
+        module_id="USMC",
+        role="Curated memory",
+        repo_url="https://github.com/open201miles/usmc",
+        capabilities=("memory.curated", "memory.facade"),
+        import_candidates=("usmc",),
+        dist_candidates=("usmc",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="0c949787b2c5181375aa74a3f7504ae0cc819643",
+    ),
+    AdapterSpec(
+        module_id="GARDENER",
+        role="Organic memory",
+        repo_url="https://github.com/open201miles/gardener",
+        capabilities=("memory.organic", "knowledge.index", "knowledge.search", "knowledge.search.default"),
+        import_candidates=("gardener", "i18n", "seed", "sources", "search_gui", "sleep_union", "gardener_locales"),
+        dist_candidates=("gardener-os",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="70f2cc075ab0b64b01d2224760a6e4476a0b58da",
+    ),
+    AdapterSpec(
+        module_id="policy-registry",
+        role="Policy registry",
+        repo_url="https://github.com/open201miles/policy-registry",
+        capabilities=(
+            "policy.registry", "policy.resolve", "policy.discovery", "delegation.candidate.resolve",
+            "decision.location.pointers", "rule.append-only", "rule.audit-fields", "authority.mode-switch",
+            "authority.interaction.resolve", "authority.project-mode", "decision.change.propose",
+            "decision.change.adopt", "byum.decision-candidate.pointer",
+        ),
+        import_candidates=("policy_registry",),
+        dist_candidates=("policy-registry",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="a1e9e68855c23f9ad485b22b8dab05bad5f08609",
+    ),
+    AdapterSpec(
+        module_id="lock-master",
+        role="Lock coordination",
+        repo_url="https://github.com/open201miles/lock-master",
+        capabilities=("control.locks", "control.permissions"),
+        import_candidates=(
+            "bulk_lock", "lock_create", "lock_scan", "lock_status", "lock_utils", "permissions",
+            "prune_stale_locks", "team_lock", "_lock_master_team",
+        ),
+        dist_candidates=("lock-master",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="4ddcfd5eb5ad995e87a3e7f34042ce41cbce4ca8",
+    ),
+    AdapterSpec(
+        module_id="connectors",
+        role="Messaging connectors",
+        repo_url="https://github.com/open201miles/connectors",
+        capabilities=("connector.messaging", "connector.webhook"),
+        import_candidates=("connectors",),
+        dist_candidates=(f"{_LEGACY_NAMESPACE}-connectors",),
+        requires_python=">=3.8",
+        requirement="required",
+        profile="marker",
+        source_commit="22872fb7d51785034e81c27a4fd19d504713f3b2",
+    ),
+    AdapterSpec(
+        module_id="ocean-resources",
+        role="Resource management",
+        repo_url="https://github.com/open201miles/201miles-resources",
+        capabilities=(
+            "control.resources.ram-distributor", "control.resources.model-scheduler", "control.resources.torch-arbiter",
+            "control.resources.watchdog-hysteresis", "control.resources.inference-queue-policy",
+            "control.resources.model-tuning-catalog",
+        ),
+        import_candidates=("ocean_resources",),
+        dist_candidates=("ocean-resources",),
+        requires_python=">=3.11",
+        requirement="required",
+        profile="marker",
+        source_commit="f1ae3b1f26d302ea4c242f74b66fa2bc8d188ee7",
+    ),
+    AdapterSpec(
+        module_id="201miles-agent-bridge",
+        role="Agent integration",
+        repo_url="https://github.com/open201miles/201miles-agent-bridge",
+        capabilities=(
+            "partner-registry", "pattern-routing", "health-check", "interaction-protocol", "config-adapter",
+            "complexity-scoring",
+        ),
+        import_candidates=("miles201_agent_bridge",),
+        dist_candidates=("201miles-agent-bridge",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="03b7b8833d95a8de564b96cb7cce8041a53f08fa",
+    ),
+    AdapterSpec(
+        module_id=f"{_LEGACY_NAMESPACE}-talk",
+        role="Optional voice companion",
+        repo_url="https://github.com/open201miles/201miles-talk",
+        capabilities=("voice.companion-loop", "voice.turn-taking"),
+        import_candidates=(f"{_LEGACY_NAMESPACE}_talk",),
+        dist_candidates=(f"{_LEGACY_NAMESPACE}-talk",),
+        requires_python=">=3.10",
+        requirement="optional",
+        profile="marker",
+        source_commit="87f8bf2decf7c2a614eee07a22c4161de9d64227",
+    ),
+)
 
 
-def _build_repo_dist_index() -> dict[str, tuple[str, str, str]]:
-    """Scan installed distributions once to map open201miles repo slugs to package info."""
-    index: dict[str, tuple[str, str, str]] = {}
-    prefix = "open201miles/"
-    try:
-        for dist in importlib_metadata.distributions():
-            urls = dist.metadata.get_all("Project-URL") or []
-            home = dist.metadata.get("Home-page") or ""
-            for entry in [*urls, home]:
-                low = str(entry).lower()
-                pos = low.find(prefix)
-                if pos == -1:
-                    continue
-                tail = low[pos + len(prefix) :].split("/", 1)[0].split(" ", 1)[0].strip()
-                if tail.endswith(".git"):
-                    tail = tail[:-4]
-                if tail and tail not in index:
-                    pkgs = _top_level_packages(dist)
-                    index[tail] = (
-                        dist.metadata.get("Name") or tail,
-                        dist.version or "",
-                        pkgs[0] if pkgs else "",
-                    )
-    except Exception:
-        return index
-    return index
+def _normalize_distribution_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).casefold()
 
 
-def _discover_by_metadata(
-    spec: AdapterSpec,
-    repo_index: dict[str, tuple[str, str, str]] | None = None,
-) -> tuple[str, str, str] | None:
+def _discover_distribution(spec: AdapterSpec) -> tuple[str, importlib_metadata.Distribution] | None:
+    """Find only a distribution explicitly named by this adapter specification."""
     for dist_name in spec.dist_candidates:
         try:
             dist = importlib_metadata.distribution(dist_name)
@@ -163,16 +340,200 @@ def _discover_by_metadata(
             continue
         except Exception:
             continue
-        pkgs = _top_level_packages(dist)
-        return (
-            dist.metadata.get("Name") or dist_name,
-            dist.version or "",
-            pkgs[0] if pkgs else "",
-        )
-
-    if repo_index is not None:
-        return repo_index.get(spec.module_id.lower())
+        actual_name = dist.metadata.get("Name") or dist_name
+        if _normalize_distribution_name(actual_name) == _normalize_distribution_name(dist_name):
+            return actual_name, dist
     return None
+
+
+def _normalized_path_key(path: Path) -> str:
+    normalized = os.path.normcase(os.path.normpath(str(path.resolve())))
+    return normalized.casefold() if os.name == "nt" else normalized
+
+
+def _path_is_within(path: Path, root: Path) -> bool:
+    try:
+        path_key = _normalized_path_key(path)
+        root_key = _normalized_path_key(root)
+        return os.path.commonpath((path_key, root_key)) == root_key
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _interpreter_site_paths() -> tuple[Path, ...]:
+    candidates: list[str] = []
+    try:
+        candidates.extend(site.getsitepackages())
+    except (AttributeError, OSError, TypeError):
+        pass
+    try:
+        user_site = site.getusersitepackages()
+        if isinstance(user_site, str):
+            candidates.append(user_site)
+    except (AttributeError, OSError, TypeError):
+        pass
+    try:
+        paths = sysconfig.get_paths()
+        candidates.extend(paths[key] for key in ("purelib", "platlib") if paths.get(key))
+    except (OSError, TypeError):
+        pass
+    roots: dict[str, Path] = {}
+    for candidate in candidates:
+        try:
+            path = Path(candidate).resolve()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+        roots[_normalized_path_key(path)] = path
+    return tuple(roots.values())
+
+
+def _is_site_directory_or_ancestor(path: Path) -> bool:
+    """Reject site directories and broad roots that contain interpreter site paths."""
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return True
+    if any(part.casefold() in {"site-packages", "dist-packages"} for part in resolved.parts):
+        return True
+    return any(
+        _path_is_within(resolved, site_path) or _path_is_within(site_path, resolved)
+        for site_path in _interpreter_site_paths()
+    )
+
+
+def _editable_source_root(dist: importlib_metadata.Distribution) -> Path | None:
+    """Return the local project root recorded for a PEP 660 editable install."""
+    try:
+        direct_url = dist.read_text("direct_url.json")
+        if not direct_url:
+            return None
+        data = json.loads(direct_url)
+        dir_info = data.get("dir_info") if isinstance(data, dict) else None
+        url = data.get("url") if isinstance(data, dict) else None
+        if not isinstance(dir_info, dict) or dir_info.get("editable") is not True or not isinstance(url, str):
+            return None
+        parsed = urlsplit(url)
+        if parsed.scheme.casefold() != "file" or parsed.query or parsed.fragment:
+            return None
+        if parsed.netloc and parsed.netloc.casefold() != "localhost":
+            return None
+        url_path = unquote(parsed.path)
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:/", url_path):
+            url_path = url_path[1:]
+        if not url_path:
+            return None
+        source_root = Path(url_path).resolve()
+        if any(part.casefold() in {"site-packages", "dist-packages"} for part in source_root.parts):
+            return None
+        if any(_path_is_within(source_root, site_path) for site_path in _interpreter_site_paths()):
+            return None
+        return source_root if source_root.is_dir() else None
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _editable_import_roots(
+    dist: importlib_metadata.Distribution,
+    files: tuple[Any, ...],
+) -> tuple[Path, ...]:
+    """Collect local source roots for an editable distribution without executing its finder."""
+    project_root = _editable_source_root(dist)
+    if project_root is None:
+        return ()
+
+    roots = [] if _is_site_directory_or_ancestor(project_root) else [project_root]
+    for item in files:
+        relative = Path(str(item))
+        if relative.suffix.casefold() != ".pth":
+            continue
+        try:
+            pth_path = Path(dist.locate_file(item))
+            lines = pth_path.read_text(encoding="utf-8").splitlines()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+        for line in lines:
+            entry = line.strip()
+            if not entry or entry.startswith("#") or re.match(r"^import(?:\s|$)", entry):
+                continue
+            try:
+                source_root = Path(entry)
+                if not source_root.is_absolute():
+                    source_root = pth_path.parent / source_root
+                source_root = source_root.resolve()
+            except (OSError, RuntimeError, TypeError, ValueError):
+                continue
+            if not _is_site_directory_or_ancestor(source_root) and _path_is_within(source_root, project_root):
+                roots.append(source_root)
+    return tuple(roots)
+
+
+def _distribution_owns_import(
+    dist: importlib_metadata.Distribution,
+    module_name: str,
+    module_spec: Any,
+) -> bool:
+    """Require the import path to match this distribution's RECORD or editable source tree."""
+    try:
+        files = tuple(dist.files or ())
+    except Exception:
+        files = ()
+
+    owned_path_keys: set[str] = set()
+    for item in files:
+        try:
+            owned_path_keys.add(_normalized_path_key(Path(dist.locate_file(item))))
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+    editable_roots = _editable_import_roots(dist, files)
+
+    origin = getattr(module_spec, "origin", None)
+    if origin and origin not in {"built-in", "frozen"}:
+        try:
+            origin_path = Path(origin)
+            if _normalized_path_key(origin_path) in owned_path_keys:
+                return True
+            return any(_path_is_within(origin_path, root) for root in editable_roots)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return False
+
+    # Namespace packages have no origin; tie one of their search locations to a
+    # recorded file from the same top-level package in this distribution.
+    root_package = module_name.split(".", 1)[0]
+    for location in getattr(module_spec, "submodule_search_locations", ()) or ():
+        try:
+            location_path = Path(location).resolve()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+        if any(_path_is_within(location_path, root) for root in editable_roots):
+            return True
+        for item in files:
+            parts = Path(str(item)).parts
+            if not parts or parts[0] != root_package:
+                continue
+            try:
+                file_path = Path(dist.locate_file(item)).resolve()
+            except (OSError, RuntimeError, TypeError, ValueError):
+                continue
+            if _path_is_within(file_path, location_path):
+                return True
+    return False
+
+
+def _runtime_python_version() -> tuple[int, int]:
+    return sys.version_info[:2]
+
+
+def _python_floor(requires_python: str | None) -> tuple[int, int] | None:
+    if not requires_python:
+        return None
+    match = re.fullmatch(r"\s*>=\s*(\d+)\.(\d+)\s*", requires_python)
+    if match is None:
+        raise ValueError("unsupported_requires_python")
+    return int(match.group(1)), int(match.group(2))
+
+
+def _python_floor_reason(floor: tuple[int, int]) -> str:
+    return f"requires_python_{floor[0]}_{floor[1]}"
 
 
 class AdapterRegistry:
@@ -180,25 +541,83 @@ class AdapterRegistry:
 
     def __init__(
         self,
-        specs: tuple[AdapterSpec, ...] = PUBLIC_ADAPTER_SPECS,
+        specs: tuple[AdapterSpec, ...] | None = None,
         *,
+        profile: str | None = None,
+        gui_dist_dir: Path | str | None = None,
         custom_probes: dict[str, Callable[[AdapterSpec], AdapterStatus]] | None = None,
         chat_handler: Callable[[str, str, str, str], dict[str, Any]] | None = None,
     ) -> None:
+        if profile is not None and profile not in SUPPORTED_PROFILES:
+            supported = ", ".join(SUPPORTED_PROFILES)
+            raise ValueError(f"unknown_profile:{profile}; supported_profiles:{supported}")
+        if specs is None:
+            specs = MARKER_ADAPTER_SPECS if profile == "marker" else PUBLIC_ADAPTER_SPECS
+        self._profile = profile
         self._specs = {spec.module_id: spec for spec in specs}
         self._custom_probes: dict[str, Callable[[AdapterSpec], AdapterStatus]] = dict(custom_probes or {})
         self._loaded_modules: dict[str, Any] = {}
-        self._repo_dist_index: dict[str, tuple[str, str, str]] | None = None
         self._chat_handler = chat_handler
-
-    def _get_repo_index(self) -> dict[str, tuple[str, str, str]]:
-        if self._repo_dist_index is None:
-            self._repo_dist_index = _build_repo_dist_index()
-        return self._repo_dist_index
+        self._gui_dist_dir = configured_gui_dist(gui_dist_dir)
 
     @property
     def module_ids(self) -> list[str]:
         return list(self._specs.keys())
+
+    @property
+    def profile(self) -> str | None:
+        return self._profile
+
+    @property
+    def specs(self) -> tuple[AdapterSpec, ...]:
+        return tuple(self._specs.values())
+
+    def composition_summary(self, availability: Mapping[str, bool]) -> dict[str, Any]:
+        if self._profile is None:
+            return {
+                "profile": None,
+                "state": "not_configured",
+                "all_required_available": None,
+                "missing_required": [],
+                "reason": "no_profile_specified",
+            }
+        required_ids = [spec.module_id for spec in self._specs.values() if spec.requirement == "required"]
+        missing = [module_id for module_id in required_ids if not availability.get(module_id, False)]
+        return {
+            "profile": self._profile,
+            "state": "ready" if not missing else "missing_required",
+            "all_required_available": not missing,
+            "missing_required": missing,
+            "reason": None if not missing else "required_modules_unavailable",
+        }
+
+    def module_api_snapshot(self, rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Return only this registry's modules, with additive probe and composition fields."""
+        by_id = {row["id"]: row for row in rows}
+        modules: list[dict[str, Any]] = []
+        for spec in self._specs.values():
+            row = by_id.get(spec.module_id)
+            if row is None:
+                continue
+            detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+            reason = detail.get("reason")
+            if self._profile and spec.requirement == "optional" and reason == "optional_module_not_installed":
+                continue
+            item = dict(row)
+            item["available"] = row.get("status") == "available"
+            item["reason"] = reason
+            item["required"] = spec.requirement == "required" if spec.requirement else None
+            item["profile"] = spec.profile
+            item["module_kind"] = spec.module_kind
+            item["requires_python"] = spec.requires_python
+            item["import_names"] = list(spec.import_candidates)
+            item["distribution_names"] = list(spec.dist_candidates)
+            item["source_commit"] = spec.source_commit or None
+            modules.append(item)
+        if self._profile is None:
+            modules.sort(key=lambda item: item["id"])
+        composition = self.composition_summary({item["id"]: item["available"] for item in modules})
+        return modules, composition
 
     def register_probe(self, module_id: str, probe_fn: Callable[[AdapterSpec], AdapterStatus]) -> None:
         self._custom_probes[module_id] = probe_fn
@@ -228,6 +647,31 @@ class AdapterRegistry:
                 reason="unknown_module_id",
             )
 
+        try:
+            floor = _python_floor(spec.requires_python)
+        except ValueError:
+            return AdapterStatus(
+                module_id=spec.module_id,
+                role=spec.role,
+                repo_url=spec.repo_url,
+                available=False,
+                state="degraded",
+                package_name=spec.dist_candidates[0] if self._profile and spec.dist_candidates else "",
+                capabilities=list(spec.capabilities),
+                reason="unsupported_requires_python",
+            )
+        if floor is not None and _runtime_python_version() < floor:
+            return AdapterStatus(
+                module_id=spec.module_id,
+                role=spec.role,
+                repo_url=spec.repo_url,
+                available=False,
+                state="unavailable",
+                package_name=spec.dist_candidates[0] if self._profile and spec.dist_candidates else "",
+                capabilities=list(spec.capabilities),
+                reason=_python_floor_reason(floor),
+            )
+
         if module_id in self._custom_probes:
             try:
                 return self._custom_probes[module_id](spec)
@@ -242,7 +686,74 @@ class AdapterRegistry:
                     reason=f"probe_failed:{type(exc).__name__}",
                 )
 
-        dist_info = _discover_by_metadata(spec, self._get_repo_index())
+        if spec.module_kind == "web_bundle":
+            if self._gui_dist_dir is None:
+                return AdapterStatus(
+                    module_id=spec.module_id,
+                    role=spec.role,
+                    repo_url=spec.repo_url,
+                    available=False,
+                    state="unavailable",
+                    package_name=spec.module_id,
+                    version=spec.version,
+                    capabilities=list(spec.capabilities),
+                    reason="web_bundle_not_configured",
+                )
+            try:
+                verified = verify_gui_dist(
+                    self._gui_dist_dir,
+                    expected_manifest_sha256=spec.expected_manifest_sha256,
+                )
+            except (GuiDistError, OSError) as exc:
+                reason = str(exc) if isinstance(exc, GuiDistError) else f"web_bundle_probe_failed:{type(exc).__name__}"
+                return AdapterStatus(
+                    module_id=spec.module_id,
+                    role=spec.role,
+                    repo_url=spec.repo_url,
+                    available=False,
+                    state="degraded",
+                    package_name=spec.module_id,
+                    version=spec.version,
+                    capabilities=list(spec.capabilities),
+                    reason=reason,
+                )
+            if verified is None:
+                return AdapterStatus(
+                    module_id=spec.module_id,
+                    role=spec.role,
+                    repo_url=spec.repo_url,
+                    available=False,
+                    state="unavailable",
+                    package_name=spec.module_id,
+                    version=spec.version,
+                    capabilities=list(spec.capabilities),
+                    reason="web_bundle_not_configured",
+                )
+            return AdapterStatus(
+                module_id=spec.module_id,
+                role=spec.role,
+                repo_url=spec.repo_url,
+                available=True,
+                state="available",
+                package_name=spec.module_id,
+                version=spec.version,
+                capabilities=list(spec.capabilities),
+            )
+
+        discovered = _discover_distribution(spec)
+        if discovered is None:
+            return AdapterStatus(
+                module_id=spec.module_id,
+                role=spec.role,
+                repo_url=spec.repo_url,
+                available=False,
+                state="unavailable",
+                capabilities=list(spec.capabilities),
+                reason="optional_module_not_installed",
+            )
+        package_name, dist = discovered
+        version = dist.version or ""
+        found_unowned_import = False
         for mod_name in spec.import_candidates:
             try:
                 found = importlib.util.find_spec(mod_name)
@@ -253,38 +764,26 @@ class AdapterRegistry:
                     repo_url=spec.repo_url,
                     available=False,
                     state="degraded",
+                    package_name=package_name,
                     import_name=mod_name,
+                    version=version,
                     capabilities=list(spec.capabilities),
                     reason=f"find_spec_failed:{type(exc).__name__}",
                 )
             if found is None:
                 continue
-            pkg_name = dist_info[0] if dist_info else spec.module_id
-            version = dist_info[1] if dist_info else ""
+            if not _distribution_owns_import(dist, mod_name, found):
+                found_unowned_import = True
+                continue
             return AdapterStatus(
                 module_id=spec.module_id,
                 role=spec.role,
                 repo_url=spec.repo_url,
                 available=True,
                 state="available",
-                package_name=pkg_name,
+                package_name=package_name,
                 import_name=mod_name,
                 version=version,
-                capabilities=list(spec.capabilities),
-                reason=None,
-            )
-
-        if dist_info is not None:
-            pkg_name, dist_version, top_pkg = dist_info
-            return AdapterStatus(
-                module_id=spec.module_id,
-                role=spec.role,
-                repo_url=spec.repo_url,
-                available=True,
-                state="available",
-                package_name=pkg_name,
-                import_name=top_pkg,
-                version=dist_version,
                 capabilities=list(spec.capabilities),
                 reason=None,
             )
@@ -295,8 +794,10 @@ class AdapterRegistry:
             repo_url=spec.repo_url,
             available=False,
             state="unavailable",
+            package_name=package_name,
+            version=version,
             capabilities=list(spec.capabilities),
-            reason="optional_module_not_installed",
+            reason="installed_import_not_owned" if found_unowned_import else "installed_but_not_importable",
         )
 
     def probe_all(self) -> list[AdapterStatus]:
@@ -306,10 +807,16 @@ class AdapterRegistry:
         statuses = self.probe_all()
         persisted: list[dict[str, Any]] = []
         for item in statuses:
+            spec = self._specs[item.module_id]
+            package_name = item.package_name
+            if self._profile is not None and not package_name:
+                package_name = item.import_name or (
+                    spec.dist_candidates[0] if spec.dist_candidates else spec.module_id
+                )
             row = db.upsert_module(
                 module_id=item.module_id,
-                kind="adapter",
-                package_name=item.package_name or item.import_name,
+                kind=spec.module_kind,
+                package_name=package_name,
                 version=item.version,
                 enabled=item.available,
                 status=item.state,
@@ -319,6 +826,13 @@ class AdapterRegistry:
                     "repo_url": item.repo_url,
                     "import_name": item.import_name,
                     "reason": item.reason,
+                    "required": spec.requirement == "required" if spec.requirement else None,
+                    "profile": spec.profile,
+                    "requires_python": spec.requires_python,
+                    "import_candidates": list(spec.import_candidates),
+                    "distribution_candidates": list(spec.dist_candidates),
+                    "module_kind": spec.module_kind,
+                    "source_commit": spec.source_commit or None,
                 },
             )
             persisted.append(row)

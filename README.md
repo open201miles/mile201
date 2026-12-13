@@ -97,7 +97,7 @@ flowchart TD
 
 ## Quickstart Installation
 
-`mile201` requires **Python 3.10+**.
+`mile201` requires **Python 3.10+**. The host itself supports Python 3.10+. Start with `mile201 serve --profile marker` to probe the marker composition; without `--profile`, the legacy adapter catalog remains active. The `marker` profile includes `201miles-chat` and `ocean-resources`, which require Python 3.11+. On Python 3.10 the host still runs and reports `requires_python_3_11` for those modules, so the profile readiness value remains false.
 
 ### 1. Run the `mile201` Runtime Host directly
 
@@ -196,7 +196,7 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `GET` | `/api/status` | `:8000`, `:8081` | Combined runtime state, counts, adapter summary, active backend/mode |
 | `GET`, `POST` | `/api/tasks` | `:8000` | List/filter or create persistent tasks |
 | `GET`, `PATCH`, `PUT` | `/api/tasks/{id}` | `:8000` | Inspect or update tasks with optimistic `expected_version` CAS |
-| `GET`, `POST` | `/api/modules`, `/api/modules/refresh` | `:8000` | Read or re-probe optional `open201miles` adapters |
+| `GET`, `POST` | `/api/modules`, `/api/modules/refresh` | `:8000` | Read or re-probe modules; `--profile marker` also reports required-module readiness |
 | `GET`, `POST` | `/api/chat/sessions` | `:8000` | List or create persistent chat sessions |
 | `GET` | `/api/chat/sessions/{id}` | `:8000` | Read a session and its messages |
 | `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Append a session message |

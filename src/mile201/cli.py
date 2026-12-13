@@ -12,7 +12,7 @@ import threading
 from pathlib import Path
 from typing import Any, Sequence
 
-from mile201.adapters import AdapterRegistry
+from mile201.adapters import SUPPORTED_PROFILES, AdapterRegistry
 from mile201.app import RUNTIME_VERSION, create_app, create_control_app
 from mile201.db import Mile201DB, default_db_path
 from mile201.device_auth import LOOPBACK_HOSTS, PAIRING_TTL, DeviceAuthConfigError, create_pairing_code
@@ -190,7 +190,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
     db = _resolve_db(args.db, args.workspace)
-    adapters = AdapterRegistry()
+    gui_dist_dir = configured_gui_dist(args.gui_dist)
+    adapters = AdapterRegistry(profile=args.profile, gui_dist_dir=gui_dist_dir)
     try:
         if args.host not in LOOPBACK_HOSTS:
             raise DeviceAuthConfigError("The runtime host must bind to an explicit loopback address")
@@ -200,7 +201,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         chat_config = configured_gui_chat(args.gui_chat_base_url, args.gui_chat_model)
         main_app = create_app(
             db=db,
-            gui_dist_dir=args.gui_dist,
+            gui_dist_dir=gui_dist_dir,
             gui_manifest_sha256=args.gui_manifest_sha256,
             gui_chat_config=chat_config,
             auth_token=args.auth_token,
@@ -332,6 +333,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--workspace", default=None, help="Workspace directory")
     p_serve.add_argument("--db", default=None, help="Explicit path to mile201.db")
     p_serve.add_argument("--gui-dist", default=None, help="Serve an optional official GUI dist after verification")
+    p_serve.add_argument(
+        "--profile",
+        choices=SUPPORTED_PROFILES,
+        default=None,
+        help="Expected installed composition (omit to use the legacy adapter catalog)",
+    )
     p_serve.add_argument("--gui-chat-base-url", help="Local model API /v1 URL (or MILE201_GUI_CHAT_BASE_URL)")
     p_serve.add_argument("--gui-chat-model", help="Explicit model for local GUI chat (or MILE201_GUI_CHAT_MODEL)")
     p_serve.add_argument("--legacy-local-auth", action="store_true", help="Use a shared Bearer token for API-only clients")
