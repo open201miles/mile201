@@ -230,8 +230,7 @@ def _build_status_payload(
     health = db.health_check()
     counts = db.counts(device_id=device_id)
     modules, _ = adapters.module_api_snapshot(db.list_modules())
-    if adapters.profile is not None:
-        counts["modules"] = len(modules)
+    counts["modules"] = len(modules)
     available_count = sum(1 for item in modules if item["status"] == "available")
     return {
         "ok": health["ok"],

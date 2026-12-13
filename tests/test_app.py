@@ -617,6 +617,36 @@ def test_marker_modules_api_reports_required_status_and_filters_stale_non_profil
     assert unavailable["composition"]["missing_required"] == ["ocean-resources"]
 
 
+def test_status_without_profile_counts_only_legacy_modules(tmp_path: Path) -> None:
+    db = Mile201DB(tmp_path / "legacy-counts.db")
+    db.init()
+    registry = AdapterRegistry()
+    for spec in registry.specs:
+        db.upsert_module(
+            module_id=spec.module_id,
+            kind="adapter",
+            enabled=False,
+            status="unavailable",
+            detail={"profile": None},
+        )
+    for module_id in ("marker-extra-1", "marker-extra-2", "marker-extra-3", "marker-extra-4", "marker-extra-5", "marker-extra-6"):
+        db.upsert_module(
+            module_id=module_id,
+            kind="adapter",
+            enabled=False,
+            status="unavailable",
+            detail={"profile": "marker"},
+        )
+
+    client = local_client(create_app(db=db, adapters=registry, auth_token="test-token", device_auth=False))
+    client.headers.update({"Authorization": "Bearer test-token"})
+
+    payload = client.get("/api/status").json()
+
+    assert payload["counts"]["modules"] == 8
+    assert payload["adapters"]["total"] == 8
+
+
 def test_marker_modules_api_includes_optional_module_only_when_installed(tmp_path: Path) -> None:
     db = Mile201DB(tmp_path / "marker-optional.db")
     registry = AdapterRegistry(profile="marker")

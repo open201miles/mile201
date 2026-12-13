@@ -5,11 +5,14 @@ from __future__ import annotations
 import importlib
 import importlib.metadata as importlib_metadata
 import importlib.util
+import json
+import os
 import re
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
+from urllib.parse import unquote, urlsplit
 
 from mile201.db import Mile201DB
 from mile201.gui_dist import GuiDistError, configured_gui_dist, verify_gui_dist
@@ -339,30 +342,108 @@ def _discover_distribution(spec: AdapterSpec) -> tuple[str, importlib_metadata.D
     return None
 
 
+def _normalized_path_key(path: Path) -> str:
+    normalized = os.path.normcase(os.path.normpath(str(path.resolve())))
+    return normalized.casefold() if os.name == "nt" else normalized
+
+
+def _path_is_within(path: Path, root: Path) -> bool:
+    try:
+        path_key = _normalized_path_key(path)
+        root_key = _normalized_path_key(root)
+        return os.path.commonpath((path_key, root_key)) == root_key
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _editable_source_root(dist: importlib_metadata.Distribution) -> Path | None:
+    """Return the local project root recorded for a PEP 660 editable install."""
+    try:
+        direct_url = dist.read_text("direct_url.json")
+        if not direct_url:
+            return None
+        data = json.loads(direct_url)
+        dir_info = data.get("dir_info") if isinstance(data, dict) else None
+        url = data.get("url") if isinstance(data, dict) else None
+        if not isinstance(dir_info, dict) or dir_info.get("editable") is not True or not isinstance(url, str):
+            return None
+        parsed = urlsplit(url)
+        if parsed.scheme.casefold() != "file" or parsed.query or parsed.fragment:
+            return None
+        if parsed.netloc and parsed.netloc.casefold() != "localhost":
+            return None
+        url_path = unquote(parsed.path)
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:/", url_path):
+            url_path = url_path[1:]
+        if not url_path:
+            return None
+        source_root = Path(url_path).resolve()
+        return source_root if source_root.is_dir() else None
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _editable_import_roots(
+    dist: importlib_metadata.Distribution,
+    files: tuple[Any, ...],
+) -> tuple[Path, ...]:
+    """Collect local source roots for an editable distribution without executing its finder."""
+    project_root = _editable_source_root(dist)
+    if project_root is None:
+        return ()
+
+    roots = [project_root]
+    for item in files:
+        relative = Path(str(item))
+        if relative.suffix.casefold() != ".pth":
+            continue
+        try:
+            pth_path = Path(dist.locate_file(item))
+            lines = pth_path.read_text(encoding="utf-8").splitlines()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+        for line in lines:
+            entry = line.strip()
+            if not entry or entry.startswith("#") or re.match(r"^import(?:\s|$)", entry):
+                continue
+            try:
+                source_root = Path(entry)
+                if not source_root.is_absolute():
+                    source_root = pth_path.parent / source_root
+                source_root = source_root.resolve()
+            except (OSError, RuntimeError, TypeError, ValueError):
+                continue
+            if _path_is_within(source_root, project_root):
+                roots.append(source_root)
+    return tuple(roots)
+
+
 def _distribution_owns_import(
     dist: importlib_metadata.Distribution,
     module_name: str,
     module_spec: Any,
 ) -> bool:
-    """Require the import path returned by find_spec to match this distribution's RECORD files."""
+    """Require the import path to match this distribution's RECORD or editable source tree."""
     try:
         files = tuple(dist.files or ())
     except Exception:
-        return False
-    if not files:
-        return False
+        files = ()
 
-    owned_paths: set[Path] = set()
+    owned_path_keys: set[str] = set()
     for item in files:
         try:
-            owned_paths.add(Path(dist.locate_file(item)).resolve())
+            owned_path_keys.add(_normalized_path_key(Path(dist.locate_file(item))))
         except (OSError, RuntimeError, TypeError, ValueError):
             continue
+    editable_roots = _editable_import_roots(dist, files)
 
     origin = getattr(module_spec, "origin", None)
     if origin and origin not in {"built-in", "frozen"}:
         try:
-            return Path(origin).resolve() in owned_paths
+            origin_path = Path(origin)
+            if _normalized_path_key(origin_path) in owned_path_keys:
+                return True
+            return any(_path_is_within(origin_path, root) for root in editable_roots)
         except (OSError, RuntimeError, TypeError, ValueError):
             return False
 
@@ -374,6 +455,8 @@ def _distribution_owns_import(
             location_path = Path(location).resolve()
         except (OSError, RuntimeError, TypeError, ValueError):
             continue
+        if any(_path_is_within(location_path, root) for root in editable_roots):
+            return True
         for item in files:
             parts = Path(str(item)).parts
             if not parts or parts[0] != root_package:
@@ -382,7 +465,7 @@ def _distribution_owns_import(
                 file_path = Path(dist.locate_file(item)).resolve()
             except (OSError, RuntimeError, TypeError, ValueError):
                 continue
-            if file_path == location_path or location_path in file_path.parents:
+            if _path_is_within(file_path, location_path):
                 return True
     return False
 

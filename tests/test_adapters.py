@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -202,6 +203,128 @@ def test_import_must_be_owned_by_the_matching_distribution(
     assert status.available is True
     assert status.package_name == "isolated-dist"
     assert status.import_name == "isolated_pkg"
+
+
+def _editable_install_fixture(tmp_path: Path, layout: str, import_name: str):
+    project_root = tmp_path / layout
+    site_packages = tmp_path / "site-packages"
+    site_packages.mkdir(parents=True)
+    if layout == "src":
+        source_root = project_root / "src"
+        import_path = source_root / import_name / "__init__.py"
+    else:
+        source_root = project_root
+        import_path = source_root / f"{import_name}.py"
+    import_path.parent.mkdir(parents=True)
+    import_path.write_text("VALUE = 'editable'\n", encoding="utf-8")
+
+    dist_name = f"editable-{layout}-fixture"
+    dist_info_name = f"{dist_name.replace('-', '_')}-1.0.dist-info"
+    dist_info = site_packages / dist_info_name
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(f"Name: {dist_name}\nVersion: 1.0\n", encoding="utf-8")
+    (dist_info / "direct_url.json").write_text(
+        json.dumps({"url": project_root.as_uri(), "dir_info": {"editable": True}}),
+        encoding="utf-8",
+    )
+    pth_name = f"{dist_name.replace('-', '_')}.pth"
+    (site_packages / pth_name).write_text(
+        f"import __editable___{dist_name.replace('-', '_')}_finder; "
+        f"__editable___{dist_name.replace('-', '_')}_finder.install()\n",
+        encoding="utf-8",
+    )
+    (dist_info / "RECORD").write_text(
+        "\n".join(
+            (
+                f"{dist_info_name}/METADATA,,",
+                f"{dist_info_name}/direct_url.json,,",
+                f"{dist_info_name}/RECORD,,",
+                f"{pth_name},,",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    spec = AdapterSpec(
+        module_id=f"editable-{layout}",
+        role="Editable install fixture",
+        repo_url="https://github.com/open201miles/editable-fixture",
+        capabilities=(),
+        import_candidates=(import_name,),
+        dist_candidates=(dist_name,),
+    )
+    distribution = adapters_module.importlib_metadata.PathDistribution(dist_info)
+    return spec, distribution, source_root, import_path
+
+
+@pytest.mark.parametrize(
+    ("layout", "import_name"),
+    (("src", "editable_src_package"), ("py-modules", "editable_py_module")),
+)
+def test_editable_distribution_owns_its_source_import(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    layout: str,
+    import_name: str,
+) -> None:
+    spec, dist, source_root, _import_path = _editable_install_fixture(tmp_path, layout, import_name)
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
+    monkeypatch.syspath_prepend(str(source_root))
+
+    status = AdapterRegistry(specs=(spec,)).probe_one(spec.module_id)
+
+    assert status.available is True
+    assert status.state == "available"
+    assert status.import_name == import_name
+
+
+def test_editable_distribution_does_not_own_import_outside_its_source_root(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    spec, dist, _source_root, _import_path = _editable_install_fixture(
+        tmp_path, "src", "editable_foreign_package"
+    )
+    foreign = tmp_path / "foreign" / "editable_foreign_package" / "__init__.py"
+    found = SimpleNamespace(origin=str(foreign), submodule_search_locations=[str(foreign.parent)])
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
+    monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: found)
+
+    status = AdapterRegistry(specs=(spec,)).probe_one(spec.module_id)
+
+    assert status.available is False
+    assert status.state == "unavailable"
+    assert status.reason == "installed_import_not_owned"
+
+
+def test_ellmos_talk_unowned_import_remains_optional_for_marker_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+    dist = SimpleNamespace(
+        metadata={"Name": "ellmos-talk"},
+        version="1.0",
+        files=[],
+        read_text=lambda _name: None,
+    )
+    foreign = SimpleNamespace(origin=str(tmp_path / "foreign" / "ellmos_talk.py"), submodule_search_locations=None)
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
+    monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: foreign)
+    registry = AdapterRegistry(profile="marker")
+
+    talk = registry.probe_one("ellmos-talk")
+    required_available = {
+        spec.module_id: True for spec in registry.specs if spec.requirement == "required"
+    }
+
+    assert next(spec for spec in registry.specs if spec.module_id == "ellmos-talk").requirement == "optional"
+    assert talk.available is False
+    assert talk.state == "unavailable"
+    assert talk.reason == "installed_import_not_owned"
+    assert registry.composition_summary(required_available)["all_required_available"] is True
 
 
 def test_python_floor_accepts_38_on_python_310(
