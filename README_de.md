@@ -97,7 +97,7 @@ flowchart TD
 
 ## Schnellstart-Installation
 
-`mile201` benötigt **Python 3.10+**.
+`mile201` benötigt **Python 3.10+**. Der Host selbst unterstützt Python 3.10+. Starte ihn mit `mile201 serve --profile marker`, um die Marker-Komposition zu prüfen; ohne `--profile` bleibt der Legacy-Adapterkatalog aktiv. Im Profil `marker` verlangen `201miles-chat` und `ocean-resources` mindestens Python 3.11. Unter Python 3.10 läuft der Host weiterhin, meldet für diese Module `requires_python_3_11` und kennzeichnet das Profil als nicht bereit.
 
 ### 1. Den `mile201` Runtime-Host direkt starten
 
@@ -199,7 +199,7 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 | `GET` | `/api/status` | `:8000`, `:8081` | Gesamtzustand, Zähler, Adapter-Übersicht, aktives Backend/Modus |
 | `GET`, `POST` | `/api/tasks` | `:8000` | Persistente Aufgaben auflisten, filtern oder anlegen |
 | `GET`, `PATCH`, `PUT` | `/api/tasks/{id}` | `:8000` | Einzelne Aufgabe lesen oder per `expected_version`-CAS aktualisieren |
-| `GET`, `POST` | `/api/modules`, `/api/modules/refresh` | `:8000` | Status optionaler `open201miles`-Adapter lesen oder neu prüfen |
+| `GET`, `POST` | `/api/modules`, `/api/modules/refresh` | `:8000` | Module lesen oder neu prüfen; `--profile marker` liefert zusätzlich die Pflichtmodul-Bereitschaft |
 | `GET`, `POST` | `/api/chat/sessions` | `:8000` | Persistente Chat-Sitzungen auflisten oder anlegen |
 | `GET` | `/api/chat/sessions/{id}` | `:8000` | Sitzung und Nachrichten lesen |
 | `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Eine Nachricht zur Sitzung hinzufügen |

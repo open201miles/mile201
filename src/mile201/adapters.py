@@ -5,11 +5,14 @@ from __future__ import annotations
 import importlib
 import importlib.metadata as importlib_metadata
 import importlib.util
+import re
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from mile201.db import Mile201DB
+from mile201.gui_dist import GuiDistError, configured_gui_dist, verify_gui_dist
 
 
 @dataclass(frozen=True)
@@ -22,6 +25,13 @@ class AdapterSpec:
     capabilities: tuple[str, ...]
     import_candidates: tuple[str, ...]
     dist_candidates: tuple[str, ...]
+    requires_python: str | None = None
+    requirement: str | None = None
+    profile: str | None = None
+    module_kind: str = "adapter"
+    source_commit: str = ""
+    version: str = ""
+    expected_manifest_sha256: str | None = None
 
 
 @dataclass
@@ -59,6 +69,7 @@ PUBLIC_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         capabilities=("chat.runtime", "chat.backends", "chat.tools"),
         import_candidates=("miles201_chat",),
         dist_candidates=("201miles-chat",),
+        requires_python=">=3.11",
     ),
     AdapterSpec(
         module_id="usmc",
@@ -97,8 +108,8 @@ PUBLIC_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         role="Deterministic interval and cron task scheduler",
         repo_url="https://github.com/open201miles/201miles-scheduler",
         capabilities=("scheduler.jobs", "scheduler.leases"),
-        import_candidates=("miles201_scheduler", "scheduler_201"),
-        dist_candidates=("201miles-scheduler",),
+        import_candidates=("ellmos_scheduler", "miles201_scheduler", "scheduler_201"),
+        dist_candidates=("ellmos-scheduler", "201miles-scheduler"),
     ),
     AdapterSpec(
         module_id="connectors",
@@ -106,7 +117,205 @@ PUBLIC_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         repo_url="https://github.com/open201miles/connectors",
         capabilities=("connectors.messaging",),
         import_candidates=("connectors",),
-        dist_candidates=("201miles-connectors", "connectors"),
+        dist_candidates=("ellmos-connectors", "201miles-connectors", "connectors"),
+    ),
+)
+
+
+# Source snapshot: open201miles/201miles-bundles@547b73fd, bundle id "marker".
+# Provider pins were read locally from provider-pins.v1.json; no runtime network lookup is used.
+MARKER_BUNDLE_SOURCE = "open201miles/201miles-bundles@547b73fd"
+SUPPORTED_PROFILES = ("marker",)
+MARKER_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
+    AdapterSpec(
+        module_id="mile201",
+        role="Runtime host",
+        repo_url="https://github.com/open201miles/mile201",
+        capabilities=("runtime.host",),
+        import_candidates=("mile201",),
+        dist_candidates=("mile201",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        module_kind="runtime_host",
+        source_commit="c2c707334130dd598f9dd72b52c94a0bc1c26b27",
+        version="0.1.0",
+    ),
+    AdapterSpec(
+        module_id="ellmos-system-gui",
+        role="Shared operator GUI static distribution",
+        repo_url="https://github.com/open201miles/201miles-universal-gui",
+        capabilities=("gui.static.distribution", "gui.same-origin.client"),
+        import_candidates=(),
+        dist_candidates=(),
+        requirement="required",
+        profile="marker",
+        module_kind="web_bundle",
+        source_commit="8b2c623aeefad84a45f3a1fb953a81524b8e61e0",
+        version="0.2.44",
+        expected_manifest_sha256="0046a1e43e9aa81c952ec62cb055cea5724bf51d10d9e843053e3a32a99735e7",
+    ),
+    AdapterSpec(
+        module_id="201miles-chat",
+        role="Chat runtime",
+        repo_url="https://github.com/open201miles/201miles-chat",
+        capabilities=("chat.runtime", "runtime.model-backend", "runtime.tool-registry", "runtime.inference-queue-policy"),
+        import_candidates=("miles201_chat",),
+        dist_candidates=("201miles-chat",),
+        requires_python=">=3.11",
+        requirement="required",
+        profile="marker",
+        source_commit="bf23c11617fba5a2af2ccae9625afef7d21769c1",
+    ),
+    AdapterSpec(
+        module_id="ellmos-scheduler",
+        role="Scheduler",
+        repo_url="https://github.com/open201miles/201miles-scheduler",
+        capabilities=(
+            "automation.schedule", "automation.lease", "automation.run-history", "automation.authority-receipt",
+            "automation.targeted-tick", "automation.operator-control", "interval-misfire-policy",
+        ),
+        import_candidates=("ellmos_scheduler",),
+        dist_candidates=("ellmos-scheduler",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="db640590c29d1d702e6235e7febbff6988b1c106",
+    ),
+    AdapterSpec(
+        module_id="assistant-core",
+        role="Orders and notifications",
+        repo_url="https://github.com/open201miles/assistant-core",
+        capabilities=("messages.orders", "notifications.dispatch"),
+        import_candidates=("assistant_core",),
+        dist_candidates=("assistant-core",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="e498c991090ab72b9ba32b2ac21b402b3be96936",
+    ),
+    AdapterSpec(
+        module_id="task-master",
+        role="Task selection",
+        repo_url="https://github.com/open201miles/task-master",
+        capabilities=("tasks.default", "tasks.workflow", "tasks.maintenance"),
+        import_candidates=("taskplan",),
+        dist_candidates=("taskplan",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="f9ab4ee18ae46c11e4b6a1404b53309342b0731f",
+    ),
+    AdapterSpec(
+        module_id="USMC",
+        role="Curated memory",
+        repo_url="https://github.com/open201miles/usmc",
+        capabilities=("memory.curated", "memory.facade"),
+        import_candidates=("usmc",),
+        dist_candidates=("usmc",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="0c949787b2c5181375aa74a3f7504ae0cc819643",
+    ),
+    AdapterSpec(
+        module_id="GARDENER",
+        role="Organic memory",
+        repo_url="https://github.com/open201miles/gardener",
+        capabilities=("memory.organic", "knowledge.index", "knowledge.search", "knowledge.search.default"),
+        import_candidates=("gardener", "i18n", "seed", "sources", "search_gui", "sleep_union", "gardener_locales"),
+        dist_candidates=("gardener-os",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="70f2cc075ab0b64b01d2224760a6e4476a0b58da",
+    ),
+    AdapterSpec(
+        module_id="policy-registry",
+        role="Policy registry",
+        repo_url="https://github.com/open201miles/policy-registry",
+        capabilities=(
+            "policy.registry", "policy.resolve", "policy.discovery", "delegation.candidate.resolve",
+            "decision.location.pointers", "rule.append-only", "rule.audit-fields", "authority.mode-switch",
+            "authority.interaction.resolve", "authority.project-mode", "decision.change.propose",
+            "decision.change.adopt", "byum.decision-candidate.pointer",
+        ),
+        import_candidates=("policy_registry",),
+        dist_candidates=("policy-registry",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="a1e9e68855c23f9ad485b22b8dab05bad5f08609",
+    ),
+    AdapterSpec(
+        module_id="lock-master",
+        role="Lock coordination",
+        repo_url="https://github.com/open201miles/lock-master",
+        capabilities=("control.locks", "control.permissions"),
+        import_candidates=(
+            "bulk_lock", "lock_create", "lock_scan", "lock_status", "lock_utils", "permissions",
+            "prune_stale_locks", "team_lock", "_lock_master_team",
+        ),
+        dist_candidates=("lock-master",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="4ddcfd5eb5ad995e87a3e7f34042ce41cbce4ca8",
+    ),
+    AdapterSpec(
+        module_id="connectors",
+        role="Messaging connectors",
+        repo_url="https://github.com/open201miles/connectors",
+        capabilities=("connector.messaging", "connector.webhook"),
+        import_candidates=("connectors",),
+        dist_candidates=("ellmos-connectors",),
+        requires_python=">=3.8",
+        requirement="required",
+        profile="marker",
+        source_commit="22872fb7d51785034e81c27a4fd19d504713f3b2",
+    ),
+    AdapterSpec(
+        module_id="ocean-resources",
+        role="Resource management",
+        repo_url="https://github.com/open201miles/201miles-resources",
+        capabilities=(
+            "control.resources.ram-distributor", "control.resources.model-scheduler", "control.resources.torch-arbiter",
+            "control.resources.watchdog-hysteresis", "control.resources.inference-queue-policy",
+            "control.resources.model-tuning-catalog",
+        ),
+        import_candidates=("ocean_resources",),
+        dist_candidates=("ocean-resources",),
+        requires_python=">=3.11",
+        requirement="required",
+        profile="marker",
+        source_commit="f1ae3b1f26d302ea4c242f74b66fa2bc8d188ee7",
+    ),
+    AdapterSpec(
+        module_id="201miles-agent-bridge",
+        role="Agent integration",
+        repo_url="https://github.com/open201miles/201miles-agent-bridge",
+        capabilities=(
+            "partner-registry", "pattern-routing", "health-check", "interaction-protocol", "config-adapter",
+            "complexity-scoring",
+        ),
+        import_candidates=("miles201_agent_bridge",),
+        dist_candidates=("201miles-agent-bridge",),
+        requires_python=">=3.10",
+        requirement="required",
+        profile="marker",
+        source_commit="03b7b8833d95a8de564b96cb7cce8041a53f08fa",
+    ),
+    AdapterSpec(
+        module_id="ellmos-talk",
+        role="Optional voice companion",
+        repo_url="https://github.com/open201miles/201miles-talk",
+        capabilities=("voice.companion-loop", "voice.turn-taking"),
+        import_candidates=("ellmos_talk",),
+        dist_candidates=("ellmos-talk",),
+        requires_python=">=3.10",
+        requirement="optional",
+        profile="marker",
+        source_commit="87f8bf2decf7c2a614eee07a22c4161de9d64227",
     ),
 )
 
@@ -175,21 +384,45 @@ def _discover_by_metadata(
     return None
 
 
+def _runtime_python_version() -> tuple[int, int]:
+    return sys.version_info[:2]
+
+
+def _python_floor(requires_python: str | None) -> tuple[int, int] | None:
+    if not requires_python:
+        return None
+    match = re.fullmatch(r"\s*>=\s*(\d+)\.(\d+)\s*", requires_python)
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def _python_floor_reason(floor: tuple[int, int]) -> str:
+    return f"requires_python_{floor[0]}_{floor[1]}"
+
+
 class AdapterRegistry:
     """Discovers and invokes optional open201miles adapters with fail-safe degradation."""
 
     def __init__(
         self,
-        specs: tuple[AdapterSpec, ...] = PUBLIC_ADAPTER_SPECS,
+        specs: tuple[AdapterSpec, ...] | None = None,
         *,
+        profile: str | None = None,
+        gui_dist_dir: Path | str | None = None,
         custom_probes: dict[str, Callable[[AdapterSpec], AdapterStatus]] | None = None,
         chat_handler: Callable[[str, str, str, str], dict[str, Any]] | None = None,
     ) -> None:
+        if profile is not None and profile not in SUPPORTED_PROFILES:
+            supported = ", ".join(SUPPORTED_PROFILES)
+            raise ValueError(f"unknown_profile:{profile}; supported_profiles:{supported}")
+        if specs is None:
+            specs = MARKER_ADAPTER_SPECS if profile == "marker" else PUBLIC_ADAPTER_SPECS
+        self._profile = profile
         self._specs = {spec.module_id: spec for spec in specs}
         self._custom_probes: dict[str, Callable[[AdapterSpec], AdapterStatus]] = dict(custom_probes or {})
         self._loaded_modules: dict[str, Any] = {}
         self._repo_dist_index: dict[str, tuple[str, str, str]] | None = None
         self._chat_handler = chat_handler
+        self._gui_dist_dir = configured_gui_dist(gui_dist_dir)
 
     def _get_repo_index(self) -> dict[str, tuple[str, str, str]]:
         if self._repo_dist_index is None:
@@ -199,6 +432,59 @@ class AdapterRegistry:
     @property
     def module_ids(self) -> list[str]:
         return list(self._specs.keys())
+
+    @property
+    def profile(self) -> str | None:
+        return self._profile
+
+    @property
+    def specs(self) -> tuple[AdapterSpec, ...]:
+        return tuple(self._specs.values())
+
+    def composition_summary(self, availability: Mapping[str, bool]) -> dict[str, Any]:
+        if self._profile is None:
+            return {
+                "profile": None,
+                "state": "not_configured",
+                "all_required_available": None,
+                "missing_required": [],
+                "reason": "no_profile_specified",
+            }
+        required_ids = [spec.module_id for spec in self._specs.values() if spec.requirement == "required"]
+        missing = [module_id for module_id in required_ids if not availability.get(module_id, False)]
+        return {
+            "profile": self._profile,
+            "state": "ready" if not missing else "missing_required",
+            "all_required_available": not missing,
+            "missing_required": missing,
+            "reason": None if not missing else "required_modules_unavailable",
+        }
+
+    def module_api_snapshot(self, rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Return only this registry's modules, with additive probe and composition fields."""
+        by_id = {row["id"]: row for row in rows}
+        modules: list[dict[str, Any]] = []
+        for spec in self._specs.values():
+            row = by_id.get(spec.module_id)
+            if row is None:
+                continue
+            detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+            reason = detail.get("reason")
+            if self._profile and spec.requirement == "optional" and reason == "optional_module_not_installed":
+                continue
+            item = dict(row)
+            item["available"] = row.get("status") == "available"
+            item["reason"] = reason
+            item["required"] = spec.requirement == "required" if spec.requirement else None
+            item["profile"] = spec.profile
+            item["module_kind"] = spec.module_kind
+            item["requires_python"] = spec.requires_python
+            item["import_names"] = list(spec.import_candidates)
+            item["distribution_names"] = list(spec.dist_candidates)
+            item["source_commit"] = spec.source_commit or None
+            modules.append(item)
+        composition = self.composition_summary({item["id"]: item["available"] for item in modules})
+        return modules, composition
 
     def register_probe(self, module_id: str, probe_fn: Callable[[AdapterSpec], AdapterStatus]) -> None:
         self._custom_probes[module_id] = probe_fn
@@ -228,6 +514,19 @@ class AdapterRegistry:
                 reason="unknown_module_id",
             )
 
+        floor = _python_floor(spec.requires_python)
+        if floor is not None and _runtime_python_version() < floor:
+            return AdapterStatus(
+                module_id=spec.module_id,
+                role=spec.role,
+                repo_url=spec.repo_url,
+                available=False,
+                state="unavailable",
+                package_name=spec.dist_candidates[0] if spec.dist_candidates else spec.module_id,
+                capabilities=list(spec.capabilities),
+                reason=_python_floor_reason(floor),
+            )
+
         if module_id in self._custom_probes:
             try:
                 return self._custom_probes[module_id](spec)
@@ -241,6 +540,73 @@ class AdapterRegistry:
                     capabilities=list(spec.capabilities),
                     reason=f"probe_failed:{type(exc).__name__}",
                 )
+
+        if spec.module_kind == "runtime_host":
+            return AdapterStatus(
+                module_id=spec.module_id,
+                role=spec.role,
+                repo_url=spec.repo_url,
+                available=True,
+                state="available",
+                package_name=spec.dist_candidates[0],
+                import_name=spec.import_candidates[0],
+                version=spec.version,
+                capabilities=list(spec.capabilities),
+            )
+
+        if spec.module_kind == "web_bundle":
+            if self._gui_dist_dir is None:
+                return AdapterStatus(
+                    module_id=spec.module_id,
+                    role=spec.role,
+                    repo_url=spec.repo_url,
+                    available=False,
+                    state="unavailable",
+                    package_name=spec.module_id,
+                    version=spec.version,
+                    capabilities=list(spec.capabilities),
+                    reason="web_bundle_not_configured",
+                )
+            try:
+                verified = verify_gui_dist(
+                    self._gui_dist_dir,
+                    expected_manifest_sha256=spec.expected_manifest_sha256,
+                )
+            except (GuiDistError, OSError) as exc:
+                reason = str(exc) if isinstance(exc, GuiDistError) else f"web_bundle_probe_failed:{type(exc).__name__}"
+                return AdapterStatus(
+                    module_id=spec.module_id,
+                    role=spec.role,
+                    repo_url=spec.repo_url,
+                    available=False,
+                    state="degraded",
+                    package_name=spec.module_id,
+                    version=spec.version,
+                    capabilities=list(spec.capabilities),
+                    reason=reason,
+                )
+            if verified is None:
+                return AdapterStatus(
+                    module_id=spec.module_id,
+                    role=spec.role,
+                    repo_url=spec.repo_url,
+                    available=False,
+                    state="unavailable",
+                    package_name=spec.module_id,
+                    version=spec.version,
+                    capabilities=list(spec.capabilities),
+                    reason="web_bundle_not_configured",
+                )
+            return AdapterStatus(
+                module_id=spec.module_id,
+                role=spec.role,
+                repo_url=spec.repo_url,
+                available=True,
+                state="available",
+                package_name=spec.module_id,
+                version=spec.version,
+                capabilities=list(spec.capabilities),
+            )
 
         dist_info = _discover_by_metadata(spec, self._get_repo_index())
         for mod_name in spec.import_candidates:
@@ -306,10 +672,11 @@ class AdapterRegistry:
         statuses = self.probe_all()
         persisted: list[dict[str, Any]] = []
         for item in statuses:
+            spec = self._specs[item.module_id]
             row = db.upsert_module(
                 module_id=item.module_id,
-                kind="adapter",
-                package_name=item.package_name or item.import_name,
+                kind=spec.module_kind,
+                package_name=item.package_name or item.import_name or (spec.dist_candidates[0] if spec.dist_candidates else spec.module_id),
                 version=item.version,
                 enabled=item.available,
                 status=item.state,
@@ -319,6 +686,13 @@ class AdapterRegistry:
                     "repo_url": item.repo_url,
                     "import_name": item.import_name,
                     "reason": item.reason,
+                    "required": spec.requirement == "required" if spec.requirement else None,
+                    "profile": spec.profile,
+                    "requires_python": spec.requires_python,
+                    "import_candidates": list(spec.import_candidates),
+                    "distribution_candidates": list(spec.dist_candidates),
+                    "module_kind": spec.module_kind,
+                    "source_commit": spec.source_commit or None,
                 },
             )
             persisted.append(row)

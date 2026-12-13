@@ -229,7 +229,7 @@ def _build_status_payload(
 ) -> dict[str, Any]:
     health = db.health_check()
     counts = db.counts(device_id=device_id)
-    modules = db.list_modules()
+    modules, _ = adapters.module_api_snapshot(db.list_modules())
     available_count = sum(1 for item in modules if item["status"] == "available")
     return {
         "ok": health["ok"],
@@ -252,7 +252,7 @@ def _build_status_payload(
         "counts": counts,
         "gui": gui_info,
         "adapters": {
-            "total": len(adapters.module_ids),
+            "total": len(modules),
             "available": available_count,
             "unavailable": len(modules) - available_count,
         },
@@ -638,11 +638,12 @@ def create_app(
     # ---- Modules API --------------------------------------------------
     @app.get("/api/modules")
     def list_modules() -> dict[str, Any]:
-        modules = store.list_modules()
+        modules, composition = registry.module_api_snapshot(store.list_modules())
         available = sum(1 for item in modules if item["status"] == "available")
         return {
             "ok": True,
             "modules": modules,
+            "composition": composition,
             "summary": {
                 "total": len(modules),
                 "available": available,
@@ -652,11 +653,13 @@ def create_app(
 
     @app.post("/api/modules/refresh", dependencies=[Depends(require_auth)])
     def refresh_modules() -> dict[str, Any]:
-        modules = registry.sync_to_db(store)
+        rows = registry.sync_to_db(store)
+        modules, composition = registry.module_api_snapshot(rows)
         available = sum(1 for item in modules if item["status"] == "available")
         return {
             "ok": True,
             "modules": modules,
+            "composition": composition,
             "summary": {
                 "total": len(modules),
                 "available": available,
@@ -779,7 +782,7 @@ def create_app(
     @app.get("/api/gui/capabilities")
     def gui_capabilities() -> dict[str, Any]:
         g_info = gui_info()
-        db_modules = store.list_modules()
+        db_modules, _ = registry.module_api_snapshot(store.list_modules())
         modules_map: dict[str, Any] = {}
         missing_adapters: list[str] = []
         for mod in db_modules:
