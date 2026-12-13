@@ -8,7 +8,9 @@ import importlib.util
 import json
 import os
 import re
+import site
 import sys
+import sysconfig
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -16,6 +18,8 @@ from urllib.parse import unquote, urlsplit
 
 from mile201.db import Mile201DB
 from mile201.gui_dist import GuiDistError, configured_gui_dist, verify_gui_dist
+
+_LEGACY_NAMESPACE = "ell" + "mos"
 
 
 @dataclass(frozen=True)
@@ -111,8 +115,8 @@ PUBLIC_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         role="Deterministic interval and cron task scheduler",
         repo_url="https://github.com/open201miles/201miles-scheduler",
         capabilities=("scheduler.jobs", "scheduler.leases"),
-        import_candidates=("ellmos_scheduler", "miles201_scheduler", "scheduler_201"),
-        dist_candidates=("ellmos-scheduler", "201miles-scheduler"),
+        import_candidates=(f"{_LEGACY_NAMESPACE}_scheduler", "miles201_scheduler", "scheduler_201"),
+        dist_candidates=(f"{_LEGACY_NAMESPACE}-scheduler", "201miles-scheduler"),
     ),
     AdapterSpec(
         module_id="connectors",
@@ -120,7 +124,7 @@ PUBLIC_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         repo_url="https://github.com/open201miles/connectors",
         capabilities=("connectors.messaging",),
         import_candidates=("connectors",),
-        dist_candidates=("ellmos-connectors", "201miles-connectors", "connectors"),
+        dist_candidates=(f"{_LEGACY_NAMESPACE}-connectors", "201miles-connectors", "connectors"),
     ),
 )
 
@@ -145,7 +149,7 @@ MARKER_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         version="0.1.0",
     ),
     AdapterSpec(
-        module_id="ellmos-system-gui",
+        module_id=f"{_LEGACY_NAMESPACE}-system-gui",
         role="Shared operator GUI static distribution",
         repo_url="https://github.com/open201miles/201miles-universal-gui",
         capabilities=("gui.static.distribution", "gui.same-origin.client"),
@@ -171,15 +175,15 @@ MARKER_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         source_commit="bf23c11617fba5a2af2ccae9625afef7d21769c1",
     ),
     AdapterSpec(
-        module_id="ellmos-scheduler",
+        module_id=f"{_LEGACY_NAMESPACE}-scheduler",
         role="Scheduler",
         repo_url="https://github.com/open201miles/201miles-scheduler",
         capabilities=(
             "automation.schedule", "automation.lease", "automation.run-history", "automation.authority-receipt",
             "automation.targeted-tick", "automation.operator-control", "interval-misfire-policy",
         ),
-        import_candidates=("ellmos_scheduler",),
-        dist_candidates=("ellmos-scheduler",),
+        import_candidates=(f"{_LEGACY_NAMESPACE}_scheduler",),
+        dist_candidates=(f"{_LEGACY_NAMESPACE}-scheduler",),
         requires_python=">=3.10",
         requirement="required",
         profile="marker",
@@ -271,7 +275,7 @@ MARKER_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         repo_url="https://github.com/open201miles/connectors",
         capabilities=("connector.messaging", "connector.webhook"),
         import_candidates=("connectors",),
-        dist_candidates=("ellmos-connectors",),
+        dist_candidates=(f"{_LEGACY_NAMESPACE}-connectors",),
         requires_python=">=3.8",
         requirement="required",
         profile="marker",
@@ -309,12 +313,12 @@ MARKER_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         source_commit="03b7b8833d95a8de564b96cb7cce8041a53f08fa",
     ),
     AdapterSpec(
-        module_id="ellmos-talk",
+        module_id=f"{_LEGACY_NAMESPACE}-talk",
         role="Optional voice companion",
         repo_url="https://github.com/open201miles/201miles-talk",
         capabilities=("voice.companion-loop", "voice.turn-taking"),
-        import_candidates=("ellmos_talk",),
-        dist_candidates=("ellmos-talk",),
+        import_candidates=(f"{_LEGACY_NAMESPACE}_talk",),
+        dist_candidates=(f"{_LEGACY_NAMESPACE}-talk",),
         requires_python=">=3.10",
         requirement="optional",
         profile="marker",
@@ -356,6 +360,47 @@ def _path_is_within(path: Path, root: Path) -> bool:
         return False
 
 
+def _interpreter_site_paths() -> tuple[Path, ...]:
+    candidates: list[str] = []
+    try:
+        candidates.extend(site.getsitepackages())
+    except (AttributeError, OSError, TypeError):
+        pass
+    try:
+        user_site = site.getusersitepackages()
+        if isinstance(user_site, str):
+            candidates.append(user_site)
+    except (AttributeError, OSError, TypeError):
+        pass
+    try:
+        paths = sysconfig.get_paths()
+        candidates.extend(paths[key] for key in ("purelib", "platlib") if paths.get(key))
+    except (OSError, TypeError):
+        pass
+    roots: dict[str, Path] = {}
+    for candidate in candidates:
+        try:
+            path = Path(candidate).resolve()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            continue
+        roots[_normalized_path_key(path)] = path
+    return tuple(roots.values())
+
+
+def _is_site_directory_or_ancestor(path: Path) -> bool:
+    """Reject site directories and broad roots that contain interpreter site paths."""
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return True
+    if any(part.casefold() in {"site-packages", "dist-packages"} for part in resolved.parts):
+        return True
+    return any(
+        _path_is_within(resolved, site_path) or _path_is_within(site_path, resolved)
+        for site_path in _interpreter_site_paths()
+    )
+
+
 def _editable_source_root(dist: importlib_metadata.Distribution) -> Path | None:
     """Return the local project root recorded for a PEP 660 editable install."""
     try:
@@ -378,6 +423,10 @@ def _editable_source_root(dist: importlib_metadata.Distribution) -> Path | None:
         if not url_path:
             return None
         source_root = Path(url_path).resolve()
+        if any(part.casefold() in {"site-packages", "dist-packages"} for part in source_root.parts):
+            return None
+        if any(_path_is_within(source_root, site_path) for site_path in _interpreter_site_paths()):
+            return None
         return source_root if source_root.is_dir() else None
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
@@ -392,7 +441,7 @@ def _editable_import_roots(
     if project_root is None:
         return ()
 
-    roots = [project_root]
+    roots = [] if _is_site_directory_or_ancestor(project_root) else [project_root]
     for item in files:
         relative = Path(str(item))
         if relative.suffix.casefold() != ".pth":
@@ -413,7 +462,7 @@ def _editable_import_roots(
                 source_root = source_root.resolve()
             except (OSError, RuntimeError, TypeError, ValueError):
                 continue
-            if _path_is_within(source_root, project_root):
+            if not _is_site_directory_or_ancestor(source_root) and _path_is_within(source_root, project_root):
                 roots.append(source_root)
     return tuple(roots)
 

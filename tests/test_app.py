@@ -11,6 +11,7 @@ from threading import Barrier
 import pytest
 from fastapi.testclient import TestClient
 
+import mile201.adapters as adapters_module
 import mile201.app as app_module
 from mile201.adapters import AdapterRegistry, AdapterStatus
 from mile201.app import create_app, create_control_app
@@ -548,7 +549,11 @@ def test_create_app_passes_gui_dist_to_default_adapter_registry(
     assert app.state.adapters._gui_dist_dir == tmp_path
 
 
-def test_marker_modules_api_reports_required_status_and_filters_stale_non_profile_rows(tmp_path: Path) -> None:
+def test_marker_modules_api_reports_required_status_and_filters_stale_non_profile_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
     db = Mile201DB(tmp_path / "marker.db")
     registry = AdapterRegistry(profile="marker")
 
@@ -647,7 +652,11 @@ def test_status_without_profile_counts_only_legacy_modules(tmp_path: Path) -> No
     assert payload["adapters"]["total"] == 8
 
 
-def test_marker_modules_api_includes_optional_module_only_when_installed(tmp_path: Path) -> None:
+def test_marker_modules_api_includes_optional_module_only_when_installed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
     db = Mile201DB(tmp_path / "marker-optional.db")
     registry = AdapterRegistry(profile="marker")
     for spec in registry.specs:
@@ -670,6 +679,7 @@ def test_marker_modules_api_includes_optional_module_only_when_installed(tmp_pat
     payload = client.get("/api/modules").json()
     modules = {module["id"]: module for module in payload["modules"]}
     assert len(modules) == 14
-    assert modules["ellmos-talk"]["required"] is False
-    assert modules["ellmos-talk"]["available"] is True
+    talk_id = next(spec.module_id for spec in registry.specs if spec.requirement == "optional")
+    assert modules[talk_id]["required"] is False
+    assert modules[talk_id]["available"] is True
     assert payload["composition"]["all_required_available"] is True

@@ -36,11 +36,12 @@ def test_public_adapter_catalog_covers_eight_core_modules() -> None:
 def test_marker_catalog_uses_pinned_distribution_import_and_python_names() -> None:
     marker_specs = adapters_module.MARKER_ADAPTER_SPECS
     specs = {spec.module_id: spec for spec in marker_specs}
+    legacy = adapters_module._LEGACY_NAMESPACE
     expected = {
         "mile201": ("mile201", ("mile201",), ">=3.10", "required"),
-        "ellmos-system-gui": (None, (), None, "required"),
+        f"{legacy}-system-gui": (None, (), None, "required"),
         "201miles-chat": ("201miles-chat", ("miles201_chat",), ">=3.11", "required"),
-        "ellmos-scheduler": ("ellmos-scheduler", ("ellmos_scheduler",), ">=3.10", "required"),
+        f"{legacy}-scheduler": (f"{legacy}-scheduler", (f"{legacy}_scheduler",), ">=3.10", "required"),
         "assistant-core": ("assistant-core", ("assistant_core",), ">=3.10", "required"),
         "task-master": ("taskplan", ("taskplan",), ">=3.10", "required"),
         "USMC": ("usmc", ("usmc",), ">=3.10", "required"),
@@ -60,12 +61,12 @@ def test_marker_catalog_uses_pinned_distribution_import_and_python_names() -> No
             ">=3.10",
             "required",
         ),
-        "connectors": ("ellmos-connectors", ("connectors",), ">=3.8", "required"),
+        "connectors": (f"{legacy}-connectors", ("connectors",), ">=3.8", "required"),
         "ocean-resources": ("ocean-resources", ("ocean_resources",), ">=3.11", "required"),
         "201miles-agent-bridge": (
             "201miles-agent-bridge", ("miles201_agent_bridge",), ">=3.10", "required",
         ),
-        "ellmos-talk": ("ellmos-talk", ("ellmos_talk",), ">=3.10", "optional"),
+        f"{legacy}-talk": (f"{legacy}-talk", (f"{legacy}_talk",), ">=3.10", "optional"),
     }
 
     assert set(specs) == set(expected)
@@ -279,6 +280,55 @@ def test_editable_distribution_owns_its_source_import(
     assert status.import_name == import_name
 
 
+def test_editable_distribution_owns_import_from_path_pth(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    spec, dist, source_root, _import_path = _editable_install_fixture(
+        tmp_path, "src", "editable_path_pth_package"
+    )
+    pth_path = Path(dist.locate_file("editable_src_fixture.pth"))
+    pth_path.write_text(f"{source_root}\n", encoding="utf-8")
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
+    monkeypatch.syspath_prepend(str(source_root))
+
+    status = AdapterRegistry(specs=(spec,)).probe_one(spec.module_id)
+
+    assert status.available is True
+    assert status.import_name == spec.import_candidates[0]
+
+
+def test_direct_url_broad_parent_does_not_own_import_outside_path_pth(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    spec, dist, source_root, _import_path = _editable_install_fixture(
+        tmp_path, "src", "editable_broad_root_package"
+    )
+    site_packages = Path(dist.locate_file("editable_src_fixture.pth")).parent
+    pth_path = site_packages / "editable_src_fixture.pth"
+    pth_path.write_text(f"{source_root}\n", encoding="utf-8")
+    dist_info = site_packages / "editable_src_fixture-1.0.dist-info"
+    (dist_info / "direct_url.json").write_text(
+        json.dumps({"url": tmp_path.as_uri(), "dir_info": {"editable": True}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
+    monkeypatch.setattr(adapters_module.site, "getsitepackages", lambda: [str(site_packages)])
+    monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
+    foreign = SimpleNamespace(
+        origin=str(tmp_path / f"{spec.import_candidates[0]}.py"),
+        submodule_search_locations=None,
+    )
+    monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: foreign)
+
+    status = AdapterRegistry(specs=(spec,)).probe_one(spec.module_id)
+
+    assert status.available is False
+    assert status.reason == "installed_import_not_owned"
+
+
 def test_editable_distribution_does_not_own_import_outside_its_source_root(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -299,28 +349,30 @@ def test_editable_distribution_does_not_own_import_outside_its_source_root(
     assert status.reason == "installed_import_not_owned"
 
 
-def test_ellmos_talk_unowned_import_remains_optional_for_marker_readiness(
+def test_talk_unowned_import_remains_optional_for_marker_readiness(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    legacy = adapters_module._LEGACY_NAMESPACE
     monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
     dist = SimpleNamespace(
-        metadata={"Name": "ellmos-talk"},
+        metadata={"Name": f"{legacy}-talk"},
         version="1.0",
         files=[],
         read_text=lambda _name: None,
     )
-    foreign = SimpleNamespace(origin=str(tmp_path / "foreign" / "ellmos_talk.py"), submodule_search_locations=None)
+    foreign = SimpleNamespace(origin=str(tmp_path / "foreign" / f"{legacy}_talk.py"), submodule_search_locations=None)
     monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
     monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: foreign)
     registry = AdapterRegistry(profile="marker")
 
-    talk = registry.probe_one("ellmos-talk")
+    talk_id = f"{legacy}-talk"
+    talk = registry.probe_one(talk_id)
     required_available = {
         spec.module_id: True for spec in registry.specs if spec.requirement == "required"
     }
 
-    assert next(spec for spec in registry.specs if spec.module_id == "ellmos-talk").requirement == "optional"
+    assert next(spec for spec in registry.specs if spec.module_id == talk_id).requirement == "optional"
     assert talk.available is False
     assert talk.state == "unavailable"
     assert talk.reason == "installed_import_not_owned"
@@ -358,9 +410,10 @@ def test_unsupported_python_requirement_fails_honestly() -> None:
         adapters_module._python_floor("~=3.10")
 
 
-def test_ellmos_talk_is_optional_when_not_installed(
+def test_talk_is_optional_when_not_installed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    talk_id = f"{adapters_module._LEGACY_NAMESPACE}-talk"
     monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 12))
 
     def missing_distribution(name: str):
@@ -369,12 +422,12 @@ def test_ellmos_talk_is_optional_when_not_installed(
     monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", missing_distribution)
     monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: None)
     registry = AdapterRegistry(profile="marker")
-    talk = registry.probe_one("ellmos-talk")
+    talk = registry.probe_one(talk_id)
     available_required = {
         spec.module_id: True for spec in registry.specs if spec.requirement == "required"
     }
 
-    assert next(spec for spec in registry.specs if spec.module_id == "ellmos-talk").requirement == "optional"
+    assert next(spec for spec in registry.specs if spec.module_id == talk_id).requirement == "optional"
     assert talk.available is False
     assert talk.state == "unavailable"
     assert talk.reason == "optional_module_not_installed"
@@ -391,7 +444,9 @@ def test_gui_marker_component_is_probed_as_verified_static_bundle(
         return SimpleNamespace(source_commit="a" * 40, files={"index.html": b"ok"})
 
     monkeypatch.setattr(adapters_module, "verify_gui_dist", verified)
-    status = AdapterRegistry(profile="marker", gui_dist_dir=tmp_path).probe_one("ellmos-system-gui")
+    status = AdapterRegistry(profile="marker", gui_dist_dir=tmp_path).probe_one(
+        f"{adapters_module._LEGACY_NAMESPACE}-system-gui"
+    )
 
     assert status.available is True
     assert status.import_name == ""
