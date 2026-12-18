@@ -131,8 +131,13 @@ Das Quellmanifest deklariert `runtime.host`. Eine Instanz im API-Modus lässt si
 python -m mile201 serve --db ./workspace/state/mile201.db --control-port 0
 ```
 
-Öffne `http://127.0.0.1:8000/token-dashboard` und gib den Einmalcode innerhalb
-von zehn Minuten ein. Der Host startet auch vor der ersten Anmeldung. Seine
+Öffne `http://127.0.0.1:8000/token-dashboard`, gib dem Browser einen Gerätenamen
+und füge den Einmalcode innerhalb von zehn Minuten ein. Zeigt dein Startfenster
+bereits einen Code an, verwende diesen. Wähle anschließend **Zur Startseite**.
+Wechselst du in einem anderen Tab das Gerät, aktualisiert sich die Ansicht.
+**Gerät abmelden** bezieht sich auf das beim Klick angezeigte Gerät.
+
+Der Host startet auch vor der ersten Anmeldung. Seine
 knappe Prüfung unter `/health` benötigt keine Gerätekennung. Dieselbe
 Gerätekennung gilt für die geschützten Endpunkte am Haupt- und Control-Port.
 `mile201 devices list --workspace /pfad/zum/workspace` zeigt die Geräte an.
