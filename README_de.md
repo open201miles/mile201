@@ -182,8 +182,16 @@ die Gerätekennung. Die gemeinsame GUI leitet die Kennung des angemeldeten
 Browsers über `device-fetch.js` weiter. Erfolgreiche Gesprächsbeiträge werden
 pro Gerät und Gesprächs-ID in der Workspace-Datenbank gespeichert. Eine erneute
 Geräteanmeldung erzeugt eine eigenständige Gerätekennung. Bei einem Wechsel von
-Anbieteradresse oder Modell ist ein neuer Chat erforderlich. Die Verlaufsanzeige
-der GUI erfordert eine eigene Integration.
+Anbieteradresse oder Modell ist ein neuer Chat erforderlich. Die Gesprächsliste lässt
+sich unter `GET /api/chat-control/history` abrufen. Mit `chat_id` liefert dieselbe Route
+die abgeschlossenen Beiträge eines Gesprächs. Beide Ansichten unterstützen `limit`
+(1 bis 50, Standardwert 30) und `offset`. Das Feld `has_more` zeigt weitere Seiten an.
+
+Das zuletzt verwendete Gespräch steht oben. Innerhalb einer Seite stehen die Beiträge
+in zeitlicher Reihenfolge. Die Datenbank speichert nur die Reihenfolge, deshalb bleiben
+Zeitangaben leer. Beim Lesen wird kein Modell aufgerufen. Gerätekennung, Anbieteradresse
+und Modell müssen mit dem gespeicherten Gespräch übereinstimmen. Die Verfügbarkeit
+steht in `/api/gui/capabilities`.
 
 Bestehende API-Clients können `mile201 serve --legacy-local-auth` mit einem
 gemeinsamen Bearer-Token in `MILE201_AUTH_TOKEN` verwenden. Dieser Modus verlangt

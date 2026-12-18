@@ -119,6 +119,11 @@ def test_device_ids_partition_native_and_legacy_chat_even_after_restart(tmp_path
                 answer = client.post(CHAT, headers=auth, json=body)
                 assert answer.json() == {"ok": True, "chat_id": CHAT_ID, "answer": "model reply to " + phrase}
                 assert len(calls[-1][2]["messages"]) == 2
+                conversation = client.get(HISTORY, params={"chat_id": CHAT_ID}, headers=auth).json()
+                assert conversation["turns"] == [
+                    {"sequence": 1, "prompt": phrase, "answer": "model reply to " + phrase, "created_at": None}
+                ]
+                assert len(calls[-1][2]["messages"]) == 2
                 assert client.post("/api/chat", headers=auth, json=body).status_code == 200
             assert client.post("/api/chat/sessions", headers=first, json={"id": "private-first"}).status_code == 201
             assert client.get("/api/chat/sessions/private-first", headers=second).status_code == 404
@@ -177,3 +182,86 @@ def test_explicit_legacy_mode_requires_token_and_rejects_gui(tmp_path, monkeypat
         assert client.get("/api/tasks").status_code == 401
         assert client.get("/api/tasks", headers={"Authorization": "Bearer local-legacy-token"}).status_code == 200
         assert client.get("/token-dashboard").status_code == 404
+
+
+HISTORY = "/api/chat-control/history"
+
+
+def test_gui_history_is_paged_and_bound_to_device_and_provider(tmp_path):
+    """Use the host's authenticated store, independent of optional model packages."""
+    import hashlib
+    import json
+
+    from mile201.gui_chat import GuiChatConfig
+
+    config = GuiChatConfig("http://127.0.0.1:1234/v1", "fixture")
+    app = create_app(workspace=tmp_path, gui_chat_config=config)
+    older = "slot:buddha_chat:" + "b" * 32
+    with local_client(app) as client:
+        auth = device_headers(client)
+        other = device_headers(client)
+        assert client.get(HISTORY).status_code == 401
+        assert client.get(HISTORY, headers=auth).json() == {"ok": True, "sessions": [], "has_more": False}
+        caps = client.get("/api/gui/capabilities", headers=auth).json()
+        endpoint = next(item for item in caps["endpoints"] if item["path"] == HISTORY)
+        assert endpoint["available"] is True and endpoint["auth"] == "device-bearer"
+        assert endpoint["method"] == "GET"
+        device = client.get("/api/device-auth/me", headers=auth).json()["id"]
+        prefix = f"device:{device}:"
+        values = [device, config.base_url, config.model, "buddha_chat"]
+        binding = hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+        db = app.state.db
+        assert db.save_gui_chat_turn(prefix + older, 1, binding, "Earlier", "Older answer")
+        for seq in range(1, 5):
+            assert db.save_gui_chat_turn(prefix + CHAT_ID, seq, binding, f"Question {seq}", f"Answer {seq}")
+        assert db.save_gui_chat_turn(CHAT_ID, 1, binding, "Separate namespace", "Legacy reply")
+        assert db.save_gui_chat_turn(prefix + "gui-web", 1, "wrong-binding", "Foreign prompt", "Other")
+        assert db.save_gui_chat_turn(prefix + "gui-web", 2, binding, "Different binding", "Same id")
+        index = client.get(HISTORY, headers=auth, params={"limit": 1})
+        assert index.status_code == 200 and index.headers["cache-control"] == "no-store"
+        assert index.json() == {"ok": True, "sessions": [
+            {"chat_id": CHAT_ID, "title": "Question 1", "turn_count": 4, "updated_at": None}
+        ], "has_more": True}
+        assert binding not in index.text and device not in index.text and "Answer" not in index.text
+        next_page = client.get(HISTORY, headers=auth, params={"limit": 1, "offset": 1}).json()
+        assert next_page["sessions"][0]["chat_id"] == older and next_page["has_more"] is False
+        for offset, sequences, more in [(0, [3, 4], True), (2, [1, 2], False)]:
+            response = client.get(HISTORY, headers=auth, params={"chat_id": CHAT_ID, "offset": offset, "limit": 2})
+            assert response.json() == {"ok": True, "chat_id": CHAT_ID, "turns": [
+                {"sequence": seq, "prompt": f"Question {seq}", "answer": f"Answer {seq}", "created_at": None}
+                for seq in sequences
+            ], "has_more": more}
+        after = client.get(HISTORY, headers=auth, params={"chat_id": CHAT_ID, "offset": 4})
+        assert after.json() == {"ok": True, "chat_id": CHAT_ID, "turns": [], "has_more": False}
+        assert client.get(HISTORY, headers=other).json()["sessions"] == []
+        assert client.get(HISTORY, headers=other, params={"chat_id": CHAT_ID}).status_code == 404
+        assert client.get(HISTORY, headers=auth, params={"chat_id": "gui-web"}).status_code == 404
+        for query in ("limit=0", "limit=51", "offset=-1", "limit=2&limit=1", "device_id=other",
+                      "chat_id=agent:42:chat", f"chat_id={prefix}{CHAT_ID}", "chat_id=bad"):
+            assert client.get(f"{HISTORY}?{query}", headers=auth).status_code == 422
+
+    changed = GuiChatConfig(config.base_url, "another-model")
+    with local_client(create_app(workspace=tmp_path, gui_chat_config=changed)) as client:
+        assert client.get(HISTORY, headers=auth).json()["sessions"] == []
+        assert client.get(HISTORY, headers=auth, params={"chat_id": CHAT_ID}).status_code == 404
+    with local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as client:
+        assert len(client.get(HISTORY, headers=auth).json()["sessions"]) == 2
+        assert client.post("/api/device-auth/logout", headers=auth).status_code == 204
+        assert client.get(HISTORY, headers=auth).status_code == 401
+
+
+def test_gui_history_unavailable_without_configured_paired_access(tmp_path, monkeypatch):
+    from mile201.gui_chat import GuiChatConfig
+
+    monkeypatch.delenv("MILE201_GUI_CHAT_BASE_URL", raising=False)
+    monkeypatch.delenv("MILE201_GUI_CHAT_MODEL", raising=False)
+    with local_client(create_app(workspace=tmp_path)) as client:
+        auth = device_headers(client)
+        assert client.get(HISTORY, headers=auth).status_code == 503
+        caps = client.get("/api/gui/capabilities", headers=auth).json()
+        assert not next(item for item in caps["endpoints"] if item["path"] == HISTORY)["available"]
+    config = GuiChatConfig("http://127.0.0.1:1234/v1", "fixture")
+    token = "test-legacy-token-at-least-32-characters"
+    legacy = create_app(workspace=tmp_path, device_auth=False, auth_token=token, gui_chat_config=config)
+    with local_client(legacy) as client:
+        assert client.get(HISTORY, headers={"Authorization": f"Bearer {token}"}).status_code == 403

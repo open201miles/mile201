@@ -813,6 +813,8 @@ def create_app(
             {"method": "POST", "path": "/api/chat", "kind": "action", "available": True, "auth": auth_mode},
             {"method": "GET", "path": "/api/chat-control/readiness", "kind": "read", "available": True,
              "auth": auth_mode},
+            {"method": "GET", "path": "/api/chat-control/history", "kind": "read",
+             "available": device_auth and chat_config is not None, "auth": auth_mode},
             {"method": "POST", "path": "/api/chat-control/chat", "kind": "action",
              "available": chat_unavailable is None, "auth": auth_mode,
              "reason_code": chat_unavailable},
