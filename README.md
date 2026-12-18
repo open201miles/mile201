@@ -129,7 +129,10 @@ Open `http://127.0.0.1:8000/token-dashboard`, give this browser a device name an
 paste the one-time code within ten minutes. If your launcher already shows a
 code, use that one. After enrollment, select **Zur Startseite**. Changing the
 device in another tab refreshes the dashboard. Signing out applies to the
-device shown when you select **Gerät abmelden**.
+device shown when you select **Gerät abmelden**. Use a current browser with
+local storage and Web Locks enabled on the loopback address. Dashboard tabs
+use a shared lock when changing the stored device. If a new credential cannot
+be saved, the dashboard requests revocation of that unused credential.
 The host starts before any device is paired. Its minimal `/health` check is available without
 a device credential. The same credential authorizes protected endpoints on the main
 and Control ports. Use `mile201 devices list --workspace /path/to/workspace` to identify a

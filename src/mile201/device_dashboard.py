@@ -123,12 +123,13 @@ function message(text, error = false) {
     else status.removeAttribute('data-error');
 }
 
-function unavailable() {
+function unavailable(focus, text) {
     shown = null;
     form.hidden = home.hidden = logout.hidden = true;
     retry.hidden = false;
     heading.textContent = 'Gerätezugang';
-    message('Prüfe die Verbindung und erlaube dem Browser, lokale Daten zu speichern.', true);
+    message(text || 'Prüfe die Verbindung und erlaube dem Browser, lokale Daten zu speichern.', true);
+    if (focus) retry.focus();
 }
 
 // A request can finish after a second tab has replaced the displayed device.
@@ -138,6 +139,17 @@ function current(view, token) {
     if ((localStorage.getItem(key) || null) === token) return true;
     void showDevice();
     return false;
+}
+
+// Every dashboard writer holds this same origin-wide lock for the comparison
+// and the edit. Do not hold it across an HTTP request.
+function updateDevice(view, expected, next = null) {
+    return navigator.locks.request('mile201-device-access', {mode:'exclusive'}, () => {
+        if (view !== version || (localStorage.getItem(key) || null) !== expected) return false;
+        if (next === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, next);
+        return true;
+    });
 }
 
 function headers(token) {
@@ -155,6 +167,10 @@ async function showDevice(focus = false, hint = '') {
     heading.textContent = 'Gerätezugang';
     message('Gerätezugang wird geprüft …');
     try {
+        if (typeof navigator.locks?.request !== 'function') {
+            unavailable(focus, 'Verwende einen aktuellen Browser und öffne die lokale Adresse über 127.0.0.1.');
+            return;
+        }
         const token = localStorage.getItem(key);
         if (token) {
             const response = await fetch('/api/device-auth/me', {headers: headers(token), redirect:'error'});
@@ -169,14 +185,18 @@ async function showDevice(focus = false, hint = '') {
                 return;
             }
             if (response.status !== 401) throw new Error('device_status');
-            localStorage.removeItem(key);
+            if (!await updateDevice(view, token)) {
+                if (view === version) void showDevice();
+                return;
+            }
+            if (!current(view, null)) return;
             hint = 'Die Anmeldung ist abgelaufen. Melde das Gerät mit einem neuen Code an.';
         }
         message(hint || 'Gib diesem Browser einen Namen und füge den Code aus dem Startfenster oder Terminal ein.');
         form.hidden = false;
         if (focus) label.focus();
     } catch {
-        if (view === version) unavailable();
+        if (view === version) unavailable(focus);
     }
 }
 
@@ -226,15 +246,18 @@ form.addEventListener('submit', async event => {
         let saved = false;
         try {
             if (!current(view, null)) return;
-            localStorage.setItem(key, device.token);
-            saved = true;
+            saved = await updateDevice(view, null, device.token);
+            if (!saved) {
+                if (view === version) void showDevice();
+                return;
+            }
         } finally {
             // Discard only the unused credential just issued to this request.
             if (!saved) void revoke(device.token).catch(() => {});
         }
-        await showDevice(true);
+        if (view === version) await showDevice(true);
     } catch {
-        if (view === version) unavailable();
+        if (view === version) unavailable(true);
     } finally {
         if (view === version) enroll.disabled = label.disabled = code.disabled = false;
     }
@@ -250,8 +273,8 @@ logout.addEventListener('click', async () => {
         const response = await revoke(token);
         if (!current(view, token)) return;
         if (!response.ok && response.status !== 401) throw new Error('logout');
-        localStorage.removeItem(key);
-        await showDevice(true, 'Dieses Gerät wurde abgemeldet.');
+        const removed = await updateDevice(view, token);
+        if (view === version) await showDevice(true, removed ? 'Dieses Gerät wurde abgemeldet.' : '');
     } catch {
         if (view === version) message('Die Abmeldung konnte nicht bestätigt werden. Versuche es erneut.', true);
     } finally {

@@ -135,7 +135,11 @@ python -m mile201 serve --db ./workspace/state/mile201.db --control-port 0
 und füge den Einmalcode innerhalb von zehn Minuten ein. Zeigt dein Startfenster
 bereits einen Code an, verwende diesen. Wähle anschließend **Zur Startseite**.
 Wechselst du in einem anderen Tab das Gerät, aktualisiert sich die Ansicht.
-**Gerät abmelden** bezieht sich auf das beim Klick angezeigte Gerät.
+**Gerät abmelden** bezieht sich auf das beim Klick angezeigte Gerät. Verwende
+an der lokalen Adresse einen aktuellen Browser mit lokalem Speicher und Web
+Locks. Die Tabs stimmen Änderungen am gespeicherten Gerät über eine gemeinsame
+Sperre ab. Kann der Browser eine neue Gerätekennung nicht speichern, fordert
+das Dashboard den Widerruf dieser ungenutzten Kennung an.
 
 Der Host startet auch vor der ersten Anmeldung. Seine
 knappe Prüfung unter `/health` benötigt keine Gerätekennung. Dieselbe
