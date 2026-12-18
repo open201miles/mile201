@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Updated device enrollment with code guidance, retry and keyboard focus. A stale dashboard can no longer sign out a different device after a tab switch or remove a newer local session on a delayed response.
+
 - Added paged GUI chat history for a paired device and its configured model. List and detail reads use the existing completed turns and leave the control chat separate.
 
 ## 2026-12-08
