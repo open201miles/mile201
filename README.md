@@ -179,7 +179,15 @@ address. The GUI sends to `POST /api/chat-control/chat` and checks
 credential via its `device-fetch.js` helper. Completed turns are stored by
 device and conversation ID in the workspace database. Re-pairing the browser
 creates a new device identity. Changing the provider address or model requires
-a new chat. The transcript browser requires a separate integration.
+a new chat.
+
+A paired browser can use `GET /api/chat-control/history` to list its conversations.
+Pass `chat_id` for the completed turns in a single conversation. Both views accept
+`limit` (1–50, default 30) and `offset` and return `has_more`. The newest conversations
+appear first. Within each turn page the oldest turn comes first. The current schema
+stores sequence numbers only, so time fields are null. Reading history does not call
+the model. The device, provider address and model must match the saved conversation.
+Clients can check availability in `/api/gui/capabilities`.
 
 Existing API-only clients can use an explicitly enabled
 `mile201 serve --legacy-local-auth` instance with `MILE201_AUTH_TOKEN`.

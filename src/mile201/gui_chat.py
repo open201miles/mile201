@@ -176,6 +176,42 @@ def build_gui_chat_router(
             raise HTTPException(409, "gui_chat_binding_changed")
         return turns
 
+    @router.get("/history")
+    def history(
+        request: Request,
+        chat_id: str | None = Query(default=None, min_length=1, max_length=120),
+        limit: int = Query(default=30, ge=1, le=50),
+        offset: int = Query(default=0, ge=0, le=2_147_483_647),
+    ) -> dict[str, Any]:
+        """Read completed GUI turns without contacting the provider or the control chat."""
+        device = request_device_id(request)
+        if not device_auth or not device:
+            raise HTTPException(403, "gui_chat_device_required")
+        if config is None:
+            raise HTTPException(503, "gui_chat_provider_not_configured")
+        params = request.query_params
+        if set(params) - {"chat_id", "limit", "offset"} or len(params.multi_items()) != len(params):
+            raise HTTPException(422, "gui_chat_invalid_history_parameters")
+        binding = binding_for(request)
+        try:
+            if chat_id is None:
+                rows = db.list_gui_chats(prefix=f"device:{device}:", binding=binding, limit=limit + 1, offset=offset)
+                sessions = [
+                    {"chat_id": row["public_id"], "title": " ".join(row["title"].split()),
+                     "turn_count": row["turn_count"], "updated_at": None}
+                    for row in rows[:limit]
+                ]
+                return {"ok": True, "sessions": sessions, "has_more": len(rows) > limit}
+            _validate_chat_id(chat_id, None)
+            rows = db.gui_chat_page(device_session_id(request, chat_id), binding=binding, limit=limit + 1, offset=offset)
+        except sqlite3.Error as exc:
+            raise HTTPException(503, "gui_chat_store_unavailable") from exc
+        if rows is None:
+            raise HTTPException(404, "gui_chat_not_found")
+        # Schema v3 records sequence numbers, not timestamps.
+        turns = [{**dict(row), "created_at": None} for row in reversed(rows[:limit])]
+        return {"ok": True, "chat_id": chat_id, "turns": turns, "has_more": len(rows) > limit}
+
     @router.get("/readiness")
     async def readiness(
         request: Request,

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added paged GUI chat history for a paired device and its configured model. List and detail reads use the existing completed turns and leave the control chat separate.
+
 ## 2026-12-08
 
 - Built the slim, publicly installable `mile201` runtime host package (`pyproject.toml`, `src/mile201/`):

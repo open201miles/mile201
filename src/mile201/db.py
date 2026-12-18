@@ -658,6 +658,46 @@ class Mile201DB:
             ).fetchall()
         return rows[::-1]
 
+    def list_gui_chats(
+        self, *, prefix: str, binding: str, limit: int, offset: int,
+    ) -> list[sqlite3.Row]:
+        """Only list complete, consistently bound conversations in this device namespace."""
+        with self._lock, self._connect() as conn:
+            return conn.execute(
+                """WITH conversations AS (
+                       SELECT chat_id, COUNT(*) AS turn_count, MAX(rowid) AS last_turn
+                       FROM gui_chat_turns
+                       WHERE substr(chat_id, 1, length(?1)) = ?1
+                       GROUP BY chat_id
+                       HAVING MIN(binding) = ?2 AND MAX(binding) = ?2
+                   )
+                   SELECT substr(c.chat_id, length(?1) + 1) AS public_id,
+                          substr(first.prompt, 1, 100) AS title, c.turn_count
+                   FROM conversations AS c
+                   JOIN gui_chat_turns AS first ON first.chat_id = c.chat_id AND first.sequence = 1
+                   ORDER BY c.last_turn DESC LIMIT ?3 OFFSET ?4""",
+                (prefix, binding, limit, offset),
+            ).fetchall()
+
+    def gui_chat_page(
+        self, chat_id: str, *, binding: str, limit: int, offset: int,
+    ) -> list[sqlite3.Row] | None:
+        """Read a newest-first page without exposing records from another model binding."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN")
+            valid = conn.execute(
+                """SELECT 1 FROM gui_chat_turns WHERE chat_id = ?1 GROUP BY chat_id
+                   HAVING MIN(binding) = ?2 AND MAX(binding) = ?2""",
+                (chat_id, binding),
+            ).fetchone()
+            if valid is None:
+                return None
+            return conn.execute(
+                """SELECT sequence, prompt, answer FROM gui_chat_turns
+                   WHERE chat_id = ? ORDER BY sequence DESC LIMIT ? OFFSET ?""",
+                (chat_id, limit, offset),
+            ).fetchall()
+
     def save_gui_chat_turn(self, chat_id: str, sequence: int, binding: str, prompt: str, answer: str) -> bool:
         """Atomically commit a completed turn if its conversation has not advanced."""
         with self._lock, self._connect() as conn:
