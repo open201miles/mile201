@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 VALID_TASK_STATUSES = ("open", "in_progress", "blocked", "review", "done", "cancelled")
 VALID_TASK_PRIORITIES = ("low", "normal", "high", "critical")
@@ -150,6 +150,22 @@ _SCHEMA_V3_SQL = (
     )""",
 )
 
+_SCHEMA_V4_SQL = (
+    """CREATE TABLE IF NOT EXISTS device_blueprints (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        device_id TEXT NOT NULL REFERENCES device_credentials(id),
+        name TEXT NOT NULL, version INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0
+    )""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS idx_device_blueprints_name
+        ON device_blueprints(device_id, name) WHERE deleted = 0""",
+    """CREATE TABLE IF NOT EXISTS device_blueprint_revisions (
+        blueprint_id INTEGER NOT NULL REFERENCES device_blueprints(id),
+        version INTEGER NOT NULL, snapshot_json TEXT NOT NULL, snapshot_sha256 TEXT NOT NULL,
+        recorded_at TEXT NOT NULL, restored_from_version INTEGER,
+        PRIMARY KEY (blueprint_id, version)
+    )""",
+)
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -273,12 +289,13 @@ class Mile201DB:
             conn.executescript(_SCHEMA_V1_SQL)
             conn.execute("BEGIN")
             conn.execute(_SCHEMA_V2_SQL)
-            for statement in _SCHEMA_V3_SQL:
+            for statement in (*_SCHEMA_V3_SQL, *_SCHEMA_V4_SQL):
                 conn.execute(statement)
             now = _utc_now()
             conn.executemany(
                 "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-                [(1, "initial_core_schema", now), (2, "isolated_gui_chat_turns", now), (3, "local_device_auth", now)],
+                [(1, "initial_core_schema", now), (2, "isolated_gui_chat_turns", now),
+                 (3, "local_device_auth", now), (4, "device_role_blueprints", now)],
             )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             for key, value in DEFAULT_KV_STATE.items():
@@ -308,7 +325,7 @@ class Mile201DB:
             }
         expected = {
             "schema_migrations", "tasks", "sessions", "messages", "modules", "kv_state", "gui_chat_turns",
-            "device_credentials", "device_pairings",
+            "device_credentials", "device_pairings", "device_blueprints", "device_blueprint_revisions",
         }
         missing = sorted(expected - tables)
         return {

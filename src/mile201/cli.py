@@ -16,7 +16,7 @@ from mile201.adapters import SUPPORTED_PROFILES, AdapterRegistry
 from mile201.app import RUNTIME_VERSION, create_app, create_control_app
 from mile201.db import Mile201DB, default_db_path
 from mile201.device_auth import LOOPBACK_HOSTS, PAIRING_TTL, DeviceAuthConfigError, create_pairing_code
-from mile201.gui_chat import GuiChatConfigError, configured_gui_chat
+from mile201.gui_chat import BACKENDS, GuiChatConfigError, configured_gui_chat
 from mile201.gui_dist import GuiDistError, configured_gui_dist, verify_gui_dist
 
 
@@ -198,7 +198,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         device_auth = not args.legacy_local_auth
         if device_auth and args.auth_token is not None:
             raise DeviceAuthConfigError("--auth-token requires --legacy-local-auth")
-        chat_config = configured_gui_chat(args.gui_chat_base_url, args.gui_chat_model)
+        chat_config = configured_gui_chat(args.gui_chat_base_url, args.gui_chat_model, args.gui_chat_backend)
         main_app = create_app(
             db=db,
             gui_dist_dir=gui_dist_dir,
@@ -206,6 +206,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             gui_chat_config=chat_config,
             auth_token=args.auth_token,
             device_auth=device_auth,
+            role_module_pins=tuple(args.role_module),
             adapters=adapters,
             include_control_routes=True,
         )
@@ -341,6 +342,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_serve.add_argument("--gui-chat-base-url", help="Local model API /v1 URL (or MILE201_GUI_CHAT_BASE_URL)")
     p_serve.add_argument("--gui-chat-model", help="Explicit model for local GUI chat (or MILE201_GUI_CHAT_MODEL)")
+    p_serve.add_argument("--gui-chat-backend", choices=BACKENDS,
+                         help="Local provider name in the role editor (or MILE201_GUI_CHAT_BACKEND, default: ollama)")
+    p_serve.add_argument("--role-module", action="append", default=[], metavar="MODULE_ID=COMMIT",
+                         help="Read roles from workspace/modules/MODULE_ID at this exact commit instead of the "
+                              "installed module list (repeatable)")
     p_serve.add_argument("--legacy-local-auth", action="store_true", help="Use a shared Bearer token for API-only clients")
     p_serve.add_argument("--auth-token", default=None, help="Legacy local token (prefer MILE201_AUTH_TOKEN)")
     p_serve.add_argument("--log-level", default="info", help="Uvicorn log level")

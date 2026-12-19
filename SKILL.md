@@ -31,6 +31,8 @@ Für die lokale Geräteverwaltung stehen `mile201 devices pair`, `mile201 device
 - Sitzung und Nachrichten lesen mit `GET /api/chat/sessions/{id}`. Eine Nachricht mit `POST /api/chat/sessions/{id}/messages` hinzufügen.
 - `GET`, `POST /api/notes` — Notizen und Logbuch des angemeldeten Geräts (optionales Modul `llm-note`)
 - `GET`, `POST /api/agent-triggers` & `GET`, `PUT`, `DELETE /api/agent-triggers/{id}` — Zeitpläne verwalten (optionales Modul `201miles-scheduler`). Der Host führt sie nicht aus.
+- `GET /api/agenten/library` — Rollen der installierten öffentlichen Module
+- `/api/agent-studio/blueprints` — Versionierte Rollenvorlagen des angemeldeten Geräts. Die `chat_slot_id` einer Vorlage ergibt mit `slot:<chat_slot_id>:<32 Hex-Ziffern>` die ID für einen Rollenchat.
 - `GET /api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin` — Metadaten für `201miles-universal-gui`
 - Control-Endpunkte (`:8081` & `:8000`): `/api/chat`, `/api/history`, `/api/slots`, `/api/backends`, `/api/models`, `/api/mode`, `/api/think`, `/api/fackel`, `/api/permissions`, `/api/talk/config`
 

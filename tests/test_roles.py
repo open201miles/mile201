@@ -1,0 +1,124 @@
+import json
+import subprocess
+
+import uvicorn
+from test_app import device_headers, local_client
+
+from mile201.app import create_app
+from mile201.cli import main
+from mile201.roles import INSTALL_SCHEMA, MODULE_SCHEMA, REPORT_SCHEMA
+from mile201.roles import MODULE_MANIFEST as MANIFEST
+
+LIBRARY = "/api/agenten/library"
+PREVIEW = "/api/agent-studio/synthesize-prompt"
+MODULE = "doc-fixture"
+REPO = "https://github.com/open201miles/doc-fixture"
+PROMPT = "Review the explicit fixture and record observations only."
+
+
+def _git(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True, stderr=subprocess.PIPE).strip()
+
+
+def _module(workspace, *, reference="prompts/review.md", visibility="public"):
+    repo = workspace / "modules" / MODULE
+    (repo / "prompts").mkdir(parents=True)
+    _git(repo, "init", "--quiet")
+    _git(repo, "remote", "add", "origin", REPO + ".git")
+    (repo / "prompts" / "review.md").write_text(PROMPT, encoding="utf-8")
+    (repo / MANIFEST).write_text(json.dumps({
+        "schema": MODULE_SCHEMA,
+        "id": MODULE,
+        "visibility": visibility,
+        "source_of_truth": {"type": "git-repository", "path": ".", "repository": REPO},
+        "roles": [{"id": "reviewer", "label": "Documentation reviewer", "prompt": reference,
+                   "providers": ["codex"], "starter": "must-never-start"}],
+    }), encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture")
+    return repo, _git(repo, "rev-parse", "HEAD")
+
+
+def _draft(**changes):
+    return {"blueprint": {
+        "kind": "role",
+        "persona_prompt": PROMPT,
+        "module_role_origin": {"schema": "bach.module-role-origin.v1", "source": "module_manifest_role",
+                               "module_id": MODULE, "role_id": "reviewer", "source_revision": None},
+        **changes,
+    }}
+
+
+def test_native_cli_role_binding_reads_committed_bytes_and_keeps_drafts_inert(tmp_path, monkeypatch):
+    repo, commit = _module(tmp_path)
+    (repo / "prompts" / "review.md").write_text("Uncommitted text", encoding="utf-8")
+    unbound = tmp_path / "modules" / "unbound"
+    unbound.mkdir()
+    (unbound / MANIFEST).write_text("not a manifest", encoding="utf-8")
+    apps = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: apps.append(app))
+    assert main(["serve", "--workspace", str(tmp_path), "--control-port", "0",
+                 "--role-module", f"{MODULE}={commit}"]) == 0
+    with local_client(apps[0]) as client:
+        assert client.get(LIBRARY).status_code == 401
+        assert client.post(PREVIEW, json=_draft()).status_code == 401
+        auth = device_headers(client)
+        catalogue = client.get(LIBRARY, headers=auth).json()
+        assert len(catalogue["templates"]) == 1
+        role = catalogue["templates"][0]
+        assert role["prompt_text"] == PROMPT and role["draft_available"]
+        assert role["source_revision"] == commit and role["repository"] == REPO
+        assert "starter" not in role
+        preview = client.post(PREVIEW, headers=auth, json=_draft(persona_prompt="Edited preview"))
+        assert preview.json() == {
+            "start_prompt": "Edited preview", "draft_only": True, "worker_started": False,
+            "runtime_prompt_composed": False,
+        }
+        assert client.post(PREVIEW, headers=auth, json=_draft(module_role_origin={})).status_code == 422
+        assert client.post(PREVIEW, headers=auth, json=_draft(module_role_origin={
+            **_draft()["blueprint"]["module_role_origin"], "source_revision": "a" * 40,
+        })).status_code == 404
+        assert client.post("/api/agent-studio/blueprints", headers=auth, json=_draft()).status_code == 422
+        assert client.post("/api/agent-studio/blueprints/1/start", headers=auth, json={}).status_code in (404, 405)
+        assert client.post("/api/device-auth/logout", headers=auth).status_code == 204
+        assert client.get(LIBRARY, headers=auth).status_code == 401
+
+
+def test_installed_roles_require_native_verified_bindings_and_matching_git_state(tmp_path):
+    repo, commit = _module(tmp_path)
+    proof = {"provider_id": MODULE, "head": commit, "repository": REPO}
+    binding = {
+        "catalog_id": MODULE, "placement_id": MODULE, "commit": commit, "repository": REPO,
+        "provider_manifest": MANIFEST, "provider_verified": False, "verification": proof,
+    }
+    receipt = tmp_path / "ocean.install.json"
+    contents = {
+        "schema": INSTALL_SCHEMA, "workspace": str(tmp_path),
+        "plan": {"transaction": {"schema": REPORT_SCHEMA, "apply": True, "components": [
+            {"ref": f"module:{MODULE}", "kind": "module", "status": "resolved", "detail": {"binding": binding}},
+        ]}},
+    }
+    receipt.write_text(json.dumps(contents), encoding="utf-8")
+    with local_client(create_app(workspace=tmp_path)) as app:
+        auth = device_headers(app)
+        assert app.get(LIBRARY, headers=auth).status_code == 503
+    binding["provider_verified"] = True
+    receipt.write_text(json.dumps(contents), encoding="utf-8")
+    with local_client(create_app(workspace=tmp_path)) as app:
+        http = app.get(LIBRARY, headers=auth)
+        assert http.status_code == 200 and http.json()["templates"][0]["prompt_text"] == PROMPT
+    _git(repo, "remote", "set-url", "origin", "https://github.com/example/mismatched")
+    with local_client(create_app(workspace=tmp_path)) as app:
+        assert app.get(LIBRARY, headers=auth).status_code == 503
+
+
+def test_private_and_outside_manifests_do_not_create_available_roles(tmp_path):
+    for folder, options in (("private", {"visibility": "private"}), ("unsafe", {"reference": "../outside.md"})):
+        workspace = tmp_path / folder
+        _, commit = _module(workspace, **options)
+        (workspace / "modules" / "outside.md").write_text("Outside module", encoding="utf-8")
+        with local_client(create_app(workspace=workspace, role_module_pins=(f"{MODULE}={commit}",))) as client:
+            auth = device_headers(client)
+            catalogue = client.get(LIBRARY, headers=auth)
+            assert catalogue.status_code == 503 and "Outside module" not in catalogue.text
+            assert client.post(PREVIEW, headers=auth, json=_draft()).status_code == 503

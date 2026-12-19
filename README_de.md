@@ -234,6 +234,35 @@ Authorities lehnt er ab.
 Fehlt eine Bibliothek oder ist eine andere Version installiert, startet der Host
 trotzdem. `/api/gui/capabilities` führt die Seite dann mit Grund als nicht verfügbar auf.
 
+## Rollen und Rollenchat
+
+Der Reiter **Rollen** (`/agenten/blueprints?tab=roles`) zeigt die Rollen, die installierte
+öffentliche Module in ihrem Manifest angeben. Der Host liest sie mit Git aus genau den
+Commits, die im Installationsnachweis stehen. Geänderte Dateien in einem Modulordner
+wirken sich deshalb nicht aus. In einem Workspace ohne Installationsnachweis gibst du den
+Commit eines Moduls in `<workspace>/modules/` an:
+
+```bash
+mile201 serve --workspace /pfad/zum/workspace --role-module task-master=COMMIT
+```
+
+**Als Entwurf verwenden** öffnet eine Rolle im Editor. Beim Speichern entsteht eine private,
+versionierte Vorlage für das angemeldete Gerät. Frühere Versionen lassen sich vergleichen
+und als neue Version wiederherstellen. Änderungen brauchen die aktuelle Versionsnummer,
+sonst antwortet der Host mit `409`. Löschen gibt den Namen frei, die Versionen bleiben lesbar.
+
+**Rollenchat:** Wähle im Editor das Modell des lokalen GUI-Chats und speichere. Die Vorlage
+hat dann eine `chat_slot_id`. Anfragen an `/api/chat-control/*` mit der Chat-ID
+`slot:<chat_slot_id>:<32 Hex-Ziffern>` verwenden den Prompt genau dieser gespeicherten
+Version. `GET /api/chat-control/history?slot_id=<chat_slot_id>` listet ihre Gespräche auf.
+Ein anderes Modell oder Ersatzmodelle lehnt der Host mit Grund ab. Der Editor nennt den
+Anbieter `ollama`. Stellt LM Studio das Modell bereit, starte den Host mit
+`--gui-chat-backend lmstudio` (oder `MILE201_GUI_CHAT_BACKEND`).
+
+Die GUI 0.2.45 speichert Rollen, hat aber noch keine Schaltfläche für den Rollenchat. Der
+Host richtet aus einer Rolle keine Agenten ein und startet keine. `Als Agent einrichten`
+meldet deshalb einen Fehler.
+
 ## HTTP- und Control-APIs
 
 Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte Lese- und Schreib-Endpunkte bereit:
@@ -253,6 +282,10 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 | `GET`, `POST` | `/api/agent-triggers` | `:8000` | Zeitpläne auflisten oder anlegen (nur Verwaltung, keine Ausführung) |
 | `GET`, `PUT`, `DELETE` | `/api/agent-triggers/{id}` | `:8000` | Zeitplan lesen, bearbeiten oder löschen, mit `expected_version`-CAS |
 | `GET` | `/api/scheduler/status` | `:8000` | Verfügbarkeit des Zeitplanspeichers und Ausführungszustand |
+| `GET` | `/api/agenten/library` | `:8000` | Rollen der installierten öffentlichen Module |
+| `GET`, `POST` | `/api/agent-studio/blueprints` | `:8000` | Rollenvorlagen des angemeldeten Geräts auflisten oder speichern |
+| `GET`, `DELETE` | `/api/agent-studio/blueprints/{id}` | `:8000` | Rollenvorlage lesen oder löschen, mit `expected_version`-CAS |
+| `GET`, `POST` | `/api/agent-studio/blueprints/{id}/revisions` | `:8000` | Versionen lesen, vergleichen (`/diff`) und wiederherstellen (`/{version}/restore`) |
 | `GET` | `/api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin` | `:8000` | Laufzeitfähigkeiten, Branding und Herkunftsangaben |
 | `GET`, `POST` | `/api/slots`, `/api/permissions`, `/api/talk/config` | `:8000`, `:8081` | Slot-Bindungen, Berechtigungen und Talk-Konfiguration |
 | `POST`, `GET` | `/api/chat`, `/api/history` | `:8000`, `:8081` | Chat-Prompt ausführen (`201miles-chat` oder lokaler Fallback) & Verlauf lesen |
