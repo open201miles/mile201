@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Added personal notes and a logbook per paired device (`/api/notes`, optional `llm-note` 1.0.5).
+
+- Added managed schedule definitions (`/api/agent-triggers`, `/api/scheduler/status`, optional `201miles-scheduler` 0.3.7). The host stores them and does not run them. The database schema stays at version 3.
+
+- `/api/gui/capabilities` now lists the notes and schedules pages with their availability and reason.
+
 - Updated device enrollment with code guidance, retry and keyboard focus. A stale dashboard can no longer sign out a different device after a tab switch or remove a newer local session on a delayed response.
 
 - Added paged GUI chat history for a paired device and its configured model. List and detail reads use the existing completed turns and leave the control chat separate.

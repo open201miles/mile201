@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 import mile201.adapters as adapters_module
 import mile201.app as app_module
-from mile201.adapters import AdapterRegistry, AdapterStatus
+from mile201.adapters import PUBLIC_ADAPTER_SPECS, AdapterRegistry, AdapterStatus
 from mile201.app import create_app, create_control_app
 from mile201.db import Mile201DB
 from mile201.device_auth import create_pairing_code
@@ -80,7 +80,7 @@ def test_core_endpoints_crud_and_sessions(tmp_path: Path) -> None:
     # Modules & Capabilities
     modules = client.get("/api/modules")
     assert modules.status_code == 200
-    assert modules.json()["summary"]["total"] == 8
+    assert modules.json()["summary"]["total"] == len(PUBLIC_ADAPTER_SPECS)
     assert modules.json()["composition"] == {
         "profile": None,
         "state": "not_configured",
@@ -529,7 +529,8 @@ def test_legacy_modules_keep_sorted_rows_and_empty_missing_package_names(tmp_pat
     expected_ids = sorted(spec.module_id for spec in registry.specs)
     assert [module["id"] for module in payload["modules"]] == expected_ids
     assert all(module["package_name"] == "" for module in payload["modules"])
-    assert payload["summary"] == {"total": 8, "available": 0, "unavailable": 8}
+    count = len(PUBLIC_ADAPTER_SPECS)
+    assert payload["summary"] == {"total": count, "available": 0, "unavailable": count}
     assert payload["composition"]["state"] == "not_configured"
 
 
@@ -648,8 +649,7 @@ def test_status_without_profile_counts_only_legacy_modules(tmp_path: Path) -> No
 
     payload = client.get("/api/status").json()
 
-    assert payload["counts"]["modules"] == 8
-    assert payload["adapters"]["total"] == 8
+    assert payload["counts"]["modules"] == payload["adapters"]["total"] == len(PUBLIC_ADAPTER_SPECS)
 
 
 def test_marker_modules_api_includes_optional_module_only_when_installed(
@@ -678,7 +678,7 @@ def test_marker_modules_api_includes_optional_module_only_when_installed(
     client.headers.update({"Authorization": "Bearer test-token"})
     payload = client.get("/api/modules").json()
     modules = {module["id"]: module for module in payload["modules"]}
-    assert len(modules) == 14
+    assert len(modules) == 15
     talk_id = next(spec.module_id for spec in registry.specs if spec.requirement == "optional")
     assert modules[talk_id]["required"] is False
     assert modules[talk_id]["available"] is True

@@ -14,6 +14,7 @@ import pytest
 import uvicorn
 from test_app import device_headers, local_client
 
+from mile201.adapters import PUBLIC_ADAPTER_SPECS
 from mile201.cli import main
 from mile201.gui_dist import DIST_SCHEMA
 
@@ -31,14 +32,14 @@ def test_cli_init_status_and_doctor_json(tmp_path: Path, capsys: pytest.CaptureF
     init_out = json.loads(capsys.readouterr().out)
     assert init_out["ok"] is True
     assert init_out["journal_mode"] == "wal"
-    assert init_out["adapters_probed"] == 8
+    assert init_out["adapters_probed"] == len(PUBLIC_ADAPTER_SPECS)
 
     rc_status = main(["status", "--db", str(db_file), "--json"])
     assert rc_status == 0
     status_out = json.loads(capsys.readouterr().out)
     assert status_out["initialized"] is True
     assert status_out["ok"] is True
-    assert len(status_out["modules"]) == 8
+    assert len(status_out["modules"]) == len(PUBLIC_ADAPTER_SPECS)
 
     rc_doctor = main(["doctor", "--db", str(db_file), "--json"])
     assert rc_doctor == 0

@@ -26,9 +26,11 @@ Für die lokale Geräteverwaltung stehen `mile201 devices pair`, `mile201 device
 - `GET /health` — Öffentliche Prüfung der Erreichbarkeit (Status und Dienstname)
 - `GET /api/status` — Gesamtzustand, Zähler, Adapter-Statistik, aktiver Modus/Backend
 - `GET`, `POST /api/tasks` & `GET`, `PATCH`, `PUT /api/tasks/{id}` — Aufgabenverwaltung mit optionalem `expected_version`-CAS
-- `GET /api/modules` & `POST /api/modules/refresh` — Status der 8 Legacy-Adapter; `mile201 serve --profile marker` prüft die 13 Pflichtkomponenten der Marker-Komposition sowie das optionale Sprachmodul (talk), falls installiert. `composition.all_required_available` fasst die Pflichtmodul-Bereitschaft zusammen.
+- `GET /api/modules` & `POST /api/modules/refresh` — Status des Standardkatalogs mit 9 Adaptern; `mile201 serve --profile marker` prüft die 13 Pflichtkomponenten der Marker-Komposition sowie die optionalen Module für Sprache (talk) und Notizen (llm-note), falls installiert. `composition.all_required_available` fasst die Pflichtmodul-Bereitschaft zusammen.
 - Sitzungen auflisten und anlegen mit `GET /api/chat/sessions` und `POST /api/chat/sessions`.
 - Sitzung und Nachrichten lesen mit `GET /api/chat/sessions/{id}`. Eine Nachricht mit `POST /api/chat/sessions/{id}/messages` hinzufügen.
+- `GET`, `POST /api/notes` — Notizen und Logbuch des angemeldeten Geräts (optionales Modul `llm-note`)
+- `GET`, `POST /api/agent-triggers` & `GET`, `PUT`, `DELETE /api/agent-triggers/{id}` — Zeitpläne verwalten (optionales Modul `201miles-scheduler`). Der Host führt sie nicht aus.
 - `GET /api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin` — Metadaten für `201miles-universal-gui`
 - Control-Endpunkte (`:8081` & `:8000`): `/api/chat`, `/api/history`, `/api/slots`, `/api/backends`, `/api/models`, `/api/mode`, `/api/think`, `/api/fackel`, `/api/permissions`, `/api/talk/config`
 

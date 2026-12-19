@@ -38,7 +38,7 @@
 - **100% public & self-contained** — installs cleanly from public dependencies (`fastapi`, `uvicorn`, `pydantic`) with zero proprietary or private runtime requirements.
 - **Slim SQLite WAL state (`mile201.db`)** — versioned schema across five clear core tables (`tasks`, `sessions`, `messages`, `modules`, `kv_state`).
 - **Real read/write runtime APIs** — serves `:8000` (core REST API + optional static GUI `dist/`) and `:8081` (local control API) out of the box.
-- **Fail-safe modular adapters** — discovers optional public `open201miles` modules (`assistant-core`, `201miles-chat`, `usmc`, `lock-master`, `ticket-master`, `policy-registry`, `201miles-scheduler`, `connectors`) and degrades cleanly when a module is not installed.
+- **Fail-safe modular adapters** — discovers optional public `open201miles` modules (`assistant-core`, `201miles-chat`, `usmc`, `lock-master`, `ticket-master`, `policy-registry`, `201miles-scheduler`, `connectors`) plus `llm-note` and degrades cleanly when a module is not installed.
 - **Composable via recipes** — assembled alongside [`201miles-bundles`](https://github.com/open201miles/201miles-bundles) and [`201miles-adaptive-installer`](https://github.com/open201miles/201miles-adaptive-installer) with SHA-256 verification and exact rollback.
 
 ---
@@ -69,11 +69,12 @@ flowchart TD
         CTRL --> ADP
     end
 
-    subgraph Modules["3. Optional Public open201miles Modules"]
+    subgraph Modules["3. Optional Public Modules"]
         CHAT["201miles-chat & assistant-core\n(Chat Runtime & Notifications)"]:::adapter
         MEM["usmc & policy-registry\n(Curated Memory & Policies)"]:::adapter
         COORD["lock-master & ticket-master\n(Locks & Live Issue Capture)"]:::adapter
-        SCHED["201miles-scheduler & connectors\n(Jobs & Messaging Bridges)"]:::adapter
+        SCHED["201miles-scheduler & connectors\n(Schedules & Messaging Bridges)"]:::adapter
+        NOTE["llm-note\n(Notes & Logbook)"]:::adapter
     end
 
     subgraph Composition["4. Declarative Composition & Standalone Tools"]
@@ -91,6 +92,7 @@ flowchart TD
     ADP -.->|"Optional hook"| MEM
     ADP -.->|"Optional hook"| COORD
     ADP -.->|"Optional hook"| SCHED
+    ADP -.->|"Optional hook"| NOTE
 ```
 
 ---
@@ -201,6 +203,32 @@ Existing API-only clients can use an explicitly enabled
 This mode requires the shared Bearer on reads and writes and starts only
 without a GUI distribution.
 
+## Notes and schedules
+
+Two pages of the shared GUI use optional libraries. Install the tested versions
+in the runtime's Python environment:
+
+```bash
+pip install "git+https://github.com/13upto200/llm-note@641654d378c58c8c492b1da982f4de1901f5159e"
+pip install "git+https://github.com/open201miles/201miles-scheduler@db640590c29d1d702e6235e7febbff6988b1c106"
+```
+
+**Notes** (`/notizen`, `llm-note` 1.0.5): a paired browser can write, search, archive
+and restore notes and logbook entries. Each device has its own SQLite file in
+`mile201.db.notes/` next to the workspace database. Pairing the browser again
+creates a new device with an empty list. Notes of the previous device stay on
+disk and are not shown.
+
+**Schedules** (`/routinen`, `201miles-scheduler` 0.3.7): a paired browser can create,
+edit and delete one-time, daily, interval and cron definitions. They are stored in
+`mile201.scheduler.db`, which the host creates at startup. **The host only manages
+these definitions and does not run them.** `GET /api/scheduler/status` reports
+`execution_enabled: false`. Event triggers, executors other than `noop`, payloads
+and authorities are rejected.
+
+Without a library, or with another version of it, the host still starts and
+`/api/gui/capabilities` lists the page as unavailable with a reason.
+
 ## HTTP & Control APIs
 
 When running `mile201 serve`, the runtime exposes real, database-backed read and write endpoints:
@@ -215,6 +243,11 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `GET`, `POST` | `/api/chat/sessions` | `:8000` | List or create persistent chat sessions |
 | `GET` | `/api/chat/sessions/{id}` | `:8000` | Read a session and its messages |
 | `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Append a session message |
+| `GET`, `POST` | `/api/notes` | `:8000` | List, search or create notes of the paired device |
+| `POST` | `/api/notes/{id}/archive`, `/api/notes/{id}/unarchive` | `:8000` | Archive or restore a note |
+| `GET`, `POST` | `/api/agent-triggers` | `:8000` | List or create schedule definitions (managed, not run) |
+| `GET`, `PUT`, `DELETE` | `/api/agent-triggers/{id}` | `:8000` | Read, edit or delete a definition with `expected_version` CAS |
+| `GET` | `/api/scheduler/status` | `:8000` | Availability of the schedule store and execution state |
 | `GET` | `/api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin` | `:8000` | Runtime capability, branding, and origin metadata |
 | `GET`, `POST` | `/api/slots`, `/api/permissions`, `/api/talk/config` | `:8000`, `:8081` | Runtime slot bindings, capability permissions, and talk settings |
 | `POST`, `GET` | `/api/chat`, `/api/history` | `:8000`, `:8081` | Dispatch chat prompt (`201miles-chat` or local fallback) and fetch history |
@@ -269,7 +302,7 @@ Outside the assistant core, [`13upto200`](https://github.com/13upto200) provides
 
 ## Guarantees
 
-- **Local-First & Zero-Telemetry:** Runtime state lives exclusively in your local `mile201.db`; binds to loopback (`127.0.0.1`) by default.
+- **Local-First & Zero-Telemetry:** Runtime state lives in your local `mile201.db` and the note and schedule files next to it; binds to loopback (`127.0.0.1`) by default.
 - **No Unbounded Legacy Monolith:** Zero dependencies on private runtimes or legacy monolith databases.
 - **Fail-Safe Degradation:** Missing optional ecosystem modules are reported cleanly as `unavailable` in `/api/modules` and `mile201 doctor --json` without breaking core APIs.
 - **Optimistic Concurrency & Path Safety:** Task updates support `expected_version` CAS (`409` on conflict); optional static GUI serving validates resolved paths against traversal.

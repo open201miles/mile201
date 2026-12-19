@@ -42,6 +42,8 @@ from mile201.device_auth import (
 from mile201.device_dashboard import build_device_dashboard_router
 from mile201.gui_chat import GuiChatConfig, build_gui_chat_router, configured_gui_chat
 from mile201.gui_dist import MANIFEST, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
+from mile201.notes import DeviceNotes, build_notes_router
+from mile201.scheduler import SchedulerConfiguration, build_scheduler_router
 
 RUNTIME_VERSION = "0.1.0"
 GUI_CAPABILITIES_SCHEMA = "mile201.gui.capabilities.v1"
@@ -567,6 +569,10 @@ def create_app(
     if device_auth:
         app.include_router(build_device_auth_router(store))
         app.include_router(build_device_dashboard_router())
+        notes = DeviceNotes(store.path, registry)
+        app.include_router(build_notes_router(notes))
+        scheduler = SchedulerConfiguration(store.path, registry)
+        app.include_router(build_scheduler_router(scheduler))
     chat_router, chat_unavailable = build_gui_chat_router(
         store, registry, chat_config, auth_token=token, require_bearer=require_auth, device_auth=device_auth,
     )
@@ -837,6 +843,29 @@ def create_app(
              "missing": [] if chat_unavailable is None else [chat_unavailable]},
             {"id": "settings", "path": "/settings", "status": "configured", "missing": []},
         ]
+        if device_auth:
+            scheduler_reason = scheduler.status()["reason_code"]
+            for page_id, page_path, reason, routes in (
+                ("notes", "/notizen", notes.reason_code, (
+                    ("GET", "/api/notes"), ("POST", "/api/notes"),
+                    ("POST", "/api/notes/{id}/archive"), ("POST", "/api/notes/{id}/unarchive"),
+                )),
+                ("routines", "/routinen", scheduler_reason, (
+                    ("GET", "/api/agent-triggers"), ("POST", "/api/agent-triggers"),
+                    ("GET", "/api/agent-triggers/{id}"), ("PUT", "/api/agent-triggers/{id}"),
+                    ("DELETE", "/api/agent-triggers/{id}"),
+                )),
+            ):
+                pages.append({"id": page_id, "path": page_path,
+                              "status": "configured" if reason is None else "unavailable",
+                              "missing": [] if reason is None else [reason]})
+                endpoints.extend(
+                    {"method": method, "path": path, "kind": "read" if method == "GET" else "write",
+                     "available": reason is None, "auth": auth_mode, "reason_code": reason}
+                    for method, path in routes
+                )
+            endpoints.append({"method": "GET", "path": "/api/scheduler/status", "kind": "read",
+                              "available": True, "auth": auth_mode})
         return {
             "schema": GUI_CAPABILITIES_SCHEMA,
             "schema_version": SCHEMA_VERSION,
