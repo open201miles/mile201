@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added agent profiles: a paired device can set up an agent from a saved role with the local chat model (`/api/system/core-agents`). The host does not start agents yet. The database schema moves to version 5 and only adds a table.
+
 - Added the roles of installed public modules (`/api/agenten/library`) and private, versioned role definitions per paired device (`/api/agent-studio/blueprints`). The database schema moves to version 4 and only adds tables.
 
 - Added role chats: a chat ID can name a saved role version, and the local model then answers with that prompt. New option `--gui-chat-backend`.

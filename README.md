@@ -229,7 +229,7 @@ and authorities are rejected.
 Without a library, or with another version of it, the host still starts and
 `/api/gui/capabilities` lists the page as unavailable with a reason.
 
-## Roles and role chat
+## Roles, role chat and agent profiles
 
 The **Rollen** tab (`/agenten/blueprints?tab=roles`) lists the roles that installed
 public modules declare in their manifest. The host reads them with Git from the exact
@@ -254,8 +254,13 @@ refuses another model or fallback models with a reason. The editor calls the pro
 `ollama`. Start the host with `--gui-chat-backend lmstudio` (or
 `MILE201_GUI_CHAT_BACKEND`) if LM Studio serves the model.
 
-GUI 0.2.45 saves roles but has no button for the role chat yet. The host does not set up
-or start agents from a role. `Als Agent einrichten` therefore reports an error.
+**Agent profiles:** `Als Agent einrichten` records which saved version and which local model an
+agent uses. It accepts only the model of the local GUI chat and the mode `safe`. An edited role
+leaves the agent on its old version until you update it. Deleting the role removes the agent.
+**The host does not start agents yet.** `GET /api/system/core-agents` therefore reports
+`runtime_verified: false`, and the GUI shows the status as unknown.
+
+GUI 0.2.45 has no button for the role chat yet and does not list the profiles on its agents page.
 
 ## HTTP & Control APIs
 
@@ -277,6 +282,8 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `GET`, `PUT`, `DELETE` | `/api/agent-triggers/{id}` | `:8000` | Read, edit or delete a definition with `expected_version` CAS |
 | `GET` | `/api/scheduler/status` | `:8000` | Availability of the schedule store and execution state |
 | `GET` | `/api/agenten/library` | `:8000` | Roles of installed public modules |
+| `GET` | `/api/system/core-agents` | `:8000` | Agent profiles of the paired device (configured, not running) |
+| `POST` | `/api/agent-studio/blueprints/{id}/materialize` | `:8000` | Set up or update an agent from a saved role |
 | `GET`, `POST` | `/api/agent-studio/blueprints` | `:8000` | List or save role definitions of the paired device |
 | `GET`, `DELETE` | `/api/agent-studio/blueprints/{id}` | `:8000` | Read or delete a role definition with `expected_version` CAS |
 | `GET`, `POST` | `/api/agent-studio/blueprints/{id}/revisions` | `:8000` | Read, compare (`/diff`) and restore (`/{version}/restore`) versions |
