@@ -167,9 +167,9 @@ MARKER_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         requirement="required",
         profile="marker",
         module_kind="web_bundle",
-        source_commit="8b2c623aeefad84a45f3a1fb953a81524b8e61e0",
-        version="0.2.44",
-        expected_manifest_sha256="0046a1e43e9aa81c952ec62cb055cea5724bf51d10d9e843053e3a32a99735e7",
+        source_commit="bf29149bf161addf3c7ee4bd0d3b1199e9ece26c",
+        version="0.2.45",
+        expected_manifest_sha256="f920e14bf4451051b40d5abf7ccd2b7de73440fcd8adb818b1c315edbe8bc6cb",
     ),
     AdapterSpec(
         module_id="201miles-chat",

@@ -4,6 +4,8 @@
 
 - A host refuses a database that a newer version has already changed. Before, it opened it and set the schema version back.
 
+- Uses version 0.2.45 of the shared GUI, the first one with the pages for agents and schedules.
+
 - The module list of a `marker` workspace no longer calls the running host itself missing.
 
 - Cron expressions for agents keep the five minutes between appointments too, a schedule whose agent is gone can be paused, and the host no longer works through missed appointments while it stops.
