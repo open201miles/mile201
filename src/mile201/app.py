@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from mile201.adapters import AdapterRegistry
+from mile201.agent_memory import AgentMemory, build_agent_memory_router
 from mile201.agent_profiles import MODEL_MISSING, build_agent_profile_router
 from mile201.agent_runs import AgentRuns, build_agent_run_router
 from mile201.blueprints import BlueprintStore, build_blueprint_router
@@ -618,9 +619,11 @@ def create_app(
         store, chat, auth_token=token, require_bearer=require_auth, device_auth=device_auth, blueprints=blueprints,
     ))
     if blueprints is not None:
-        runs = AgentRuns(store, blueprints, chat)
+        memory = AgentMemory(store.path, registry)
+        runs = AgentRuns(store, blueprints, chat, memory)
         blueprints.runner = runs
         app.include_router(build_agent_run_router(runs))
+        app.include_router(build_agent_memory_router(blueprints, memory))
 
     # ---- Tasks API ----------------------------------------------------
     @app.get("/api/tasks")
@@ -943,6 +946,15 @@ def create_app(
                     ("POST", "/api/agent-studio/blueprints/{id}/start", "action"),
                     ("GET", "/api/agent-studio/blueprints/{id}/runs/{run}", "read"),
                     ("POST", "/api/agent-studio/blueprints/{id}/runs/{run}/stop", "action"),
+                )
+            )
+            endpoints.extend(
+                {"method": method, "path": path, "kind": kind, "available": memory.reason is None, "auth": auth_mode,
+                 "reason_code": memory.reason}
+                for method, path, kind in (
+                    ("GET", "/api/agents/{id}/memory", "read"),
+                    ("POST", "/api/agents/{id}/memory", "write"),
+                    ("DELETE", "/api/agents/{id}/memory/{entry}", "write"),
                 )
             )
         return {

@@ -18,6 +18,7 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Path, Request
 from starlette.concurrency import run_in_threadpool
 
+from mile201.agent_memory import AgentMemory
 from mile201.agent_profiles import _configuration_version
 from mile201.blueprints import BlueprintStore, DeviceID, PathID, _body, _expected
 from mile201.db import TASK_DESCRIPTION_LIMIT, Mile201DB, TaskConflictError, _utc_now
@@ -50,8 +51,8 @@ def _append(description: str, header: str, body: str) -> tuple[str, bool]:
 
 
 class AgentRuns:
-    def __init__(self, db: Mile201DB, store: BlueprintStore, chat: ChatProvider) -> None:
-        self.db, self.store, self.chat = db, store, chat
+    def __init__(self, db: Mile201DB, store: BlueprintStore, chat: ChatProvider, memory: AgentMemory) -> None:
+        self.db, self.store, self.chat, self.memory = db, store, chat, memory
         self.instance = uuid.uuid4().hex
         self._host: sqlite3.Connection | None = None
         self._closed = threading.Event()
@@ -179,7 +180,7 @@ class AgentRuns:
             name = snapshot["title"]
             task = self.db.get_task(run["task_id"])
             prompt = f"{task['title']}\n\n{task['description']}".strip()
-            persona = snapshot["persona_prompt"]
+            persona = snapshot["persona_prompt"] + self.memory.prompt(run["blueprint_id"])
             runtime = active.module.ChatRuntime  # The task text is never cut to fit: too long is a reason to block.
             if len(prompt) > getattr(runtime, "MAX_MESSAGE_CHARS", 16_000) or len(persona) + len(prompt) + 2_000 > runtime.MAX_CONTEXT_CHARS:
                 code, text = "agent_run_task_too_long", "Die Aufgabe ist für das Modell zu lang. Kürze den Text oder teile die Aufgabe."
