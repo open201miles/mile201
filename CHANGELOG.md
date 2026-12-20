@@ -2,7 +2,13 @@
 
 ## Unreleased
 
-- Added a chat model choice without a restart (`/api/chat-provider`): a paired device picks a model that Ollama or LM Studio offers on this computer. A model named in the start command still takes priority.
+- Added a chat model choice without a restart (`/api/chat-provider`): a paired device picks a model that Ollama or LM Studio offers on this computer. A model named in the start command still takes priority. Chats, roles and agents go on with the new model.
+
+- A paired device can write a role of its own, without a module behind it.
+
+- The agent list names the current or last run and the next task of each agent, and a run can be stopped. `GET /api/slots` no longer reports every agent as disabled.
+
+- Asking a local model no longer loads TLS certificates each time, and a provider that is not running is noticed after half a second.
 
 - Agent runs are more robust: a second host on the same workspace no longer interrupts a run of the first, the model gets the full five minutes, a busy database delays the result instead of blocking all further runs, a run uses the role version checked at its start, and a role titled like another agent's ID does not receive that agent's tasks. The host holds `mile201.db.host.lock` next to the database while it runs.
 

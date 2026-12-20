@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sqlite3
+import ssl
 from contextlib import closing
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
@@ -31,6 +32,9 @@ DEFAULT_URLS = {"ollama": "http://127.0.0.1:11434/v1", "lmstudio": "http://127.0
 BACKENDS = tuple(DEFAULT_URLS)
 PROVIDER_SCHEMA = "mile201.chat-provider.v1"
 SAVED_PROVIDER = "gui_chat_provider"
+# Loopback is plain HTTP. An empty context saves httpx from loading all certificates on every request (about 1 s).
+NO_TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+CONNECT_SECONDS = 0.5  # Windows tries a closed port for 2 s before it gives up.
 
 
 class GuiChatConfigError(ValueError):
@@ -79,7 +83,8 @@ async def _loopback_json(
     import httpx
 
     try:
-        async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=timeout) as client:
+        limits = httpx.Timeout(timeout, connect=CONNECT_SECONDS)
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=limits, verify=NO_TLS) as client:
             options = {"json": payload} if payload is not None else {}
             response = await client.request(method, f"{base_url}/{path}", **options)
             response.raise_for_status()
@@ -266,12 +271,13 @@ def build_chat_provider_router(chat: ChatProvider) -> APIRouter:
 
 
 def model_reason(execution: dict[str, Any], persona: str, config: GuiChatConfig | None, chat_module: Any) -> str | None:
-    """Why a role or agent cannot use the configured local model, or None when it can."""
+    """Why a role or agent cannot use the host's local model, or None when it can.
+
+    The host has one model. A role saved with an earlier one goes on with the model chosen now.
+    """
     if config is None:
         return None
-    if not execution.get("model"):
-        return "blueprint_local_model_not_selected"
-    if execution.get("backend") != config.backend or execution["model"] != config.model:
+    if execution.get("backend") not in (None, "", *BACKENDS):
         return "blueprint_local_model_not_configured"
     if execution.get("model_fallbacks"):
         return "blueprint_local_fallbacks_not_supported"
@@ -302,11 +308,11 @@ def build_gui_chat_router(
 ) -> APIRouter:
     token = (auth_token or "").strip()
 
-    def binding_for(request: Request, role: dict[str, Any] | None, config: GuiChatConfig | None) -> str:
-        identity = request_device_id(request) if device_auth else token
-        values = [identity, config.base_url, config.model, SLOT] if config else []
-        if role is not None and config is not None:
-            values[3:] = [config.backend, role["blueprint_id"], role["version"], role["snapshot_sha256"]]
+    def binding_for(config: GuiChatConfig) -> str:
+        """Whose chat a stored turn is. A paired device and a role version are part of the stored chat ID already."""
+        # ponytail: an old chat goes on with the model chosen now, because every provider is on this computer.
+        # A provider elsewhere must ask before it gets the earlier turns.
+        values = ["device"] if device_auth else [token, config.base_url, config.model, SLOT]
         return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
 
     def resolve_role(request: Request, slot: str, *, include_deleted: bool = False) -> dict[str, Any] | None:
@@ -346,7 +352,7 @@ def build_gui_chat_router(
             turns = db.read_gui_chat_turns(chat_id, limit=HISTORY_TURNS)
         except sqlite3.Error as exc:
             raise HTTPException(503, "gui_chat_store_unavailable") from exc
-        if turns and turns[-1]["binding"] != binding:
+        if not device_auth and turns and turns[-1]["binding"] != binding:
             raise HTTPException(409, "gui_chat_binding_changed")
         return turns
 
@@ -375,8 +381,7 @@ def build_gui_chat_router(
         device = request_device_id(request)
         if not device_auth or not device:
             raise HTTPException(403, "gui_chat_device_required")
-        config = chat_provider.active.config
-        if config is None:
+        if chat_provider.active.config is None:
             raise HTTPException(503, "gui_chat_provider_not_configured")
         params = request.query_params
         if (
@@ -385,18 +390,18 @@ def build_gui_chat_router(
         ):
             raise HTTPException(422, "gui_chat_invalid_history_parameters")
         # A deleted role keeps its transcripts readable, like its revisions.
-        role = resolve_role(request, _chat_slot(chat_id) if chat_id else slot_id, include_deleted=True)
-        binding = binding_for(request, role, config)
+        resolve_role(request, _chat_slot(chat_id) if chat_id else slot_id, include_deleted=True)
         try:
             if chat_id is None:
-                rows = db.list_gui_chats(prefix=f"device:{device}:", binding=binding, limit=limit + 1, offset=offset)
+                rows = db.list_gui_chats(prefix=f"device:{device}:", slot=slot_id, general="gui-web" if slot_id == SLOT else "",
+                                         limit=limit + 1, offset=offset)
                 sessions = [
                     {"chat_id": row["public_id"], "title": " ".join(row["title"].split()),
                      "turn_count": row["turn_count"], "updated_at": None}
                     for row in rows[:limit]
                 ]
                 return {"ok": True, "sessions": sessions, "has_more": len(rows) > limit}
-            rows = db.gui_chat_page(device_session_id(request, chat_id), binding=binding, limit=limit + 1, offset=offset)
+            rows = db.gui_chat_page(device_session_id(request, chat_id), limit=limit + 1, offset=offset)
         except sqlite3.Error as exc:
             raise HTTPException(503, "gui_chat_store_unavailable") from exc
         if rows is None:
@@ -418,8 +423,7 @@ def build_gui_chat_router(
         active = chat_provider.active
         reason = active.unavailable or role_model_reason(role, active)
         if reason is None:
-            binding = binding_for(request, role, active.config)
-            await run_in_threadpool(read_history, device_session_id(request, chat_id), binding)
+            await run_in_threadpool(read_history, device_session_id(request, chat_id), binding_for(active.config))
             if not await active.provider.probe():
                 reason = "gui_chat_model_unavailable"
         return {
@@ -445,7 +449,7 @@ def build_gui_chat_router(
             raise HTTPException(409, reason)
 
         stored_id = device_session_id(request, body.chat_id)
-        binding = binding_for(request, role, active.config)
+        binding = binding_for(active.config)
         turns = await run_in_threadpool(read_history, stored_id, binding)
         history = [
             {"role": speaker, "content": turn[column]}

@@ -97,15 +97,14 @@ class AgentRuns:
                 if self._closed.wait(1):
                     return
 
-    def reason(self, snapshot: dict, profile) -> str | None:
+    def reason(self, snapshot: dict) -> str | None:
         """Why this agent cannot run on this host, or None."""
         active = self.chat.active
         if active.unavailable:
             return active.unavailable
         if snapshot["persona_role"] not in ROLES:
             return "agent_run_role_not_permitted"
-        execution = {"backend": profile["backend"], "model": profile["model"]}
-        return model_reason(execution, snapshot["persona_prompt"], active.config, active.module)
+        return model_reason({}, snapshot["persona_prompt"], active.config, active.module)
 
     # -- start ---------------------------------------------------------------------------------------------
     def start(self, device: str, blueprint_id: int, payload: dict) -> dict:

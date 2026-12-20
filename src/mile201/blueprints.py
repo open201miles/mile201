@@ -194,6 +194,7 @@ class BlueprintStore:
             """SELECT p.* FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
                WHERE b.device_id=? AND b.deleted=0 ORDER BY p.blueprint_id""", (device,),
         ).fetchall()
+        config = self.runner.chat.active.config if self.runner else None  # The host's model, whatever it was at setup.
         runs = {row["blueprint_id"]: dict(row) for row in conn.execute(
             """SELECT r.blueprint_id, r.generation, r.state, r.error_code, r.started_at, r.finished_at, r.task_id,
                       t.title AS task_title, t.status AS task_status
@@ -202,11 +203,12 @@ class BlueprintStore:
         agents = []
         for row in rows:
             snapshot = self.revision(conn, row["blueprint_id"], row["blueprint_version"])["snapshot"]
-            reason = self.runner.reason(snapshot, row) if self.runner else RUNTIME_UNAVAILABLE
+            reason = self.runner.reason(snapshot) if self.runner else RUNTIME_UNAVAILABLE
             last = runs.get(row["blueprint_id"])
             running = last is not None and last["state"] == "running"
             agents.append({
-                **dict(row), "id": f"system-blueprint-{row['blueprint_id']}", "name": snapshot["title"],
+                **dict(row), **({"backend": config.backend, "model": config.model} if config else {}),
+                "id": f"system-blueprint-{row['blueprint_id']}", "name": snapshot["title"],
                 "description": snapshot["description"], "persona_role": snapshot["persona_role"],
                 "chat_slot_id": chat_slot_id(snapshot), "model_fallbacks": [], "mode": "safe",
                 "status": "running" if running else "ready" if reason is None else "configured",

@@ -1,5 +1,7 @@
 import pytest
+from test_agent_profiles import _setup
 from test_app import device_headers, local_client
+from test_blueprints import BLUEPRINTS, _payload
 from test_gui_chat import CHAT, CHAT_ID, READY, local_provider
 
 import mile201.gui_chat as gui_chat
@@ -55,6 +57,36 @@ def test_a_model_chosen_in_the_gui_works_at_once_and_after_a_restart(tmp_path, o
         assert client.delete(PROVIDER, headers=auth).json()["selected"] is None
         assert client.post(CHAT, headers=auth, json={"chat_id": CHAT_ID, "prompt": "gone"}).status_code == 503
         assert client.get("/api/system/core-agents", headers=auth).json()["runtime_verified"] is False
+
+
+def test_chats_roles_and_agents_go_on_after_another_model_is_chosen(tmp_path, ollama, monkeypatch):
+    pytest.importorskip("miles201_chat")
+    _, calls = ollama
+    offered = ["test-model", "new-model"]
+
+    async def models(_url):
+        return offered
+
+    monkeypatch.setattr(gui_chat, "list_models", models)
+    with local_client(create_app(workspace=tmp_path)) as client:
+        auth = device_headers(client)
+        client.put(PROVIDER, headers=auth, json=CHOICE)
+        role = _payload(name="helfer", title="Helfer", persona_role="task_worker", module_role_origin=None,
+                        contractus={"execution": {"backend": "ollama", "model": "test-model"}})
+        agent = client.post(BLUEPRINTS, headers=auth, json=role).json()["id"]
+        assert _setup(client, auth, agent).status_code == 200
+        chats = (CHAT_ID, f"slot:module-role-{agent}-v1:" + "e" * 32)
+        for chat_id in chats:
+            assert client.post(CHAT, headers=auth, json={"chat_id": chat_id, "prompt": "first"}).status_code == 200
+
+        assert client.put(PROVIDER, headers=auth, json={**CHOICE, "model": "new-model"}).json()["available"] is True
+        for chat_id in chats:
+            assert client.get(READY, params={"chat_id": chat_id}, headers=auth).json()["ok"] is True
+            assert client.post(CHAT, headers=auth, json={"chat_id": chat_id, "prompt": "second"}).status_code == 200
+            assert calls[-1][2]["model"] == "new-model"
+            assert [message["content"] for message in calls[-1][2]["messages"]][-3:] == ["first", "model reply to first", "second"]
+        listed, = client.get("/api/system/core-agents", headers=auth).json()["agents"]
+        assert (listed["model"], listed["runtime_verified"], listed["profile_version"]) == ("new-model", True, 1)
 
 
 def test_only_a_model_the_local_provider_offers_can_be_chosen(tmp_path, ollama):

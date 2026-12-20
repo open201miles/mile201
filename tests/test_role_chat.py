@@ -87,13 +87,11 @@ def test_role_chat_keeps_version_device_and_general_chat_apart(tmp_path):
             assert [turn["prompt"] for turn in turns] == ["Role dialogue", "After restart"]
 
 
-def test_role_chat_refuses_other_models_before_contacting_the_provider(tmp_path):
+def test_role_chat_refuses_other_providers_before_contacting_the_model(tmp_path):
     pytest.importorskip("miles201_chat")
     _, commit = _module(tmp_path)
     cases = (
-        ({"model": ""}, "blueprint_local_model_not_selected"),
-        ({"backend": "lmstudio"}, "blueprint_local_model_not_configured"),
-        ({"model": "other-model"}, "blueprint_local_model_not_configured"),
+        ({"backend": "openai"}, "blueprint_local_model_not_configured"),
         ({"model_fallbacks": [{"backend": "openai", "model": "remote"}]}, "blueprint_local_fallbacks_not_supported"),
         ({"persona": "x" * 24_000}, "blueprint_role_prompt_exceeds_chat_context"),
     )
