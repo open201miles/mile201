@@ -27,6 +27,7 @@ MODULE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
 ROLE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 SHA = re.compile(r"[0-9a-f]{40}")
 MAX_PROMPT_BYTES = 64 * 1024
+ROLE_FIELDS = {"id", "module_id", "role_id", "source_revision", "label", "prompt_text", "draft_available"}
 
 
 class RoleUnavailable(ValueError):
@@ -66,7 +67,7 @@ def _declared_pins(pins: tuple[str, ...]) -> dict[str, str]:
     for spec in pins:
         module_id, _, commit = spec.partition("=")
         if not MODULE_ID.fullmatch(module_id) or not SHA.fullmatch(commit) or module_id in result:
-            raise RoleUnavailable("role_binding_invalid")
+            raise RoleUnavailable(f"role_binding_invalid: {module_id[:80]!r} (one lowercase module ID and its full commit)")
         result[module_id] = commit
     return result
 
@@ -312,6 +313,9 @@ def export_roles(library: RoleLibrary, output: Path) -> str:
     if library.reason or library.unavailable or not library.roles:
         failed = ", ".join(f"{module_id}: {reason}" for module_id, reason in library.unavailable.items())
         raise RoleUnavailable(failed or library.reason or "role_library_empty")
+    empty = ", ".join(role["id"] for role in library.roles if not role["draft_available"])
+    if empty:
+        raise RoleUnavailable(f"role_prompt_unreadable: {empty}")
     document = {"schema": ROLE_FILE_SCHEMA, "roles": library.roles}
     raw = (json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
     output.write_bytes(raw)
@@ -326,10 +330,17 @@ def read_role_file(path: Path | str, sha256: str) -> list[dict]:
         raise RoleUnavailable("role_file_unreadable") from exc
     if hashlib.sha256(raw).hexdigest() != sha256.strip().lower():
         raise RoleUnavailable("role_file_hash_mismatch")
-    document = _object_mapping(json.loads(raw))
-    if document.get("schema") != ROLE_FILE_SCHEMA or not document.get("roles"):
+    try:
+        document = _object_mapping(json.loads(raw))
+    except (ValueError, RecursionError) as exc:
+        raise RoleUnavailable("role_file_invalid") from exc
+    roles = document.get("roles")
+    if (
+        document.get("schema") != ROLE_FILE_SCHEMA or not isinstance(roles, list) or not roles
+        or not all(isinstance(role, dict) and ROLE_FIELDS <= role.keys() for role in roles)
+    ):
         raise RoleUnavailable("role_file_invalid")
-    return document["roles"]
+    return roles
 
 
 def build_role_router(library: RoleLibrary) -> APIRouter:
