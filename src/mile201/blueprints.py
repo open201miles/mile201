@@ -122,7 +122,9 @@ def _definition(payload: dict) -> dict:
     return definition
 
 
-def _bound_source(library: RoleLibrary, payload: dict) -> dict:
+def _role_source(library: RoleLibrary, payload: dict) -> dict:
+    if payload.get("module_role_origin") is None:  # The user wrote this role. It may do no more than a module role.
+        return {"module_role_origin": None, "verified_module_role_source": None}
     role = library.resolve(payload)
     source = {
         "source_revision": role["source_revision"], "repository": role["repository"],
@@ -192,21 +194,32 @@ class BlueprintStore:
             """SELECT p.* FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
                WHERE b.device_id=? AND b.deleted=0 ORDER BY p.blueprint_id""", (device,),
         ).fetchall()
-        active = {row[0] for row in conn.execute("SELECT blueprint_id FROM device_agent_runs WHERE state='running'")}
+        config = self.runner.chat.active.config if self.runner else None  # The host's model, whatever it was at setup.
+        runs = {row["blueprint_id"]: dict(row) for row in conn.execute(
+            """SELECT r.blueprint_id, r.generation, r.state, r.error_code, r.started_at, r.finished_at, r.task_id,
+                      t.title AS task_title, t.status AS task_status
+               FROM device_agent_runs r LEFT JOIN tasks t ON t.id=r.task_id
+               ORDER BY r.started_at, r.rowid""")}  # The last run of each agent wins.
         agents = []
         for row in rows:
             snapshot = self.revision(conn, row["blueprint_id"], row["blueprint_version"])["snapshot"]
-            reason = self.runner.reason(snapshot, row) if self.runner else RUNTIME_UNAVAILABLE
-            running = row["blueprint_id"] in active
+            reason = self.runner.reason(snapshot) if self.runner else RUNTIME_UNAVAILABLE
+            last = runs.get(row["blueprint_id"])
+            running = last is not None and last["state"] == "running"
             agents.append({
-                **dict(row), "id": f"system-blueprint-{row['blueprint_id']}", "name": snapshot["title"],
+                **dict(row), **({"backend": config.backend, "model": config.model} if config else {}),
+                "id": f"system-blueprint-{row['blueprint_id']}", "name": snapshot["title"],
                 "description": snapshot["description"], "persona_role": snapshot["persona_role"],
                 "chat_slot_id": chat_slot_id(snapshot), "model_fallbacks": [], "mode": "safe",
                 "status": "running" if running else "ready" if reason is None else "configured",
                 "enabled": reason is None, "running": running if reason is None else None,
                 "living": reason is None and not running or None, "deletable": not running,
-                "runtime_verified": reason is None, "runtime_reason_code": reason,
+                "runtime_verified": reason is None, "runtime_reason_code": reason, "last_run": last,
             })
+        waiting = self.runner.next_tasks(conn, agents) if self.runner else {}
+        for agent in agents:
+            task = waiting.get(agent["blueprint_id"])
+            agent["next_task"] = {"id": task["id"], "title": task["title"]} if task else None
         return agents
 
     def slots(self, device: str) -> dict[str, dict]:
@@ -236,7 +249,7 @@ class BlueprintStore:
 
     def source_for_creation(self, conn, device: str, payload: dict) -> dict:
         if "derived_from" not in payload:
-            return _bound_source(self.library, payload)
+            return _role_source(self.library, payload)
         lineage = payload["derived_from"]
         if (
             not isinstance(lineage, dict) or type(lineage.get("blueprint_id")) is not int
@@ -293,7 +306,7 @@ class BlueprintStore:
                     else:
                         self.source_for_creation(conn, device, draft)
                 return text
-        self.library.resolve(draft)
+        _role_source(self.library, draft)
         return text
 
     def restore(self, device: str, blueprint_id: int, version: int, expected: int) -> dict:

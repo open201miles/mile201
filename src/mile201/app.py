@@ -7,6 +7,7 @@ import mimetypes
 import os
 import sqlite3
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -367,7 +368,8 @@ def build_control_router(
         slots = dict(db.get_kv("runtime.slots", {}))
         device = request_device_id(request)
         if device:
-            slots.update(BlueprintStore(db).slots(device))
+            # The store of the main app knows whether an agent can run; the separate control app does not.
+            slots.update((getattr(request.app.state, "blueprints", None) or BlueprintStore(db)).slots(device))
         return {"ok": True, "slots": slots}
 
     @router.post("/api/slots", dependencies=[Depends(require_auth)])
@@ -569,7 +571,17 @@ def create_app(
 
     require_auth = _make_auth_dependency(token)
 
-    app = FastAPI(title=title, version=RUNTIME_VERSION)
+    runs = None
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if runs:
+            runs.open()
+        yield
+        if runs:
+            runs.close()
+
+    app = FastAPI(title=title, version=RUNTIME_VERSION, lifespan=lifespan)
     _configure_common_middleware(
         app, device_db=store if device_auth else None,
         legacy_gate=None if device_auth else require_auth,
@@ -598,7 +610,7 @@ def create_app(
         installed = store.path.parent.parent if store.path.parent.name == "state" else None
         roles = RoleLibrary(workspace or installed, role_module_pins, exported_roles)
         app.include_router(build_role_router(roles))
-        blueprints = BlueprintStore(store, roles)
+        app.state.blueprints = blueprints = BlueprintStore(store, roles)
         app.include_router(build_blueprint_router(blueprints))
         app.include_router(build_agent_profile_router(blueprints, chat))
         app.include_router(build_chat_provider_router(chat))
@@ -930,6 +942,7 @@ def create_app(
                 for method, path, kind in (
                     ("POST", "/api/agent-studio/blueprints/{id}/start", "action"),
                     ("GET", "/api/agent-studio/blueprints/{id}/runs/{run}", "read"),
+                    ("POST", "/api/agent-studio/blueprints/{id}/runs/{run}/stop", "action"),
                 )
             )
         return {

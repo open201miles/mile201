@@ -181,7 +181,7 @@ device then chooses the model without a restart:
   (`127.0.0.1:1234`) offer on this computer, and the current choice.
 - `PUT /api/chat-provider` with `{"backend": "ollama", "model": "<name>"}` saves the choice
   in the workspace. The provider must offer this model at that moment. Chat, roles and agents
-  use it at once. The route does not accept addresses.
+  use it at once, also in existing conversations. The route does not accept addresses.
 - `DELETE /api/chat-provider` removes the choice.
 
 The choice applies to the whole host, not to one device. For another port, name the model in
@@ -197,8 +197,7 @@ address. The GUI sends to `POST /api/chat-control/chat` and checks
 `GET /api/chat-control/readiness`. The shared GUI forwards the paired browser's
 credential via its `device-fetch.js` helper. Completed turns are stored by
 device and conversation ID in the workspace database. Re-pairing the browser
-creates a new device identity. Changing the provider address or model requires
-a new chat.
+creates a new device identity. A conversation goes on when you choose another model.
 
 A paired browser can use `GET /api/chat-control/history` to list its conversations.
 Pass `chat_id` for the completed turns in a single conversation. Both views accept
@@ -260,21 +259,24 @@ mile201 export-roles --workspace /path/to/workspace --output roles.json
 mile201 serve --role-library roles.json --role-library-sha256 SHA256
 ```
 
-**Als Entwurf verwenden** opens a role in the editor. Saving creates a private,
+**Als Entwurf verwenden** opens a role in the editor. You can also write a role of your own,
+without any module. Saving creates a private,
 versioned definition for the paired device. Earlier versions can be compared and
 restored as a new version. Changes need the current version number, otherwise the
 host answers `409`. Deleting a definition frees its name and keeps its versions readable.
 
-**Role chat:** select the model of the local GUI chat in the editor and save. The
-definition then has a `chat_slot_id`. Requests to `/api/chat-control/*` with the chat ID
+**Role chat:** every saved
+definition has a `chat_slot_id`. Requests to `/api/chat-control/*` with the chat ID
 `slot:<chat_slot_id>:<32 hex digits>` use the prompt of exactly this saved version.
 `GET /api/chat-control/history?slot_id=<chat_slot_id>` lists its conversations. The host
-refuses another model or fallback models with a reason. The editor calls the provider
-`ollama`. If LM Studio serves a model named in the start command, add
+always answers with its own chat model, whatever model the role was saved with. It refuses other
+providers and fallback models with a reason. The editor calls the provider `ollama`. If LM Studio
+serves a model named in the start command, add
 `--gui-chat-backend lmstudio` (or `MILE201_GUI_CHAT_BACKEND`).
 
-**Agent profiles:** `Als Agent einrichten` records which saved version and which local model an
-agent uses. It accepts only the model of the local GUI chat and the mode `safe`. An edited role
+**Agent profiles:** `Als Agent einrichten` records which saved version an
+agent uses. It accepts only the model of the local GUI chat and the mode `safe`. If you choose another
+chat model later, the agent uses that one. An edited role
 leaves the agent on its old version until you update it. Deleting the role removes the agent.
 
 **Agent runs:** An agent works on one task at a time with the local chat model, without any tools.
@@ -297,7 +299,11 @@ it, the agent never sets `done`. Unassigned tasks and tasks assigned to someone 
   never cut. A result that does not fit the 20,000 characters of a task description is cut with a note,
   or left out if there is no room, and stays complete in the run.
 - A host that dies mid-run marks the run `interrupted` on its next start and opens the task again.
-  Stopping the host does not wait for the model. There is no abort and no retry.
+  Stopping the host does not wait for the model. There is no retry.
+- `POST /api/agent-studio/blueprints/{id}/runs/{generation}/stop` ends a run at once and opens its task
+  again. The model may go on for a while, its late answer is dropped.
+- `GET /api/system/core-agents` names for each agent its current or last run (`last_run`, with the task)
+  and the task a start would take (`next_task`).
 - A role with a running agent cannot be deleted (`409 agent_run_active`). While no run is active the
   agent reports `deletable: true`. `POST /api/slots` refuses agent IDs (`422`).
 
@@ -327,6 +333,7 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `GET` | `/api/system/core-agents` | `:8000` | Agent profiles of the paired device, with `runtime_verified`, `running` and `deletable` |
 | `POST` | `/api/agent-studio/blueprints/{id}/start` | `:8000` | Run the agent on the next task assigned to it |
 | `GET` | `/api/agent-studio/blueprints/{id}/runs/{generation}` | `:8000` | Read one run and its result |
+| `POST` | `/api/agent-studio/blueprints/{id}/runs/{generation}/stop` | `:8000` | End a run and open its task again |
 | `POST` | `/api/agent-studio/blueprints/{id}/materialize` | `:8000` | Set up or update an agent from a saved role |
 | `GET`, `POST` | `/api/agent-studio/blueprints` | `:8000` | List or save role definitions of the paired device |
 | `GET`, `DELETE` | `/api/agent-studio/blueprints/{id}` | `:8000` | Read or delete a role definition with `expected_version` CAS |

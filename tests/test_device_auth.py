@@ -187,11 +187,8 @@ def test_explicit_legacy_mode_requires_token_and_rejects_gui(tmp_path, monkeypat
 HISTORY = "/api/chat-control/history"
 
 
-def test_gui_history_is_paged_and_bound_to_device_and_provider(tmp_path):
+def test_gui_history_is_paged_bound_to_the_device_and_survives_another_model(tmp_path):
     """Use the host's authenticated store, independent of optional model packages."""
-    import hashlib
-    import json
-
     from mile201.gui_chat import GuiChatConfig
 
     config = GuiChatConfig("http://127.0.0.1:1234/v1", "fixture")
@@ -208,15 +205,13 @@ def test_gui_history_is_paged_and_bound_to_device_and_provider(tmp_path):
         assert endpoint["method"] == "GET"
         device = client.get("/api/device-auth/me", headers=auth).json()["id"]
         prefix = f"device:{device}:"
-        values = [device, config.base_url, config.model, "buddha_chat"]
-        binding = hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+        binding = "stored-by-an-earlier-version"
         db = app.state.db
         assert db.save_gui_chat_turn(prefix + older, 1, binding, "Earlier", "Older answer")
         for seq in range(1, 5):
             assert db.save_gui_chat_turn(prefix + CHAT_ID, seq, binding, f"Question {seq}", f"Answer {seq}")
         assert db.save_gui_chat_turn(CHAT_ID, 1, binding, "Separate namespace", "Legacy reply")
-        assert db.save_gui_chat_turn(prefix + "gui-web", 1, "wrong-binding", "Foreign prompt", "Other")
-        assert db.save_gui_chat_turn(prefix + "gui-web", 2, binding, "Different binding", "Same id")
+        assert db.save_gui_chat_turn(prefix + "slot:module-role-1-v1:" + "c" * 32, 1, binding, "Role", "Not general")
         index = client.get(HISTORY, headers=auth, params={"limit": 1})
         assert index.status_code == 200 and index.headers["cache-control"] == "no-store"
         assert index.json() == {"ok": True, "sessions": [
@@ -236,16 +231,17 @@ def test_gui_history_is_paged_and_bound_to_device_and_provider(tmp_path):
         assert client.get(HISTORY, headers=other).json()["sessions"] == []
         assert client.get(HISTORY, headers=other, params={"chat_id": CHAT_ID}).status_code == 404
         assert client.get(HISTORY, headers=auth, params={"chat_id": "gui-web"}).status_code == 404
+        assert db.save_gui_chat_turn(prefix + "gui-web", 1, "first-model", "Before", "One")
+        assert db.save_gui_chat_turn(prefix + "gui-web", 2, "second-model", "After", "Two")
         for query in ("limit=0", "limit=51", "offset=-1", "limit=2&limit=1", "device_id=other",
                       "chat_id=agent:42:chat", f"chat_id={prefix}{CHAT_ID}", "chat_id=bad"):
             assert client.get(f"{HISTORY}?{query}", headers=auth).status_code == 422
 
     changed = GuiChatConfig(config.base_url, "another-model")
     with local_client(create_app(workspace=tmp_path, gui_chat_config=changed)) as client:
-        assert client.get(HISTORY, headers=auth).json()["sessions"] == []
-        assert client.get(HISTORY, headers=auth, params={"chat_id": CHAT_ID}).status_code == 404
-    with local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as client:
-        assert len(client.get(HISTORY, headers=auth).json()["sessions"]) == 2
+        sessions = client.get(HISTORY, headers=auth).json()["sessions"]
+        assert [(item["chat_id"], item["turn_count"]) for item in sessions] == [("gui-web", 2), (CHAT_ID, 4), (older, 1)]
+        assert len(client.get(HISTORY, headers=auth, params={"chat_id": CHAT_ID}).json()["turns"]) == 4
         assert client.post("/api/device-auth/logout", headers=auth).status_code == 204
         assert client.get(HISTORY, headers=auth).status_code == 401
 

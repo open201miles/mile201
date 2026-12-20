@@ -185,7 +185,7 @@ Danach wählt ein angemeldetes Gerät das Modell ohne Neustart:
   (`127.0.0.1:1234`) auf diesem Rechner anbieten, und die aktuelle Auswahl.
 - `PUT /api/chat-provider` mit `{"backend": "ollama", "model": "<Name>"}` speichert die Auswahl
   im Workspace. Der Anbieter muss das Modell in diesem Moment anbieten. Chat, Rollen und Agenten
-  verwenden es sofort. Adressen nimmt die Route nicht an.
+  verwenden es sofort, auch in vorhandenen Gesprächen. Adressen nimmt die Route nicht an.
 - `DELETE /api/chat-provider` entfernt die Auswahl.
 
 Die Auswahl gilt für den ganzen Host, nicht für ein einzelnes Gerät. Für einen anderen Port
@@ -202,8 +202,8 @@ Verfügbarkeit über `GET /api/chat-control/readiness`. Beide Routen verlangen
 die Gerätekennung. Die gemeinsame GUI leitet die Kennung des angemeldeten
 Browsers über `device-fetch.js` weiter. Erfolgreiche Gesprächsbeiträge werden
 pro Gerät und Gesprächs-ID in der Workspace-Datenbank gespeichert. Eine erneute
-Geräteanmeldung erzeugt eine eigenständige Gerätekennung. Bei einem Wechsel von
-Anbieteradresse oder Modell ist ein neuer Chat erforderlich. Die Gesprächsliste lässt
+Geräteanmeldung erzeugt eine eigenständige Gerätekennung. Wählst du ein anderes
+Modell, gehen vorhandene Gespräche damit weiter. Die Gesprächsliste lässt
 sich unter `GET /api/chat-control/history` abrufen. Mit `chat_id` liefert dieselbe Route
 die abgeschlossenen Beiträge eines Gesprächs. Beide Ansichten unterstützen `limit`
 (1 bis 50, Standardwert 30) und `offset`. Das Feld `has_more` zeigt weitere Seiten an.
@@ -265,23 +265,24 @@ mile201 export-roles --workspace /pfad/zum/workspace --output rollen.json
 mile201 serve --role-library rollen.json --role-library-sha256 SHA256
 ```
 
-**Als Entwurf verwenden** öffnet eine Rolle im Editor. Beim Speichern entsteht eine private,
+**Als Entwurf verwenden** öffnet eine Rolle im Editor. Du kannst auch ohne Modul eine eigene
+Rolle schreiben. Beim Speichern entsteht eine private,
 versionierte Vorlage für das angemeldete Gerät. Frühere Versionen lassen sich vergleichen
 und als neue Version wiederherstellen. Änderungen brauchen die aktuelle Versionsnummer,
 sonst antwortet der Host mit `409`. Löschen gibt den Namen frei, die Versionen bleiben lesbar.
 
-**Rollenchat:** Wähle im Editor das Modell des lokalen GUI-Chats und speichere. Die Vorlage
-hat dann eine `chat_slot_id`. Anfragen an `/api/chat-control/*` mit der Chat-ID
+**Rollenchat:** Jede gespeicherte Vorlage hat eine `chat_slot_id`. Anfragen an `/api/chat-control/*` mit der Chat-ID
 `slot:<chat_slot_id>:<32 Hex-Ziffern>` verwenden den Prompt genau dieser gespeicherten
 Version. `GET /api/chat-control/history?slot_id=<chat_slot_id>` listet ihre Gespräche auf.
-Ein anderes Modell oder Ersatzmodelle lehnt der Host mit Grund ab. Der Editor nennt den
-Anbieter `ollama`. Stellt LM Studio ein Modell bereit, das im Startbefehl steht, ergänze
+Der Host antwortet immer mit seinem eigenen Chatmodell, egal mit welchem Modell die Rolle gespeichert
+wurde. Andere Anbieter und Ersatzmodelle lehnt er mit Grund ab. Der Editor nennt den Anbieter `ollama`. Stellt LM Studio ein Modell bereit, das im Startbefehl steht, ergänze
 `--gui-chat-backend lmstudio` (oder `MILE201_GUI_CHAT_BACKEND`).
 
-**Agentenprofile:** `Als Agent einrichten` hält fest, welche gespeicherte Version und welches
-lokale Modell ein Agent verwendet. Erlaubt sind nur das Modell des lokalen GUI-Chats und der
-Modus `safe`. Eine geänderte Rolle lässt den Agenten auf seiner alten Version, bis du ihn
-aktualisierst. Wird die Rolle gelöscht, verschwindet auch der Agent. 
+**Agentenprofile:** `Als Agent einrichten` hält fest, welche gespeicherte Version ein Agent
+verwendet. Erlaubt sind nur das Modell des lokalen GUI-Chats und der Modus `safe`. Wählst du später ein
+anderes Chatmodell, verwendet der Agent dieses. Eine geänderte Rolle lässt den Agenten auf seiner alten Version, bis du ihn
+aktualisierst. Wird die Rolle gelöscht, verschwindet auch der Agent.
+
 **Agentenläufe:** Ein Agent bearbeitet mit dem lokalen Chatmodell eine Aufgabe nach der anderen,
 ohne Werkzeuge. `Lokal starten` (`POST /api/agent-studio/blueprints/{id}/start`) nimmt die älteste
 offene Aufgabe der höchsten Priorität, bei der als Zuständiger die ID des Agenten
@@ -306,8 +307,12 @@ anderen zugewiesene Aufgaben rührt er nie an.
   Ergebnis nicht in die 20.000 Zeichen der Beschreibung, wird es mit Hinweis gekürzt oder bei fehlendem
   Platz weggelassen und bleibt im Lauf vollständig.
 - Ein Host, der mitten im Lauf endet, vermerkt den Lauf beim nächsten Start als `interrupted` und
-  öffnet die Aufgabe wieder. Das Beenden des Hosts wartet nicht auf das Modell. Es gibt keinen
-  Abbruch und keine Wiederholung.
+  öffnet die Aufgabe wieder. Das Beenden des Hosts wartet nicht auf das Modell. Es gibt keine
+  Wiederholung.
+- `POST /api/agent-studio/blueprints/{id}/runs/{generation}/stop` beendet einen Lauf sofort und öffnet
+  seine Aufgabe wieder. Das Modell rechnet womöglich noch weiter, seine späte Antwort wird verworfen.
+- `GET /api/system/core-agents` nennt je Agent den laufenden oder letzten Lauf (`last_run`, mit der
+  Aufgabe) und die Aufgabe, die ein Start nehmen würde (`next_task`).
 - Eine Rolle mit laufendem Agenten lässt sich nicht löschen (`409 agent_run_active`). Solange kein Lauf
   aktiv ist, meldet der Agent `deletable: true`. `POST /api/slots` lehnt Agenten-IDs ab (`422`).
 
@@ -337,6 +342,7 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 | `GET` | `/api/system/core-agents` | `:8000` | Agentenprofile des angemeldeten Geräts, mit `runtime_verified`, `running` und `deletable` |
 | `POST` | `/api/agent-studio/blueprints/{id}/start` | `:8000` | Agent auf der nächsten ihm zugewiesenen Aufgabe laufen lassen |
 | `GET` | `/api/agent-studio/blueprints/{id}/runs/{generation}` | `:8000` | Einen Lauf und sein Ergebnis lesen |
+| `POST` | `/api/agent-studio/blueprints/{id}/runs/{generation}/stop` | `:8000` | Einen Lauf beenden und seine Aufgabe wieder öffnen |
 | `POST` | `/api/agent-studio/blueprints/{id}/materialize` | `:8000` | Agenten aus einer gespeicherten Rolle einrichten oder aktualisieren |
 | `GET`, `POST` | `/api/agent-studio/blueprints` | `:8000` | Rollenvorlagen des angemeldeten Geräts auflisten oder speichern |
 | `GET`, `DELETE` | `/api/agent-studio/blueprints/{id}` | `:8000` | Rollenvorlage lesen oder löschen, mit `expected_version`-CAS |
