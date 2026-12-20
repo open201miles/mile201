@@ -7,7 +7,8 @@ from contextlib import closing
 from test_app import local_client
 
 from mile201.app import create_app
-from mile201.db import SCHEMA_VERSION
+from mile201.cli import main
+from mile201.db import SCHEMA_VERSION, Mile201DB
 
 # Frozen copy of the schema 3 that published hosts wrote. Do not regenerate it from the current code.
 SCHEMA_3 = """
@@ -119,3 +120,19 @@ def test_published_schema_5_workspace_gets_the_run_table_and_keeps_its_agent(tmp
         assert conn.execute("SELECT blueprint_id, model FROM device_agent_profiles").fetchall() == [(7, "old-model")]
         assert conn.execute("SELECT status FROM tasks").fetchall() == [("in_progress",)]  # No run owns it: left as it was.
         assert conn.execute("SELECT COUNT(*) FROM device_agent_runs").fetchone() == (0,)
+
+
+def test_an_older_host_leaves_a_newer_database_alone(tmp_path, capsys):
+    path = tmp_path / "mile201.db"
+    Mile201DB(path).init()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+        conn.execute("DROP TABLE device_agent_appointments")  # As if the newer version had replaced it.
+        conn.commit()
+        before = list(conn.iterdump())
+    for command in (["init"], ["serve", "--port", "0"]):
+        assert main([*command, "--db", str(path)]) == 1
+        assert "newer mile201" in capsys.readouterr().err
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION + 1
+        assert list(conn.iterdump()) == before

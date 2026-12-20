@@ -14,7 +14,7 @@ from typing import Any, Sequence
 
 from mile201.adapters import SUPPORTED_PROFILES, AdapterRegistry
 from mile201.app import RUNTIME_VERSION, create_app, create_control_app
-from mile201.db import Mile201DB, default_db_path
+from mile201.db import Mile201DB, NewerDatabaseError, default_db_path
 from mile201.device_auth import LOOPBACK_HOSTS, PAIRING_TTL, DeviceAuthConfigError, create_pairing_code
 from mile201.gui_chat import BACKENDS, GuiChatConfigError, configured_gui_chat
 from mile201.gui_dist import GuiDistError, configured_gui_dist, verify_gui_dist
@@ -407,4 +407,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except NewerDatabaseError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
