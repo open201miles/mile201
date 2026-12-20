@@ -8,13 +8,15 @@
 
 - Added the roles of installed public modules (`/api/agenten/library`) and private, versioned role definitions per paired device (`/api/agent-studio/blueprints`). The database schema moves to version 4 and only adds tables.
 
+- Added `export-roles` and `serve --role-library FILE --role-library-sha256 HASH`: a package that ships no module checkouts offers the same roles from one verified file, without Git.
+
 - Added role chats: a chat ID can name a saved role version, and the local model then answers with that prompt. New option `--gui-chat-backend`.
 
 - Added personal notes and a logbook per paired device (`/api/notes`, optional `llm-note` 1.0.5).
 
 - Added managed schedule definitions (`/api/agent-triggers`, `/api/scheduler/status`, optional `201miles-scheduler` 0.3.7). The host stores them and does not run them.
 
-- The host starts faster with many modules: it no longer runs Git for installed modules that declare no roles. These modules also no longer appear under `unavailable_modules`. At startup it also checks the GUI files once instead of twice.
+- The host starts faster with many modules: it no longer runs Git for installed modules that declare no roles. These modules also no longer appear under `unavailable_modules`. If no role can be read and a module failed, the role library answers 503 with the reason instead of an empty list. At startup it also checks the GUI files once instead of twice.
 
 - `/api/gui/capabilities` now lists the notes and schedules pages with their availability and reason.
 

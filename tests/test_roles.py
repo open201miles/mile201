@@ -84,6 +84,33 @@ def test_native_cli_role_binding_reads_committed_bytes_and_keeps_drafts_inert(tm
         assert client.get(LIBRARY, headers=auth).status_code == 401
 
 
+def test_exported_roles_work_without_git_and_module_checkouts(tmp_path, monkeypatch, capsys):
+    _repo, commit = _module(tmp_path)
+    exported, package = tmp_path / "roles.json", tmp_path / "package"
+    export = ["export-roles", "--workspace", str(tmp_path), "--output", str(exported), "--role-module"]
+    assert main([*export, f"{MODULE}=" + "a" * 40]) == 1 and not exported.exists()
+    assert main([*export, f"{MODULE}={commit}"]) == 0
+    digest = capsys.readouterr().out.strip()
+    expected = RoleLibrary(tmp_path, (f"{MODULE}={commit}",)).roles
+
+    monkeypatch.setattr("mile201.roles.shutil.which", lambda _name: None)
+    apps = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: apps.append(app))
+    serve = ["serve", "--workspace", str(package), "--control-port", "0", "--role-library", str(exported)]
+    assert main([*serve, "--role-library-sha256", digest]) == 0
+    with local_client(apps[0]) as client:
+        auth = device_headers(client)
+        assert client.get(LIBRARY, headers=auth).json()["templates"] == expected
+        assert client.post(PREVIEW, headers=auth, json=_draft()).status_code == 200
+
+    assert main(serve) == 1
+    assert main([*serve, "--role-library-sha256", digest, "--role-module", f"{MODULE}={commit}"]) == 1
+    exported.write_bytes(exported.read_bytes() + b" ")
+    assert main([*serve, "--role-library-sha256", digest]) == 1
+    assert "role_file_hash_mismatch" in capsys.readouterr().err
+    assert len(apps) == 1
+
+
 def test_modules_without_roles_start_no_git_process(tmp_path, monkeypatch):
     repo, commit = _module(tmp_path)
     for name, manifest in (("plain", {"schema": MODULE_SCHEMA, "id": "plain"}), ("broken", None)):
@@ -96,6 +123,12 @@ def test_modules_without_roles_start_no_git_process(tmp_path, monkeypatch):
     assert [role["module_id"] for role in library.roles] == [MODULE]
     assert set(used) == {MODULE}
     assert list(library.unavailable) == ["broken"]  # An unreadable manifest still goes through the full check.
+
+    # Without Git the list is empty for a reason: say so even when other modules declare no roles.
+    monkeypatch.setattr("mile201.roles.shutil.which", lambda _name: None)
+    library = RoleLibrary(tmp_path, (f"{MODULE}={commit}", "plain=" + "a" * 40))
+    assert library.roles == [] and library.reason == "role_sources_unavailable"
+    monkeypatch.undo()
 
     # The checked-out file never supplies a role: an added one is ignored, the committed one is used.
     document = json.loads((repo / MANIFEST).read_text(encoding="utf-8"))

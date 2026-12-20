@@ -241,6 +241,15 @@ In a workspace without a receipt, name the commit of a module in
 mile201 serve --workspace /path/to/workspace --role-module task-master=COMMIT
 ```
 
+A package without module checkouts and Git can ship the roles in one file. `export-roles`
+verifies the modules as above, writes the file and prints its SHA-256. The host does not
+start if the file differs from this hash:
+
+```bash
+mile201 export-roles --workspace /path/to/workspace --output roles.json
+mile201 serve --role-library roles.json --role-library-sha256 SHA256
+```
+
 **Als Entwurf verwenden** opens a role in the editor. Saving creates a private,
 versioned definition for the paired device. Earlier versions can be compared and
 restored as a new version. Changes need the current version number, otherwise the

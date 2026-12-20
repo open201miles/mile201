@@ -246,6 +246,15 @@ Commit eines Moduls in `<workspace>/modules/` an:
 mile201 serve --workspace /pfad/zum/workspace --role-module task-master=COMMIT
 ```
 
+Ein Paket ohne Modulordner und ohne Git kann die Rollen in einer Datei mitliefern. `export-roles`
+prüft die Module wie oben, schreibt die Datei und gibt ihre SHA-256-Prüfsumme aus. Weicht die
+Datei von der Prüfsumme ab, startet der Host nicht:
+
+```bash
+mile201 export-roles --workspace /pfad/zum/workspace --output rollen.json
+mile201 serve --role-library rollen.json --role-library-sha256 SHA256
+```
+
 **Als Entwurf verwenden** öffnet eine Rolle im Editor. Beim Speichern entsteht eine private,
 versionierte Vorlage für das angemeldete Gerät. Frühere Versionen lassen sich vergleichen
 und als neue Version wiederherstellen. Änderungen brauchen die aktuelle Versionsnummer,

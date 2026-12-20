@@ -21,6 +21,7 @@ INSTALL_SCHEMA = f"{_LEGACY_NAMESPACE}.open-ocean-install-state.v1"
 REPORT_SCHEMA = f"{_LEGACY_NAMESPACE}.open-ocean-up-report.v1"
 LIBRARY_SCHEMA = f"{_LEGACY_NAMESPACE}.agent-library.v1"
 MODULE_SCHEMA = f"{_LEGACY_NAMESPACE}.module.v2"
+ROLE_FILE_SCHEMA = "mile201.role-library.v1"
 ORIGIN_SCHEMA = "bach.module-role-origin.v1"
 MODULE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
 ROLE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
@@ -261,10 +262,14 @@ def _module_roles(workspace: Path, module_id: str, commit: str) -> list[dict]:
 
 
 class RoleLibrary:
-    def __init__(self, workspace: Path | None, declared_pins: tuple[str, ...]) -> None:
-        self.roles: list[dict] = []
+    def __init__(
+        self, workspace: Path | None, declared_pins: tuple[str, ...], exported: list[dict] | None = None,
+    ) -> None:
+        self.roles: list[dict] = exported or []
         self.unavailable: dict[str, str] = {}
         self.reason: str | None = None
+        if exported is not None:
+            return
         try:
             if workspace is None:
                 raise RoleUnavailable("role_workspace_missing")
@@ -283,7 +288,7 @@ class RoleLibrary:
                 self.unavailable[module_id] = str(exc)
             except (OSError, ValueError, RecursionError):
                 self.unavailable[module_id] = "role_source_unavailable"
-        if len(self.unavailable) == len(pins):
+        if self.unavailable and not self.roles:
             self.reason = "role_sources_unavailable"
 
     def resolve(self, draft: dict) -> dict:
@@ -300,6 +305,31 @@ class RoleLibrary:
         if not role or not role["draft_available"]:
             raise HTTPException(404, "module_role_not_bound")
         return role
+
+
+def export_roles(library: RoleLibrary, output: Path) -> str:
+    """Write the verified roles for a package without module checkouts. Return the SHA-256 of the file."""
+    if library.reason or library.unavailable or not library.roles:
+        failed = ", ".join(f"{module_id}: {reason}" for module_id, reason in library.unavailable.items())
+        raise RoleUnavailable(failed or library.reason or "role_library_empty")
+    document = {"schema": ROLE_FILE_SCHEMA, "roles": library.roles}
+    raw = (json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    output.write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read_role_file(path: Path | str, sha256: str) -> list[dict]:
+    """The caller's SHA-256 vouches for the content, as it does for the GUI manifest."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        raise RoleUnavailable("role_file_unreadable") from exc
+    if hashlib.sha256(raw).hexdigest() != sha256.strip().lower():
+        raise RoleUnavailable("role_file_hash_mismatch")
+    document = _object_mapping(json.loads(raw))
+    if document.get("schema") != ROLE_FILE_SCHEMA or not document.get("roles"):
+        raise RoleUnavailable("role_file_invalid")
+    return document["roles"]
 
 
 def build_role_router(library: RoleLibrary) -> APIRouter:
