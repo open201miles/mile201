@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import threading
 import time
 from contextlib import contextmanager
@@ -11,7 +12,10 @@ from test_blueprints import BLUEPRINTS, _payload
 from test_roles import MODULE, _git, _module
 
 import mile201.agent_runs as agent_runs
+from mile201 import gui_chat
+from mile201.agent_runs import AgentRuns
 from mile201.app import create_app
+from mile201.db import Mile201DB
 from mile201.gui_chat import GuiChatConfig
 
 pytest.importorskip("miles201_chat")
@@ -358,3 +362,84 @@ def test_agent_slots_cannot_be_written_through_the_slot_api(workspace):
             refused = client.post("/api/slots", headers=owner, json={"slot_id": f"system-blueprint-{agent}", "updates": {"mode": "full"}})
             assert refused.status_code == 422 and refused.json()["detail"] == "agent_profile_slot_read_only"
             assert client.get("/api/slots", headers=owner).json()["slots"][f"system-blueprint-{agent}"]["mode"] == "safe"
+
+
+def test_a_second_host_leaves_a_running_agent_alone_until_the_first_host_is_gone(workspace):
+    with model_server() as (config, calls, release):
+        with local_client(_app(workspace, config)) as first:
+            owner = device_headers(first)
+            first.headers.update(owner)
+            agent = _agent(first, owner)
+            task = _task(first, owner, "HANG one", "review-documentation")
+            started = _start(first, owner, agent)
+            _model_busy(calls, 1)
+            with local_client(_app(workspace, config)) as second:
+                url = f"{BLUEPRINTS}/{agent}/runs/{started.json()['execution']['generation']}"
+                assert second.get(url, headers=owner).json()["execution"]["state"] == "running"
+            release.set()
+            assert _finished(first, owner, agent, started)["execution"]["state"] == "completed"
+            assert _task_now(first, task)["status"] == "review"
+
+            release.clear()
+            left = _task(first, owner, "HANG two", "review-documentation")
+            started = _start(first, owner, agent, "l" * 32)
+            _model_busy(calls, 2)
+            waiting = local_client(_app(workspace, config))
+            waiting.__enter__()
+        try:  # The first host is gone now, so the one that waited gives the task back.
+            assert _finished(waiting, owner, agent, started)["execution"]["state"] == "interrupted"
+            assert waiting.get(f"{TASKS}/{left}", headers=owner).json()["task"]["status"] == "open"
+        finally:
+            waiting.__exit__(None, None, None)
+
+
+def test_a_busy_database_at_the_end_delays_the_result_and_writes_it_once(workspace, monkeypatch):
+    failures = {"update_task": 1, "_close": 1}
+
+    def busy_once(owner, name):
+        write = getattr(owner, name)
+
+        def attempt(*args, **kwargs):
+            if failures[name]:
+                failures[name] -= 1
+                raise sqlite3.OperationalError("database is locked")
+            return write(*args, **kwargs)
+        monkeypatch.setattr(owner, name, attempt)
+
+    with model_server() as (config, _, _), local_client(_app(workspace, config)) as client:
+        owner = device_headers(client)
+        client.headers.update(owner)
+        agent = _agent(client, owner)
+        task = _task(client, owner, "Work", "review-documentation")
+        busy_once(Mile201DB, "update_task")
+        busy_once(AgentRuns, "_close")
+        run = _finished(client, owner, agent, _start(client, owner, agent))
+        assert run["execution"]["state"] == "completed" and failures == {"update_task": 0, "_close": 0}
+        assert _task_now(client, task)["description"].count("Antwort auf") == 1
+
+
+def test_the_run_decides_how_long_the_model_may_take(workspace, monkeypatch):
+    timeouts, request = [], gui_chat._loopback_json
+
+    async def record(*args, timeout, **kwargs):
+        timeouts.append(timeout)
+        return await request(*args, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(gui_chat, "_loopback_json", record)
+    monkeypatch.setattr(agent_runs, "RUN_TIMEOUT_SECONDS", 1.0)
+    with model_server() as (config, _, _), local_client(_app(workspace, config)) as client:
+        owner = device_headers(client)
+        agent = _agent(client, owner)
+        _task(client, owner, "HANG", "review-documentation")
+        run = _finished(client, owner, agent, _start(client, owner, agent))
+        assert run["execution"]["error_code"] == "agent_run_timeout" and timeouts[-1] is None
+
+
+def test_a_role_titled_like_another_agents_id_does_not_take_its_tasks(workspace):
+    with model_server() as (config, calls, _), local_client(_app(workspace, config)) as client:
+        owner, other = device_headers(client), device_headers(client)
+        victim = _agent(client, owner)
+        thief = _agent(client, other, name="thief", title=f"System-Blueprint-{victim}")
+        _task(client, owner, "Mine", f"system-blueprint-{victim}")
+        assert _start(client, other, thief).json()["detail"].startswith("agent_run_no_task_assigned")
+        assert _start(client, owner, victim, "v" * 32).status_code == 200

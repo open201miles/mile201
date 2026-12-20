@@ -7,6 +7,7 @@ import mimetypes
 import os
 import sqlite3
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -569,7 +570,17 @@ def create_app(
 
     require_auth = _make_auth_dependency(token)
 
-    app = FastAPI(title=title, version=RUNTIME_VERSION)
+    runs = None
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if runs:
+            runs.open()
+        yield
+        if runs:
+            runs.close()
+
+    app = FastAPI(title=title, version=RUNTIME_VERSION, lifespan=lifespan)
     _configure_common_middleware(
         app, device_db=store if device_auth else None,
         legacy_gate=None if device_auth else require_auth,

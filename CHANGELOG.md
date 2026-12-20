@@ -4,6 +4,8 @@
 
 - Added a chat model choice without a restart (`/api/chat-provider`): a paired device picks a model that Ollama or LM Studio offers on this computer. A model named in the start command still takes priority.
 
+- Agent runs are more robust: a second host on the same workspace no longer interrupts a run of the first, the model gets the full five minutes, a busy database delays the result instead of blocking all further runs, a run uses the role version checked at its start, and a role titled like another agent's ID does not receive that agent's tasks. The host holds `mile201.db.host.lock` next to the database while it runs.
+
 - Added agent runs: `Lokal starten` runs an agent on the oldest open task of the highest priority that is assigned to it, with the local chat model and no tools. The result is appended to the task, which moves to `review`; a failed run blocks the task with a reason. One run at a time per host, an interrupted run reopens its task, and a role with a running agent cannot be deleted. Agents report `deletable`. `POST /api/slots` refuses agent IDs. The database schema moves to version 6 and only adds a table.
 
 - Added agent profiles: a paired device can set up an agent from a saved role with the local chat model (`/api/system/core-agents`). The host does not start agents yet. The database schema moves to version 5 and only adds a table.

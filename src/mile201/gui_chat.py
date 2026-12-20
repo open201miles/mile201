@@ -74,7 +74,7 @@ def configured_gui_chat(
 
 
 async def _loopback_json(
-    base_url: str, method: str, path: str, *, timeout: float, payload: dict[str, Any] | None = None,
+    base_url: str, method: str, path: str, *, timeout: float | None, payload: dict[str, Any] | None = None,
 ) -> Any:
     import httpx
 
@@ -116,11 +116,14 @@ def _chat_slot(chat_id: str, agent_id: int | None = None) -> str:
     return slot[1]
 
 
+CHAT_TIMEOUT_SECONDS = 120.0
+
+
 class LoopbackModel:
     """OpenAI-compatible completion transport without proxy, credentials or tools."""
 
-    def __init__(self, config: GuiChatConfig) -> None:
-        self.config = config
+    def __init__(self, config: GuiChatConfig, timeout: float | None = CHAT_TIMEOUT_SECONDS) -> None:
+        self.config, self.timeout = config, timeout
 
     def get_default_model(self) -> str:
         return self.config.model
@@ -134,7 +137,7 @@ class LoopbackModel:
         if tools or (model is not None and model != self.config.model):
             raise ValueError("Unexpected tools or model")
         data = await _loopback_json(
-            self.config.base_url, "POST", "chat/completions", timeout=120.0,
+            self.config.base_url, "POST", "chat/completions", timeout=self.timeout,
             payload={"messages": messages, "model": self.config.model, "stream": False},
         )
         message = data["choices"][0]["message"]
