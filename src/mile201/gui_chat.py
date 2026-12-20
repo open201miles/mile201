@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -9,7 +10,7 @@ import re
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -25,7 +26,11 @@ SLOT = "buddha_chat"  # Default slot in the shared GUI's chat page.
 CHAT_ID_PATTERN = re.compile(r"slot:([A-Za-z0-9_-]{1,80}):[a-f0-9]{32}")
 MAX_PROMPT_CHARS = 16_000
 HISTORY_TURNS = 19  # Stay within ChatRuntime's message window before adding the prompt.
-BACKENDS = ("ollama", "lmstudio")  # Local provider names in the shared GUI's role editor.
+# Local providers the shared GUI can name, each with its own default address.
+DEFAULT_URLS = {"ollama": "http://127.0.0.1:11434/v1", "lmstudio": "http://127.0.0.1:1234/v1"}
+BACKENDS = tuple(DEFAULT_URLS)
+PROVIDER_SCHEMA = "mile201.chat-provider.v1"
+SAVED_PROVIDER = "gui_chat_provider"
 
 
 class GuiChatConfigError(ValueError):
@@ -68,6 +73,30 @@ def configured_gui_chat(
     return GuiChatConfig((url or "").strip().rstrip("/"), (selected or "").strip(), label)
 
 
+async def _loopback_json(
+    base_url: str, method: str, path: str, *, timeout: float, payload: dict[str, Any] | None = None,
+) -> Any:
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=timeout) as client:
+            options = {"json": payload} if payload is not None else {}
+            response = await client.request(method, f"{base_url}/{path}", **options)
+            response.raise_for_status()
+            return response.json()
+    except httpx.HTTPError as exc:
+        raise RuntimeError("Local model unavailable") from exc
+
+
+async def list_models(base_url: str) -> list[str] | None:
+    """The model names a local provider offers, or None when it does not answer."""
+    try:
+        data = await _loopback_json(base_url, "GET", "models", timeout=2.0)
+        return [row["id"] for row in data["data"] if isinstance(row["id"], str) and 0 < len(row["id"].strip()) <= 200]
+    except (KeyError, TypeError, ValueError, RuntimeError):
+        return None
+
+
 class GuiChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -97,19 +126,15 @@ class LoopbackModel:
         return self.config.model
 
     async def probe(self) -> bool:
-        try:
-            data = await self._request("GET", "models", timeout=2.0)
-            return any(row["id"] == self.config.model for row in data["data"])
-        except (KeyError, TypeError, ValueError, RuntimeError):
-            return False
+        return self.config.model in (await list_models(self.config.base_url) or ())
 
     async def chat(
         self, messages: list[dict[str, Any]], tools: list | None = None, think: bool = True, model: str | None = None
     ) -> dict[str, Any]:
         if tools or (model is not None and model != self.config.model):
             raise ValueError("Unexpected tools or model")
-        data = await self._request(
-            "POST", "chat/completions", timeout=120.0,
+        data = await _loopback_json(
+            self.config.base_url, "POST", "chat/completions", timeout=120.0,
             payload={"messages": messages, "model": self.config.model, "stream": False},
         )
         message = data["choices"][0]["message"]
@@ -120,19 +145,121 @@ class LoopbackModel:
             raise ValueError("Model did not return text")
         return {"content": content}
 
-    async def _request(
-        self, method: str, path: str, *, timeout: float, payload: dict[str, Any] | None = None,
-    ) -> Any:
-        import httpx
 
+@dataclass(frozen=True)
+class ActiveChat:
+    """The local chat model as one request sees it. A change during that request does not reach it."""
+
+    config: GuiChatConfig | None
+    unavailable: str | None
+    module: Any = None
+
+    @property
+    def provider(self) -> LoopbackModel | None:
+        return LoopbackModel(self.config) if self.config and self.unavailable is None else None
+
+
+class ChatProvider:
+    """The host's one local chat model: fixed by the start command, or chosen in the GUI and saved."""
+
+    def __init__(
+        self, db: Mile201DB, adapters: AdapterRegistry, command_line: GuiChatConfig | None, *,
+        auth_token: str | None, device_auth: bool,
+    ) -> None:
+        self.db, self.adapters, self.fixed = db, adapters, command_line is not None
+        self._local_auth = device_auth or len((auth_token or "").strip()) >= 32
+        self.use(command_line or self._saved())
+
+    def _saved(self) -> GuiChatConfig | None:
         try:
-            async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=timeout) as client:
-                options = {"json": payload} if payload is not None else {}
-                response = await client.request(method, f"{self.config.base_url}/{path}", **options)
-                response.raise_for_status()
-                return response.json()
-        except httpx.HTTPError as exc:
-            raise RuntimeError("Local model unavailable") from exc
+            saved = self.db.get_kv(SAVED_PROVIDER)
+            return GuiChatConfig(DEFAULT_URLS[saved["backend"]], saved["model"], saved["backend"])
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+
+    def use(self, config: GuiChatConfig | None) -> None:
+        module = self.adapters.get_loaded_module("201miles-chat") if config else None
+        if config is None:
+            unavailable = "gui_chat_provider_not_configured"
+        elif not self._local_auth:
+            unavailable = "gui_chat_local_auth_not_configured"
+        elif not all(callable(getattr(module, name, None)) for name in ("ChatRuntime", "SQLiteChatStore")):
+            unavailable = "gui_chat_library_unavailable"
+        else:
+            unavailable = None
+        self.active = ActiveChat(config, unavailable, module)
+
+    def url(self, backend: str) -> str:
+        config = self.active.config
+        return config.base_url if config and config.backend == backend else DEFAULT_URLS[backend]
+
+    def save(self, config: GuiChatConfig | None) -> None:
+        self.db.set_kv(SAVED_PROVIDER, {"backend": config.backend, "model": config.model} if config else None)
+        self.use(config)
+
+
+class ChatProviderChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    backend: Literal["ollama", "lmstudio"]
+    model: str = Field(min_length=1, max_length=200)
+
+
+def build_chat_provider_router(chat: ChatProvider) -> APIRouter:
+    """Let a paired device see the local providers and choose the host's chat model."""
+
+    def require_device(request: Request) -> None:
+        if request_device_id(request) is None:
+            raise HTTPException(401, "device_credential_required")
+
+    def require_editable() -> None:
+        if chat.fixed:
+            raise HTTPException(409, "chat_provider_set_by_start_command")
+
+    def save(config: GuiChatConfig | None) -> None:
+        try:
+            chat.save(config)
+        except sqlite3.Error as exc:
+            raise HTTPException(503, "chat_provider_store_unavailable") from exc
+
+    router = APIRouter(prefix="/api/chat-provider", dependencies=[Depends(require_device)])
+
+    @router.get("")
+    async def read() -> dict[str, Any]:
+        active = chat.active
+        offers = dict(zip(BACKENDS, await asyncio.gather(*(list_models(chat.url(name)) for name in BACKENDS))))
+        config, reason = active.config, active.unavailable
+        if reason is None and config.model not in (offers[config.backend] or ()):
+            reason = "gui_chat_model_unavailable"
+        return {
+            "schema": PROVIDER_SCHEMA,
+            "editable": not chat.fixed,
+            "selected": {"backend": config.backend, "model": config.model} if config else None,
+            "available": reason is None,
+            "reason_code": reason,
+            "backends": [{"id": name, "reachable": models is not None, "models": models or []}
+                         for name, models in offers.items()],
+        }
+
+    @router.put("")
+    async def choose(body: ChatProviderChoice) -> dict[str, Any]:
+        require_editable()
+        url = DEFAULT_URLS[body.backend]
+        models = await list_models(url)
+        if models is None:
+            raise HTTPException(503, "chat_provider_not_reachable")
+        if body.model not in models:
+            raise HTTPException(422, "chat_provider_model_unknown")
+        await run_in_threadpool(save, GuiChatConfig(url, body.model, body.backend))
+        return await read()
+
+    @router.delete("")
+    async def reset() -> dict[str, Any]:
+        require_editable()
+        await run_in_threadpool(save, None)
+        return await read()
+
+    return router
 
 
 def model_reason(execution: dict[str, Any], persona: str, config: GuiChatConfig | None, chat_module: Any) -> str | None:
@@ -163,27 +290,16 @@ async def ask_model(
 
 def build_gui_chat_router(
     db: Mile201DB,
-    adapters: AdapterRegistry,
-    config: GuiChatConfig | None,
+    chat_provider: ChatProvider,
     *,
     auth_token: str | None,
     require_bearer: Callable[[Request], None],
     device_auth: bool,
     blueprints: BlueprintStore | None = None,
-) -> tuple[APIRouter, str | None]:
+) -> APIRouter:
     token = (auth_token or "").strip()
-    chat_module = adapters.get_loaded_module("201miles-chat") if config else None
-    if not config:
-        unavailable = "gui_chat_provider_not_configured"
-    elif not device_auth and len(token) < 32:
-        unavailable = "gui_chat_local_auth_not_configured"
-    elif not all(callable(getattr(chat_module, name, None)) for name in ("ChatRuntime", "SQLiteChatStore")):
-        unavailable = "gui_chat_library_unavailable"
-    else:
-        unavailable = None
-    provider = LoopbackModel(config) if config and unavailable is None else None
 
-    def binding_for(request: Request, role: dict[str, Any] | None) -> str:
+    def binding_for(request: Request, role: dict[str, Any] | None, config: GuiChatConfig | None) -> str:
         identity = request_device_id(request) if device_auth else token
         values = [identity, config.base_url, config.model, SLOT] if config else []
         if role is not None and config is not None:
@@ -202,11 +318,12 @@ def build_gui_chat_router(
             request_device_id(request), blueprint_id, version, include_deleted=include_deleted,
         )
 
-    def role_model_reason(role: dict[str, Any] | None) -> str | None:
-        if role is None or config is None:
+    def role_model_reason(role: dict[str, Any] | None, active: ActiveChat) -> str | None:
+        if role is None:
             return None
         snapshot = role["snapshot"]
-        return model_reason(snapshot["contractus"].get("execution", {}), snapshot["persona_prompt"], config, chat_module)
+        execution = snapshot["contractus"].get("execution", {})
+        return model_reason(execution, snapshot["persona_prompt"], active.config, active.module)
 
     def require_local_gui_chat_access(request: Request) -> None:
         if request.client is None or request.client.host not in LOOPBACK_HOSTS:
@@ -233,13 +350,15 @@ def build_gui_chat_router(
     @router.get("/api/system/workers/models")
     async def role_models(backend: str = Query(min_length=1, max_length=32)) -> dict[str, Any]:
         """Offer the one configured local model to the GUI's role editor."""
-        reason = unavailable
-        if provider is not None:
-            if backend != config.backend:
+        active = chat_provider.active
+        reason = active.unavailable
+        if reason is None:
+            if backend != active.config.backend:
                 reason = "gui_chat_backend_not_configured"
-            elif not await provider.probe():
+            elif not await active.provider.probe():
                 reason = "gui_chat_model_unavailable"
-        return {"models": [config.model] if reason is None else [], "available": reason is None, "reason_code": reason}
+        return {"models": [active.config.model] if reason is None else [], "available": reason is None,
+                "reason_code": reason}
 
     @router.get("/api/chat-control/history")
     def history(
@@ -253,6 +372,7 @@ def build_gui_chat_router(
         device = request_device_id(request)
         if not device_auth or not device:
             raise HTTPException(403, "gui_chat_device_required")
+        config = chat_provider.active.config
         if config is None:
             raise HTTPException(503, "gui_chat_provider_not_configured")
         params = request.query_params
@@ -263,7 +383,7 @@ def build_gui_chat_router(
             raise HTTPException(422, "gui_chat_invalid_history_parameters")
         # A deleted role keeps its transcripts readable, like its revisions.
         role = resolve_role(request, _chat_slot(chat_id) if chat_id else slot_id, include_deleted=True)
-        binding = binding_for(request, role)
+        binding = binding_for(request, role, config)
         try:
             if chat_id is None:
                 rows = db.list_gui_chats(prefix=f"device:{device}:", binding=binding, limit=limit + 1, offset=offset)
@@ -292,10 +412,12 @@ def build_gui_chat_router(
         if set(params) - {"chat_id", "agent_id"} or len(params.multi_items()) != len(params):
             raise HTTPException(422, "gui_chat_invalid_readiness_parameters")
         role = await run_in_threadpool(resolve_role, request, _chat_slot(chat_id, agent_id))
-        reason = unavailable or role_model_reason(role)
+        active = chat_provider.active
+        reason = active.unavailable or role_model_reason(role, active)
         if reason is None:
-            await run_in_threadpool(read_history, device_session_id(request, chat_id), binding_for(request, role))
-            if not await provider.probe():
+            binding = binding_for(request, role, active.config)
+            await run_in_threadpool(read_history, device_session_id(request, chat_id), binding)
+            if not await active.provider.probe():
                 reason = "gui_chat_model_unavailable"
         return {
             "ok": reason is None,
@@ -313,13 +435,14 @@ def build_gui_chat_router(
         if not body.prompt.strip():
             raise HTTPException(422, "gui_chat_empty_prompt")
         role = await run_in_threadpool(resolve_role, request, slot)
-        if provider is None:
-            raise HTTPException(503, unavailable)
-        if reason := role_model_reason(role):
+        active = chat_provider.active
+        if active.unavailable:
+            raise HTTPException(503, active.unavailable)
+        if reason := role_model_reason(role, active):
             raise HTTPException(409, reason)
 
         stored_id = device_session_id(request, body.chat_id)
-        binding = binding_for(request, role)
+        binding = binding_for(request, role, active.config)
         turns = await run_in_threadpool(read_history, stored_id, binding)
         history = [
             {"role": speaker, "content": turn[column]}
@@ -327,7 +450,7 @@ def build_gui_chat_router(
             for speaker, column in (("user", "prompt"), ("assistant", "answer"))
         ]
         persona = role["snapshot"]["persona_prompt"] if role else ""
-        result = await ask_model(chat_module, provider, persona, body.prompt, body.chat_id, history)
+        result = await ask_model(active.module, active.provider, persona, body.prompt, body.chat_id, history)
         if not result.ok:
             if result.status == "tool_limit":
                 raise HTTPException(502, "gui_chat_model_requested_tools")
@@ -342,4 +465,4 @@ def build_gui_chat_router(
             raise HTTPException(409, "gui_chat_concurrent_turn")
         return {"ok": True, "chat_id": body.chat_id, "answer": result.answer}
 
-    return router, unavailable
+    return router

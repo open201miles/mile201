@@ -41,6 +41,7 @@ jobs:
           python -m pip install -e ".[test]"
           python -m pip install "git+https://github.com/13upto200/llm-note@641654d378c58c8c492b1da982f4de1901f5159e"
           python -m pip install "git+https://github.com/open201miles/201miles-scheduler@db640590c29d1d702e6235e7febbff6988b1c106"
+          python -m pip install "201miles-chat @ git+https://github.com/open201miles/201miles-chat@bf23c11617fba5a2af2ccae9625afef7d21769c1 ; python_version >= '3.11'"
 
       - name: Lint with ruff
         run: python -m ruff check .

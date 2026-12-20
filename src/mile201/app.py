@@ -44,7 +44,13 @@ from mile201.device_auth import (
     require_loopback,
 )
 from mile201.device_dashboard import build_device_dashboard_router
-from mile201.gui_chat import GuiChatConfig, build_gui_chat_router, configured_gui_chat
+from mile201.gui_chat import (
+    ChatProvider,
+    GuiChatConfig,
+    build_chat_provider_router,
+    build_gui_chat_router,
+    configured_gui_chat,
+)
 from mile201.gui_dist import MANIFEST, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
 from mile201.notes import DeviceNotes, build_notes_router
 from mile201.roles import RoleLibrary, build_role_router
@@ -580,6 +586,7 @@ def create_app(
         app.include_router(
             build_control_router(store, registry, gui_info_fn=gui_info, require_auth=require_auth)
         )
+    chat = ChatProvider(store, registry, chat_config, auth_token=token, device_auth=device_auth)
     blueprints = None
     if device_auth:
         app.include_router(build_device_auth_router(store))
@@ -593,14 +600,13 @@ def create_app(
         app.include_router(build_role_router(roles))
         blueprints = BlueprintStore(store, roles)
         app.include_router(build_blueprint_router(blueprints))
-        app.include_router(build_agent_profile_router(blueprints, chat_config))
-    chat_router, chat_unavailable = build_gui_chat_router(
-        store, registry, chat_config, auth_token=token, require_bearer=require_auth, device_auth=device_auth,
-        blueprints=blueprints,
-    )
-    app.include_router(chat_router)
+        app.include_router(build_agent_profile_router(blueprints, chat))
+        app.include_router(build_chat_provider_router(chat))
+    app.include_router(build_gui_chat_router(
+        store, chat, auth_token=token, require_bearer=require_auth, device_auth=device_auth, blueprints=blueprints,
+    ))
     if blueprints is not None:
-        runs = AgentRuns(store, blueprints, registry, chat_config, chat_unavailable)
+        runs = AgentRuns(store, blueprints, chat)
         blueprints.runner = runs
         app.include_router(build_agent_run_router(runs))
 
@@ -832,6 +838,7 @@ def create_app(
             if not is_avail:
                 missing_adapters.append(mod["id"])
 
+        chat_config, chat_unavailable = chat.active.config, chat.active.unavailable
         auth_mode = "device-bearer" if device_auth else "bearer-token"
         endpoints = [
             {"method": "GET", "path": "/health", "kind": "read", "available": True, "auth": "none"},
@@ -897,6 +904,7 @@ def create_app(
                     ("GET", "/api/scheduler/status", "read"),
                     ("GET", "/api/system/workers/models", "read"),
                     ("GET", "/api/system/core-agents", "read"),
+                    ("GET", "/api/chat-provider", "read"),
                     ("POST", "/api/agent-studio/synthesize-prompt", "read"),
                     ("GET", "/api/agent-studio/blueprints", "read"),
                     ("POST", "/api/agent-studio/blueprints", "write"),
@@ -907,6 +915,11 @@ def create_app(
                     ("GET", "/api/agent-studio/blueprints/{id}/revisions/{version}", "read"),
                     ("POST", "/api/agent-studio/blueprints/{id}/revisions/{version}/restore", "write"),
                 )
+            )
+            endpoints.extend(
+                {"method": method, "path": "/api/chat-provider", "kind": "write", "available": not chat.fixed,
+                 "auth": auth_mode, "reason_code": "chat_provider_set_by_start_command" if chat.fixed else None}
+                for method in ("PUT", "DELETE")
             )
             endpoints.append({"method": "POST", "path": "/api/agent-studio/blueprints/{id}/materialize", "kind": "write",
                               "available": chat_config is not None, "auth": auth_mode,

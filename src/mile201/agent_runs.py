@@ -18,11 +18,10 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Path, Request
 from starlette.concurrency import run_in_threadpool
 
-from mile201.adapters import AdapterRegistry
 from mile201.agent_profiles import _configuration_version
 from mile201.blueprints import BlueprintStore, DeviceID, PathID, _body, _expected
 from mile201.db import TASK_DESCRIPTION_LIMIT, Mile201DB, TaskConflictError, _utc_now
-from mile201.gui_chat import GuiChatConfig, LoopbackModel, ask_model, model_reason
+from mile201.gui_chat import ActiveChat, ChatProvider, ask_model, model_reason
 
 RUN_SCHEMA = "bach.worker-execution.v1"
 ROLES = frozenset({"hintergrund_worker", "task_worker", "boss_routing", "expert_role"})  # What a safe agent may be.
@@ -50,24 +49,20 @@ def _append(description: str, header: str, body: str) -> tuple[str, bool]:
 
 
 class AgentRuns:
-    def __init__(
-        self, db: Mile201DB, store: BlueprintStore, adapters: AdapterRegistry, config: GuiChatConfig | None,
-        unavailable: str | None,
-    ) -> None:
-        self.db, self.store, self.config, self.unavailable = db, store, config, unavailable
+    def __init__(self, db: Mile201DB, store: BlueprintStore, chat: ChatProvider) -> None:
+        self.db, self.store, self.chat = db, store, chat
         self.instance = uuid.uuid4().hex
-        self.chat_module = adapters.get_loaded_module("201miles-chat") if unavailable is None else None
-        self.provider = LoopbackModel(config) if unavailable is None and config else None
         self._recover()
 
     def reason(self, snapshot: dict, profile) -> str | None:
         """Why this agent cannot run on this host, or None."""
-        if self.unavailable:
-            return self.unavailable
+        active = self.chat.active
+        if active.unavailable:
+            return active.unavailable
         if snapshot["persona_role"] not in ROLES:
             return "agent_run_role_not_permitted"
         execution = {"backend": profile["backend"], "model": profile["model"]}
-        return model_reason(execution, snapshot["persona_prompt"], self.config, self.chat_module)
+        return model_reason(execution, snapshot["persona_prompt"], active.config, active.module)
 
     # -- start ---------------------------------------------------------------------------------------------
     def start(self, device: str, blueprint_id: int, payload: dict) -> dict:
@@ -75,6 +70,7 @@ class AgentRuns:
         request_id = payload.get("start_request_id")
         if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
             raise HTTPException(422, "invalid_start_request_id")
+        active = self.chat.active  # The run keeps this model even if the host's choice changes meanwhile.
         with self.store.transaction(write=True) as conn:
             blueprint = self.store.find(conn, device, blueprint_id=blueprint_id)
             prior = conn.execute("SELECT * FROM device_agent_runs WHERE blueprint_id=? AND start_request_id=?",
@@ -105,7 +101,7 @@ class AgentRuns:
             if not claimed:
                 raise HTTPException(409, "agent_run_task_changed")
         try:
-            threading.Thread(target=self._execute, args=(run["generation"],), daemon=True).start()
+            threading.Thread(target=self._execute, args=(run["generation"], active), daemon=True).start()
         except RuntimeError:
             self._finish(run["generation"], "blocked", "agent_run_not_started", "Der Lauf konnte nicht gestartet werden.")
         return self._response(run)
@@ -126,7 +122,7 @@ class AgentRuns:
         return min(candidates, key=lambda row: (PRIORITY_RANK[row["priority"]], row["created_at"], row["id"]))
 
     # -- the run -------------------------------------------------------------------------------------------
-    def _execute(self, generation: str) -> None:
+    def _execute(self, generation: str, active: ActiveChat) -> None:
         state, code, text = "blocked", "agent_run_failed", "Der Lauf ist an einem internen Fehler gescheitert."
         name = "Agent"
         try:
@@ -139,12 +135,12 @@ class AgentRuns:
             task = self.db.get_task(run["task_id"])
             prompt = f"{task['title']}\n\n{task['description']}".strip()
             persona = snapshot["persona_prompt"]
-            runtime = self.chat_module.ChatRuntime  # The task text is never cut to fit: too long is a reason to block.
+            runtime = active.module.ChatRuntime  # The task text is never cut to fit: too long is a reason to block.
             if len(prompt) > getattr(runtime, "MAX_MESSAGE_CHARS", 16_000) or len(persona) + len(prompt) + 2_000 > runtime.MAX_CONTEXT_CHARS:
                 code, text = "agent_run_task_too_long", "Die Aufgabe ist für das Modell zu lang. Kürze den Text oder teile die Aufgabe."
             else:
                 result = asyncio.run(asyncio.wait_for(
-                    ask_model(self.chat_module, self.provider, persona, prompt, generation), RUN_TIMEOUT_SECONDS))
+                    ask_model(active.module, active.provider, persona, prompt, generation), RUN_TIMEOUT_SECONDS))
                 if result.ok:
                     state, code, text = "completed", None, result.answer[:MAX_RESULT_CHARS]
                 elif result.status == "input_limit":

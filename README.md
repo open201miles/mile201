@@ -174,8 +174,18 @@ python tools/ocean_dev.py --rollback <workspace>/ocean-dev.activation-log.json
 
 ## Local shared GUI chat
 
-Install the `201miles-chat` library in the runtime's Python environment and
-start the host with an explicitly selected local model:
+Install the `201miles-chat` library in the runtime's Python environment. A paired
+device then chooses the model without a restart:
+
+- `GET /api/chat-provider` lists the models that Ollama (`127.0.0.1:11434`) and LM Studio
+  (`127.0.0.1:1234`) offer on this computer, and the current choice.
+- `PUT /api/chat-provider` with `{"backend": "ollama", "model": "<name>"}` saves the choice
+  in the workspace. The provider must offer this model at that moment. Chat, roles and agents
+  use it at once. The route does not accept addresses.
+- `DELETE /api/chat-provider` removes the choice.
+
+The choice applies to the whole host, not to one device. For another port, name the model in
+the start command. It then takes priority, and the two routes above answer `409`:
 
 ```bash
 mile201 serve --gui-dist /path/to/verified/dist --control-port 0 \
@@ -260,8 +270,8 @@ definition then has a `chat_slot_id`. Requests to `/api/chat-control/*` with the
 `slot:<chat_slot_id>:<32 hex digits>` use the prompt of exactly this saved version.
 `GET /api/chat-control/history?slot_id=<chat_slot_id>` lists its conversations. The host
 refuses another model or fallback models with a reason. The editor calls the provider
-`ollama`. Start the host with `--gui-chat-backend lmstudio` (or
-`MILE201_GUI_CHAT_BACKEND`) if LM Studio serves the model.
+`ollama`. If LM Studio serves a model named in the start command, add
+`--gui-chat-backend lmstudio` (or `MILE201_GUI_CHAT_BACKEND`).
 
 **Agent profiles:** `Als Agent einrichten` records which saved version and which local model an
 agent uses. It accepts only the model of the local GUI chat and the mode `safe`. An edited role
