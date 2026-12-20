@@ -1,0 +1,91 @@
+import pytest
+from test_app import device_headers, local_client
+from test_gui_chat import CHAT, CHAT_ID, READY, local_provider
+
+import mile201.gui_chat as gui_chat
+from mile201.app import create_app
+
+PROVIDER = "/api/chat-provider"
+CHOICE = {"backend": "ollama", "model": "test-model"}
+
+
+@pytest.fixture
+def ollama(monkeypatch):
+    for name in ("BASE_URL", "MODEL", "BACKEND"):
+        monkeypatch.delenv(f"MILE201_GUI_CHAT_{name}", raising=False)
+    with local_provider() as (config, calls):
+        monkeypatch.setitem(gui_chat.DEFAULT_URLS, "ollama", config.base_url)
+        monkeypatch.setitem(gui_chat.DEFAULT_URLS, "lmstudio", "http://127.0.0.1:9/v1")  # Nothing answers there.
+        yield config, calls
+
+
+def _reason(client, auth):
+    return client.get(READY, params={"chat_id": CHAT_ID}, headers=auth).json()["reason_code"]
+
+
+def test_a_model_chosen_in_the_gui_works_at_once_and_after_a_restart(tmp_path, ollama):
+    pytest.importorskip("miles201_chat")
+    with local_client(create_app(workspace=tmp_path)) as client:
+        assert client.get(PROVIDER).status_code == 401
+        assert client.put(PROVIDER, json=CHOICE).status_code == 401
+        auth = device_headers(client)
+        assert client.get(PROVIDER, headers=auth).json() == {
+            "schema": "mile201.chat-provider.v1", "editable": True, "selected": None, "available": False,
+            "reason_code": "gui_chat_provider_not_configured",
+            "backends": [{"id": "ollama", "reachable": True, "models": ["test-model"]},
+                         {"id": "lmstudio", "reachable": False, "models": []}],
+        }
+        assert _reason(client, auth) == "gui_chat_provider_not_configured"
+
+        chosen = client.put(PROVIDER, headers=auth, json=CHOICE).json()
+        assert chosen["selected"] == CHOICE and chosen["available"] and chosen["reason_code"] is None
+        assert _reason(client, auth) is None
+        turn = client.post(CHAT, headers=auth, json={"chat_id": CHAT_ID, "prompt": "first"})
+        assert turn.json()["answer"] == "model reply to first"
+        offered = client.get("/api/system/workers/models", params={"backend": "ollama"}, headers=auth).json()
+        assert offered["models"] == ["test-model"]
+        assert client.get("/api/system/core-agents", headers=auth).json()["runtime_verified"] is True
+        capabilities = client.get("/api/gui/capabilities", headers=auth).json()
+        assert next(page for page in capabilities["pages"] if page["id"] == "chat")["status"] == "configured"
+
+    with local_client(create_app(workspace=tmp_path)) as client:
+        auth = device_headers(client)
+        assert client.get(PROVIDER, headers=auth).json()["selected"] == CHOICE
+        assert client.post(CHAT, headers=auth, json={"chat_id": CHAT_ID, "prompt": "again"}).status_code == 200
+        assert client.delete(PROVIDER, headers=auth).json()["selected"] is None
+        assert client.post(CHAT, headers=auth, json={"chat_id": CHAT_ID, "prompt": "gone"}).status_code == 503
+        assert client.get("/api/system/core-agents", headers=auth).json()["runtime_verified"] is False
+
+
+def test_only_a_model_the_local_provider_offers_can_be_chosen(tmp_path, ollama):
+    with local_client(create_app(workspace=tmp_path)) as client:
+        auth = device_headers(client)
+        for body, code in (
+            ({"backend": "lmstudio", "model": "test-model"}, 503),
+            ({"backend": "ollama", "model": "other-model"}, 422),
+            ({"backend": "openai", "model": "test-model"}, 422),
+            ({"backend": "ollama", "model": ""}, 422),
+            ({**CHOICE, "base_url": "http://192.0.2.1/v1"}, 422),  # The address cannot be set here.
+        ):
+            assert client.put(PROVIDER, headers=auth, json=body).status_code == code
+        assert client.get(PROVIDER, headers=auth).json()["selected"] is None
+
+
+def test_a_model_set_by_the_start_command_stays_and_a_damaged_choice_is_ignored(tmp_path, ollama):
+    config, _ = ollama
+    with local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as client:
+        auth = device_headers(client)
+        shown = client.get(PROVIDER, headers=auth).json()
+        assert shown["editable"] is False and shown["selected"] == CHOICE
+        for response in (client.put(PROVIDER, headers=auth, json=CHOICE), client.delete(PROVIDER, headers=auth)):
+            assert response.status_code == 409
+            assert response.json()["detail"] == "chat_provider_set_by_start_command"
+        routes = client.get("/api/gui/capabilities", headers=auth).json()["endpoints"]
+        assert [(route["method"], route["available"]) for route in routes if route["path"] == PROVIDER] == [
+            ("GET", True), ("PUT", False), ("DELETE", False),
+        ]
+        store = client.app.state.db
+    for damaged in ("text", {"backend": "other", "model": "m"}, {"backend": "ollama"}, {"backend": "ollama", "model": 5}):
+        store.set_kv(gui_chat.SAVED_PROVIDER, damaged)
+        with local_client(create_app(workspace=tmp_path)) as client:
+            assert client.get(PROVIDER, headers=device_headers(client)).json()["selected"] is None

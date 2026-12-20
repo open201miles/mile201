@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a chat model choice without a restart (`/api/chat-provider`): a paired device picks a model that Ollama or LM Studio offers on this computer. A model named in the start command still takes priority.
+
 - Added agent runs: `Lokal starten` runs an agent on the oldest open task of the highest priority that is assigned to it, with the local chat model and no tools. The result is appended to the task, which moves to `review`; a failed run blocks the task with a reason. One run at a time per host, an interrupted run reopens its task, and a role with a running agent cannot be deleted. Agents report `deletable`. `POST /api/slots` refuses agent IDs. The database schema moves to version 6 and only adds a table.
 
 - Added agent profiles: a paired device can set up an agent from a saved role with the local chat model (`/api/system/core-agents`). The host does not start agents yet. The database schema moves to version 5 and only adds a table.

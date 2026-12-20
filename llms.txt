@@ -20,6 +20,7 @@ It provides a self-contained Python package (`mile201`), a SQLite WAL database (
 - `src/mile201/scheduler.py`: manages schedule definitions in the `201miles-scheduler` store. The host does not run them.
 - `src/mile201/roles.py`: reads roles of installed public modules from pinned Git commits.
 - `src/mile201/blueprints.py`: private, versioned role definitions per paired device, also used for role chats.
+- `src/mile201/gui_chat.py`: local chat of the shared GUI and the choice of its model (`/api/chat-provider`).
 - `src/mile201/agent_profiles.py`: agents set up from a saved role.
 - `src/mile201/agent_runs.py`: runs such an agent on one task assigned to it with the local chat model (no tools) and appends the result to the task.
 - `src/mile201/cli.py`: CLI entry point (`mile201 init`, `mile201 status`, `mile201 doctor`, `mile201 serve`, `mile201 devices pair|list|revoke`).
