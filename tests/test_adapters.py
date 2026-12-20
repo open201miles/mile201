@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 import mile201.adapters as adapters_module
+from mile201 import __version__
 from mile201.adapters import (
     PUBLIC_ADAPTER_SPECS,
     AdapterRegistry,
@@ -562,3 +563,10 @@ def test_probe_adapters_returns_serializable_dicts() -> None:
         assert "state" in item
         owner = "13upto200" if item["module_id"] == "llm-note" else "open201miles"
         assert item["repo_url"].startswith(f"https://github.com/{owner}/")
+
+
+def test_the_running_host_is_never_missing(monkeypatch):
+    # A workspace starts the host from its own source folder, next to the installed package.
+    monkeypatch.setattr(adapters_module, "_discover_distribution", lambda _spec: None)
+    status = AdapterRegistry(profile="marker").probe_one("mile201")
+    assert (status.available, status.reason, status.version) == (True, None, __version__)

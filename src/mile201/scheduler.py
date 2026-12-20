@@ -120,8 +120,9 @@ class SchedulerConfiguration:
                 self._check(device, body)
             if operation in ("update", "delete"):
                 current = self._project(store, "get", identifier=identifier, credentials=(credential,))["trigger"]
-                if operation == "update" and isinstance(body.get("changes"), dict):
-                    self._check(device, {**current, **body["changes"]})
+                changes = body.get("changes") if operation == "update" else None
+                if isinstance(changes, dict) and changes != {"enabled": False}:  # Pausing needs no agent.
+                    self._check(device, {**current, **changes})
             return self._project(
                 store, operation, identifier=identifier, body=body, agent_id=agent_id, credentials=(credential,),
             )
@@ -130,9 +131,22 @@ class SchedulerConfiguration:
         except self.module.TriggerProjectionError as exc:
             raise HTTPException(exc.status, exc.detail()) from exc
 
+    def _crowded(self, schedule) -> bool:
+        """Whether a cron expression names minutes closer together than agents may start."""
+        if not isinstance(schedule, dict) or schedule.get("kind") != "cron":
+            return False
+        try:
+            minutes = sorted(self.module.schedules._field_values(schedule["expression"].split()[0], 0, 59))
+        except (ValueError, IndexError):
+            return False  # The module names what is wrong with the expression.
+        gaps = [later - earlier for earlier, later in zip(minutes, [*minutes[1:], minutes[0] + 60])]
+        return min(gaps) * 60 < MIN_AGENT_INTERVAL
+
     def _check(self, device: str, config: dict) -> None:
         _assert_configuration(config)
         if config.get("executor") == AGENT_EXECUTOR:
+            if self._crowded(config.get("schedule")):
+                raise _error(422, "invalid", "schedule_interval_too_short")
             if self.routines is None:
                 raise _error(422, "invalid", "schedule_action_not_supported")
             self.routines.check_agent(device, config.get("agent_id"))

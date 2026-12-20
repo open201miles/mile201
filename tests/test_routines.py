@@ -89,8 +89,8 @@ def test_a_due_schedule_gives_its_agent_one_task_and_the_agent_works_on_it(works
 
         _round(client, seconds=1801)
         assert len(_tasks(client)) == 2
-        assert "Morgenbriefing" not in _tasks(client)[1]["description"]  # Earlier results are not fed back.
         _ended(client, _tasks(client)[1]["id"])
+        assert "Offene Aufgaben (1):" in calls[1]["messages"][-1]["content"]  # Earlier results are not fed back.
 
 
 @pytest.mark.parametrize("schedule", [
@@ -213,6 +213,8 @@ def test_a_lost_agent_or_device_ends_the_schedule_with_a_reason(workspace):
         client.headers.update(reader)
         _round(client, seconds=901)
         assert {_last(client, name)["reason_code"] for name in ("kept", "gone")} == {"agent_missing"}
+        pause = {"expected_version": 1, "changes": {"enabled": False}}
+        assert client.put(f"{TRIGGERS}/gone", json=pause).status_code == 200
         assert _tasks(client) == [] and calls == []
 
 
@@ -227,8 +229,12 @@ def test_only_a_complete_order_for_an_own_agent_is_accepted(workspace):
             {"payload": {"title": "Morgen", "text": "Los", "command": "x"}},
             {"payload": {"title": "Morgen", "text": "Los", "include_tasks": "yes"}},
             {"schedule": {"kind": "interval", "seconds": 299}}, {"authorities": [{"source": "other"}]},
+            {"schedule": {"kind": "cron", "expression": "* * * * *"}},
+            {"schedule": {"kind": "cron", "expression": "0,4,30 7 * * *"}},
         ):
             assert client.post(TRIGGERS, json={**good, **changes}).status_code == 422, changes
+        never = {"schedule": {"kind": "cron", "expression": "never"}}
+        assert client.post(TRIGGERS, json={**good, **never}).status_code == 400
         assert client.post(TRIGGERS, headers=peer, json=good).status_code == 422
         assert client.get(TRIGGERS).json()["triggers"] == []
 
@@ -236,8 +242,11 @@ def test_only_a_complete_order_for_an_own_agent_is_accepted(workspace):
         item = f"{TRIGGERS}/{good['id']}"
         for changes in ({"payload": {}}, {"executor": "noop"}, {"agent_id": "assistant"}):
             assert client.put(item, json={"expected_version": 1, "changes": changes}).status_code == 422, changes
-        assert client.put(item, headers=peer, json={"expected_version": 1, "changes": {"enabled": False}}).status_code == 422
-        assert client.put(item, json={"expected_version": 1, "changes": {"enabled": False}}).status_code == 200
+        # Any device may pause a schedule, as it may delete it. Only the owner of the agent starts it again.
+        assert client.put(item, headers=peer, json={"expected_version": 1, "changes": {"enabled": False}}).status_code == 200
+        assert client.put(item, headers=peer, json={"expected_version": 2, "changes": {"enabled": True}}).status_code == 422
+        every_five = {"enabled": True, "schedule": {"kind": "cron", "expression": "*/5 * * * *"}}
+        assert client.put(item, json={"expected_version": 2, "changes": every_five}).status_code == 200
 
 
 def test_the_host_runs_rounds_by_itself_and_goes_on_after_a_broken_one(workspace, monkeypatch):

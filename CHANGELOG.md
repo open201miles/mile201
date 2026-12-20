@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The module list of a `marker` workspace no longer calls the running host itself missing.
+
+- Cron expressions for agents keep the five minutes between appointments too, a schedule whose agent is gone can be paused, and the host no longer works through missed appointments while it stops.
+
 - Schedules start agents: a definition with the executor `agent` creates one task for an agent at each appointment and starts it (`/api/agent-triggers`, `/api/scheduler/status`). `supported_executor` and `worker_started` in the status gave way to `supported_executors` and `appointments`. Definitions with `noop` stay stored and are not run. The database schema moves to version 7 and only adds a table.
 
 - The host starts while its database is busy and gives back the task of an interrupted run as soon as it can write.

@@ -241,7 +241,7 @@ because agents have no tools. The result waits in the task for review.
   the schedule was last changed.
 - While the task of an earlier appointment waits or runs, the next one is skipped.
 - A run that failed, was stopped or was interrupted is not repeated by itself.
-- Intervals are at least 300 seconds. With two hosts on one workspace, the first one runs
+- Appointments are at least five minutes apart, with intervals and with cron expressions. With two hosts on one workspace, the first one runs
   the schedules.
 
 `GET /api/scheduler/status` reports per schedule the next appointment and what came of the

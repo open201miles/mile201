@@ -95,7 +95,7 @@ class Routines:
         if jobs:
             service = self.scheduler.module.SchedulerService(store, f"mile201-{self.runs.instance}", self._registry)
             for _ in range(CATCH_UP_STEPS):
-                if not service.tick(now=now, job_ids=[job["id"] for job in jobs]):
+                if self._closed.is_set() or not service.tick(now=now, job_ids=[job["id"] for job in jobs]):
                     break
         self._start_next(store)
 
