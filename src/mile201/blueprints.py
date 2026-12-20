@@ -241,7 +241,8 @@ class BlueprintStore:
         base = self.revision(conn, row["id"], row["version"])
         if lineage != {"blueprint_id": row["id"], "version": row["version"], "sha256": base["snapshot_sha256"]}:
             raise HTTPException(409, "blueprint_version_conflict")
-        return {**self.source_from_existing(payload, base["snapshot"]), "derived_from": lineage}
+        return {**self.source_from_existing(payload, base["snapshot"]),
+                "module_role_origin": payload.get("module_role_origin"), "derived_from": lineage}
 
     def save(self, device: str, payload: dict) -> dict:
         expected = _expected(payload)

@@ -77,7 +77,11 @@ def test_blueprint_history_restore_and_native_copy_are_device_owned(tmp_path):
             **copy, "derived_from": {**source, "sha256": "0" * 64},
         }).status_code == 409
         duplicate = client.post(BLUEPRINTS, headers=owner, json=copy).json()
-        assert client.get(f"{BLUEPRINTS}/{duplicate['id']}", headers=owner).json()["derived_from"] == source
+        copied = client.get(f"{BLUEPRINTS}/{duplicate['id']}", headers=owner).json()
+        assert copied["derived_from"] == source
+        # The GUI confirms a copy only when it carries no origin of its own.
+        assert copied["module_role_origin"] is None
+        assert copied["verified_module_role_source"] == original["verified_module_role_source"]
         assert client.delete(url, headers=owner, params={"expected_version": 3}).status_code == 200
         assert client.get(url, headers=owner).status_code == 404
         assert client.post(BLUEPRINTS, headers=owner, json=edit).status_code == 404
