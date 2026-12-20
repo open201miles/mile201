@@ -198,6 +198,9 @@ class AgentRuns:
                     code, text = "agent_run_model_failed", "Das lokale Modell hat nicht geantwortet."
         except asyncio.TimeoutError:
             code, text = "agent_run_timeout", "Das lokale Modell hat nicht rechtzeitig geantwortet."
+        except HTTPException as exc:
+            if str(exc.detail).startswith("agent_memory_"):
+                code, text = "agent_run_memory_unavailable", "Die Merksätze des Agenten waren nicht lesbar."
         except Exception:  # The run must end in a state a person can see, whatever went wrong.
             pass
         self._until_written(self._finish, generation, state, code, text, name)

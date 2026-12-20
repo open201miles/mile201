@@ -19,6 +19,7 @@ from mile201.adapters import AdapterRegistry
 from mile201.blueprints import BlueprintStore, DeviceID, _body
 
 MEMORY_SCHEMA = "mile201.agent-memory.v1"
+MODULE_IDS = ("usmc", "USMC")  # Default catalog, marker profile.
 MAX_ENTRY_CHARS = 1_000
 MAX_TOTAL_CHARS = 8_000  # The notes travel with every prompt, so they must leave room for the task.
 
@@ -28,7 +29,8 @@ AgentID = Annotated[str, ApiPath(pattern="^system-blueprint-[1-9][0-9]{0,15}$")]
 class AgentMemory:
     def __init__(self, database_path: Path, adapters: AdapterRegistry) -> None:
         self.path = database_path.with_name(database_path.name + ".memory.db")
-        client = getattr(adapters.get_loaded_module("usmc"), "USMCClient", None)
+        module_id = next((name for name in MODULE_IDS if name in adapters.module_ids), MODULE_IDS[0])
+        client = getattr(adapters.get_loaded_module(module_id), "USMCClient", None)
         self.client = client if hasattr(client, "delete_memory_entry") else None
         self.reason = None if self.client else "agent_memory_module_unavailable"
         self._lock = Lock()
@@ -54,7 +56,10 @@ class AgentMemory:
         with self._lock:  # Two saves at once must not pass the limit together.
             if sum(len(entry["content"]) for entry in self.entries(blueprint_id)) + len(content) > MAX_TOTAL_CHARS:
                 raise HTTPException(409, "agent_memory_full")
-            self.path.touch(mode=0o600)
+            try:
+                self.path.touch(mode=0o600)
+            except OSError as exc:
+                raise HTTPException(503, "agent_memory_store_unavailable") from exc
             with self._open(blueprint_id) as (client, _agent_id):
                 client.add_working(content)
 

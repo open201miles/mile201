@@ -73,3 +73,20 @@ def test_without_usmc_agents_still_run_and_the_reason_is_named(workspace, monkey
         run = _finished(client, headers, agent, _start(client, headers, agent))
         assert run["execution"]["state"] == "completed"
         assert client.delete(f"{BLUEPRINTS}/{agent}?expected_version=1", headers=headers).status_code == 200
+
+
+@pytest.mark.parametrize("profile", (None, "marker"))
+def test_both_catalogs_offer_the_memory(tmp_path, profile):
+    memory = AgentMemory(tmp_path / "mile201.db", AdapterRegistry(profile=profile))
+    memory.add(1, "Antworte kurz.")
+    assert memory.reason is None and [entry["content"] for entry in memory.entries(1)] == ["Antworte kurz."]
+
+
+def test_a_run_names_unreadable_notes_as_its_reason(workspace):  # noqa: F811
+    with model_server() as (config, calls, _), local_client(_app(workspace, config)) as client:
+        headers = device_headers(client)
+        agent = _agent(client, headers)
+        AgentMemory(client.app.state.db.path, client.app.state.adapters).path.write_bytes(b"not a database" * 100)
+        _task(client, headers, "Zusammenfassen", f"system-blueprint-{agent}")
+        run = _finished(client, headers, agent, _start(client, headers, agent))
+        assert run["execution"]["error_code"] == "agent_run_memory_unavailable" and calls == []
