@@ -1,5 +1,6 @@
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 from test_app import device_headers, local_client
@@ -124,6 +125,24 @@ def test_invalid_or_unavailable_notes_fail_closed_and_never_adopt_foreign_file(t
         assert client.get(NOTES, headers=auth).status_code == 503
         with sqlite3.connect(path) as inspection:
             assert inspection.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [("unrelated",)]
+
+
+@pytest.mark.parametrize("step", ["touch", "schema", "rename"])
+def test_a_crash_while_creating_the_store_does_not_lock_the_device_out(tmp_path, monkeypatch, step):
+    public = pytest.importorskip("llm_note")
+    with local_client(create_app(workspace=tmp_path), raise_server_exceptions=False) as client:
+        auth = device_headers(client)
+        target = {"touch": (Path, "touch"), "schema": (public.NoteStore, "_init_schema"), "rename": (Path, "rename")}
+
+        def die(*_args, **_kwargs):
+            raise KeyError("power loss") if step == "schema" else OSError("power loss")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(*target[step], die)
+            assert client.post(NOTES, headers=auth, json=_note()).status_code >= 400
+        assert client.get(NOTES, headers=auth).json()["entries"] == []
+        assert client.post(NOTES, headers=auth, json=_note()).status_code == 201
+        assert client.get(NOTES, headers=auth).json()["stats"]["total"] == 1
 
 
 def test_concurrent_first_writes_share_only_the_same_device_store(tmp_path):

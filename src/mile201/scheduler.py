@@ -155,7 +155,7 @@ def _assert_timed_configuration(config: dict) -> None:
     if "timezone" in schedule:
         try:
             ZoneInfo(schedule["timezone"])
-        except (ValueError, ZoneInfoNotFoundError) as exc:
+        except (ValueError, OSError, ZoneInfoNotFoundError) as exc:  # OSError: a region folder such as "Europe"
             raise _error(422, "invalid", "invalid_schedule_timezone") from exc
 
 

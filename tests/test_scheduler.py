@@ -103,6 +103,7 @@ def test_protected_scheduler_refuses_executors_credentials_invalid_schedules_and
             _draft(schedule={"kind": "interval", "seconds": 5, "extra": 1}),
             _draft(schedule={"kind": "cron", "expression": "text", "timezone": "UTC"}),
             _draft(schedule={"kind": "daily", "time": "09:00", "timezone": "Invalid/Zone"}),
+            _draft(schedule={"kind": "daily", "time": "09:00", "timezone": "Europe"}),
             _draft(schedule={"kind": "once", "at": "2027-01-01T10:00:00"}),
             _draft(agent_id=credential),
         )
