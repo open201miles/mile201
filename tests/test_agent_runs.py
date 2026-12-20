@@ -108,6 +108,15 @@ def _finished(client, headers, blueprint_id, started):
     raise AssertionError("run did not end")
 
 
+def _model_busy(calls, count):
+    """Wait until the model has received `count` requests: the run has read its task by then."""
+    for _ in range(400):
+        if len(calls) >= count:
+            return
+        time.sleep(0.05)
+    raise AssertionError("the model got no request")
+
+
 def _task_now(client, task_id):
     return client.get(f"{TASKS}/{task_id}").json()["task"]
 
@@ -248,6 +257,7 @@ def test_edits_during_a_run_survive_and_a_moved_task_keeps_its_status(workspace)
             agent = _agent(client, owner)
             edited = _task(client, owner, "HANG one", "review-documentation", description="Before.")
             started = _start(client, owner, agent)
+            _model_busy(calls, 1)
             assert _task_now(client, edited)["status"] == "in_progress"
             patched = client.patch(f"{TASKS}/{edited}", headers=owner, json={"description": "Before. My edit.", "priority": "high"})
             assert patched.status_code == 200
@@ -260,6 +270,7 @@ def test_edits_during_a_run_survive_and_a_moved_task_keeps_its_status(workspace)
             release.clear()
             moved = _task(client, owner, "HANG two", "review-documentation")
             started = _start(client, owner, agent, "m" * 32)
+            _model_busy(calls, 2)
             assert client.patch(f"{TASKS}/{moved}", headers=owner, json={"status": "cancelled"}).status_code == 200
             release.set()
             _finished(client, owner, agent, started)
@@ -269,6 +280,7 @@ def test_edits_during_a_run_survive_and_a_moved_task_keeps_its_status(workspace)
             release.clear()
             grown = _task(client, owner, "HANG three", "review-documentation")
             started = _start(client, owner, agent, "g" * 32)
+            _model_busy(calls, 3)
             assert client.patch(f"{TASKS}/{grown}", headers=owner, json={"description": "y" * LIMIT}).status_code == 200
             release.set()
             run = _finished(client, owner, agent, started)
@@ -312,6 +324,7 @@ def test_one_run_at_a_time_no_delete_meanwhile_and_a_dead_host_gives_the_task_ba
             hung = _task(client, owner, "HANG", "review-documentation", description="Mine.")
             queued = _task(client, owner, "Next", "review-documentation")
             started = _start(client, owner, agent)
+            _model_busy(calls, 1)
             running, = client.get(AGENTS, headers=owner).json()["agents"]
             assert (running["running"], running["deletable"]) == (True, False)
             assert _start(client, owner, agent, "q" * 32).json()["detail"].startswith("agent_run_already_active")
