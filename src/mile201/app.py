@@ -56,6 +56,7 @@ from mile201.gui_chat import (
 from mile201.gui_dist import MANIFEST, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
 from mile201.notes import DeviceNotes, build_notes_router
 from mile201.roles import RoleLibrary, build_role_router
+from mile201.routines import Routines
 from mile201.scheduler import SchedulerConfiguration, build_scheduler_router
 
 RUNTIME_VERSION = "0.1.0"
@@ -572,14 +573,16 @@ def create_app(
 
     require_auth = _make_auth_dependency(token)
 
-    runs = None
+    runs = routines = None
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if runs:
             runs.open()
+            routines.open()
         yield
         if runs:
+            routines.close()
             runs.close()
 
     app = FastAPI(title=title, version=RUNTIME_VERSION, lifespan=lifespan)
@@ -622,6 +625,7 @@ def create_app(
         memory = AgentMemory(store.path, registry)
         runs = AgentRuns(store, blueprints, chat, memory)
         blueprints.runner = runs
+        app.state.routines = routines = Routines(scheduler, runs)
         app.include_router(build_agent_run_router(runs))
         app.include_router(build_agent_memory_router(blueprints, memory))
 
