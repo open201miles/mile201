@@ -257,10 +257,32 @@ refuses another model or fallback models with a reason. The editor calls the pro
 **Agent profiles:** `Als Agent einrichten` records which saved version and which local model an
 agent uses. It accepts only the model of the local GUI chat and the mode `safe`. An edited role
 leaves the agent on its old version until you update it. Deleting the role removes the agent.
-**The host does not start agents yet.** `GET /api/system/core-agents` therefore reports
-`runtime_verified: false`, and the GUI shows the status as unknown.
 
-The agents page of the GUI lists the profiles through `GET /api/slots`, by ID and as disabled.
+**Agent runs:** An agent works on one task at a time with the local chat model, without any tools.
+`Lokal starten` (`POST /api/agent-studio/blueprints/{id}/start`) takes the oldest open task of the
+highest priority whose assignee is the agent's ID (`system-blueprint-<id>`) or the name or title of its
+role (case and surrounding spaces ignored). A name that two agents of the device share names neither.
+The model answers once with the saved role prompt. The answer is appended to the task description
+below a separator line with the agent name and time, and the task moves to `review`. A person accepts
+it, the agent never sets `done`. Unassigned tasks and tasks assigned to someone else are never touched.
+
+- The GUI shows the start button only when `GET /api/system/core-agents` reports `runtime_verified: true`
+  for the agent. That needs the local chat model, `201miles-chat` and a role kind `hintergrund_worker`,
+  `task_worker`, `boss_routing` or `expert_role`; other kinds stay configured only.
+- One run at a time per host (a second start gives 409). The same `start_request_id` returns the
+  existing receipt. `GET /api/agent-studio/blueprints/{id}/runs/{generation}` reads a run, including the
+  full result, for the device that started it.
+- If the model is missing, does not answer within five minutes, wants tools or the task is too long
+  for it (over 16,000 characters), the task becomes `blocked` with a short reason and keeps its text.
+  A task edited meanwhile keeps the edit, and a status a person set meanwhile stays. The task text is
+  never cut. A result that does not fit the 20,000 characters of a task description is cut with a note,
+  or left out if there is no room, and stays complete in the run.
+- A host that dies mid-run marks the run `interrupted` on its next start and opens the task again.
+  Stopping the host does not wait for the model. There is no abort and no retry.
+- A role with a running agent cannot be deleted (`409 agent_run_active`). While no run is active the
+  agent reports `deletable: true`. `POST /api/slots` refuses agent IDs (`422`).
+
+The agents page of the GUI lists the profiles through `GET /api/slots`, by ID.
 GUI 0.2.45 has no button for the role chat yet.
 
 ## HTTP & Control APIs
@@ -283,7 +305,9 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `GET`, `PUT`, `DELETE` | `/api/agent-triggers/{id}` | `:8000` | Read, edit or delete a definition with `expected_version` CAS |
 | `GET` | `/api/scheduler/status` | `:8000` | Availability of the schedule store and execution state |
 | `GET` | `/api/agenten/library` | `:8000` | Roles of installed public modules |
-| `GET` | `/api/system/core-agents` | `:8000` | Agent profiles of the paired device (configured, not running) |
+| `GET` | `/api/system/core-agents` | `:8000` | Agent profiles of the paired device, with `runtime_verified`, `running` and `deletable` |
+| `POST` | `/api/agent-studio/blueprints/{id}/start` | `:8000` | Run the agent on the next task assigned to it |
+| `GET` | `/api/agent-studio/blueprints/{id}/runs/{generation}` | `:8000` | Read one run and its result |
 | `POST` | `/api/agent-studio/blueprints/{id}/materialize` | `:8000` | Set up or update an agent from a saved role |
 | `GET`, `POST` | `/api/agent-studio/blueprints` | `:8000` | List or save role definitions of the paired device |
 | `GET`, `DELETE` | `/api/agent-studio/blueprints/{id}` | `:8000` | Read or delete a role definition with `expected_version` CAS |

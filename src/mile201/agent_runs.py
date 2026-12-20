@@ -1,0 +1,248 @@
+"""Runs an agent a paired device set up: it works on one task assigned to it with the local chat model.
+
+The agent gets no tools. It answers once with its saved role prompt, and the answer is appended to the task, which
+then waits for a person in review. A run that dies with the host is marked interrupted on the next start and its
+task is open again.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timezone
+from typing import Annotated
+
+from fastapi import APIRouter, HTTPException, Path, Request
+from starlette.concurrency import run_in_threadpool
+
+from mile201.adapters import AdapterRegistry
+from mile201.agent_profiles import _configuration_version
+from mile201.blueprints import BlueprintStore, DeviceID, PathID, _body, _expected
+from mile201.db import TASK_DESCRIPTION_LIMIT, Mile201DB, TaskConflictError, _utc_now
+from mile201.gui_chat import GuiChatConfig, LoopbackModel, ask_model, model_reason
+
+RUN_SCHEMA = "bach.worker-execution.v1"
+ROLES = frozenset({"hintergrund_worker", "task_worker", "boss_routing", "expert_role"})  # What a safe agent may be.
+RUN_TIMEOUT_SECONDS = 300.0
+MAX_RESULT_CHARS = 100_000
+PRIORITY_RANK = {"critical": 0, "high": 1, "normal": 2, "low": 3}
+REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
+NO_TASK = ("agent_run_no_task_assigned: Keine offene Aufgabe zugewiesen. Trage im Taskboard bei einer offenen "
+           "Aufgabe als Zuständigen „{names}“ ein.")  # The shared GUI shows this text as it is.
+
+
+def _norm(value: str) -> str:
+    return value.strip().casefold()
+
+
+def _append(description: str, header: str, body: str) -> tuple[str, bool]:
+    """Add the body to the description without ever cutting the description. Returns the text and whether the body was cut."""
+    room = TASK_DESCRIPTION_LIMIT - len(description) - len(header)
+    if room >= len(body):
+        return description + header + body, False
+    notice = "\n[… gekürzt, vollständig im Laufbeleg]"
+    if room > len(notice) + 100:
+        return description + header + body[: room - len(notice)] + notice, True
+    return description, True
+
+
+class AgentRuns:
+    def __init__(
+        self, db: Mile201DB, store: BlueprintStore, adapters: AdapterRegistry, config: GuiChatConfig | None,
+        unavailable: str | None,
+    ) -> None:
+        self.db, self.store, self.config, self.unavailable = db, store, config, unavailable
+        self.instance = uuid.uuid4().hex
+        self.chat_module = adapters.get_loaded_module("201miles-chat") if unavailable is None else None
+        self.provider = LoopbackModel(config) if unavailable is None and config else None
+        self._recover()
+
+    def reason(self, snapshot: dict, profile) -> str | None:
+        """Why this agent cannot run on this host, or None."""
+        if self.unavailable:
+            return self.unavailable
+        if snapshot["persona_role"] not in ROLES:
+            return "agent_run_role_not_permitted"
+        execution = {"backend": profile["backend"], "model": profile["model"]}
+        return model_reason(execution, snapshot["persona_prompt"], self.config, self.chat_module)
+
+    # -- start ---------------------------------------------------------------------------------------------
+    def start(self, device: str, blueprint_id: int, payload: dict) -> dict:
+        expected = _expected(payload, creation_allowed=False)
+        request_id = payload.get("start_request_id")
+        if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
+            raise HTTPException(422, "invalid_start_request_id")
+        with self.store.transaction(write=True) as conn:
+            blueprint = self.store.find(conn, device, blueprint_id=blueprint_id)
+            prior = conn.execute("SELECT * FROM device_agent_runs WHERE blueprint_id=? AND start_request_id=?",
+                                 (blueprint_id, request_id)).fetchone()
+            if prior:
+                return self._response(prior)
+            agents = self.store.agents(conn, device)
+            agent = next((item for item in agents if item["blueprint_id"] == blueprint_id), None)
+            if agent is None:
+                raise HTTPException(404, "agent_not_set_up")
+            if blueprint["version"] != expected or payload.get("configuration_version") != _configuration_version(device, agents):
+                raise HTTPException(409, "agent_profile_configuration_conflict")
+            if agent["runtime_reason_code"]:
+                raise HTTPException(409, agent["runtime_reason_code"])
+            task = self._next_task(conn, agents, blueprint_id, agent["name"])
+            run = {"generation": uuid.uuid4().hex, "service_instance": self.instance, "blueprint_id": blueprint_id,
+                   "start_request_id": request_id, "task_id": task["id"], "state": "running", "error_code": None,
+                   "result": None, "started_at": _utc_now(), "finished_at": None}
+            try:
+                conn.execute(f"INSERT INTO device_agent_runs VALUES ({','.join('?' * len(run))})", tuple(run.values()))
+            except sqlite3.IntegrityError as exc:
+                raise HTTPException(409, "agent_run_already_active: Auf diesem Host läuft schon ein Agent.") from exc
+            # Claim the task in the same transaction: nobody else can take it or have changed it in between.
+            claimed = conn.execute(
+                "UPDATE tasks SET status='in_progress', version=version+1, updated_at=? WHERE id=? AND version=? AND status='open'",
+                (_utc_now(), task["id"], task["version"]),
+            ).rowcount
+            if not claimed:
+                raise HTTPException(409, "agent_run_task_changed")
+        try:
+            threading.Thread(target=self._execute, args=(run["generation"],), daemon=True).start()
+        except RuntimeError:
+            self._finish(run["generation"], "blocked", "agent_run_not_started", "Der Lauf konnte nicht gestartet werden.")
+        return self._response(run)
+
+    def _next_task(self, conn, agents: list[dict], blueprint_id: int, title: str) -> sqlite3.Row:
+        """The oldest open task of the highest priority that names this agent. A name two agents share names neither."""
+        owners: dict[str, set[int]] = {}
+        for item in agents:
+            snapshot = self.store.revision(conn, item["blueprint_id"], item["blueprint_version"])["snapshot"]
+            for alias in (item["id"], snapshot["title"], snapshot["name"]):
+                owners.setdefault(_norm(alias), set()).add(item["blueprint_id"])
+        mine = {alias for alias, ids in owners.items() if ids == {blueprint_id}}
+        candidates = [row for row in conn.execute(
+            "SELECT id, version, priority, created_at, assignee FROM tasks WHERE status='open'",
+        ) if _norm(row["assignee"]) in mine]
+        if not candidates:
+            raise HTTPException(409, NO_TASK.format(names=f"system-blueprint-{blueprint_id}“ oder „{title}"))
+        return min(candidates, key=lambda row: (PRIORITY_RANK[row["priority"]], row["created_at"], row["id"]))
+
+    # -- the run -------------------------------------------------------------------------------------------
+    def _execute(self, generation: str) -> None:
+        state, code, text = "blocked", "agent_run_failed", "Der Lauf ist an einem internen Fehler gescheitert."
+        name = "Agent"
+        try:
+            with self.store.transaction() as conn:
+                run = conn.execute("SELECT * FROM device_agent_runs WHERE generation=?", (generation,)).fetchone()
+                profile = conn.execute("SELECT * FROM device_agent_profiles WHERE blueprint_id=?",
+                                       (run["blueprint_id"],)).fetchone()
+                snapshot = self.store.revision(conn, run["blueprint_id"], profile["blueprint_version"])["snapshot"]
+            name = snapshot["title"]
+            task = self.db.get_task(run["task_id"])
+            prompt = f"{task['title']}\n\n{task['description']}".strip()
+            persona = snapshot["persona_prompt"]
+            runtime = self.chat_module.ChatRuntime  # The task text is never cut to fit: too long is a reason to block.
+            if len(prompt) > getattr(runtime, "MAX_MESSAGE_CHARS", 16_000) or len(persona) + len(prompt) + 2_000 > runtime.MAX_CONTEXT_CHARS:
+                code, text = "agent_run_task_too_long", "Die Aufgabe ist für das Modell zu lang. Kürze den Text oder teile die Aufgabe."
+            else:
+                result = asyncio.run(asyncio.wait_for(
+                    ask_model(self.chat_module, self.provider, persona, prompt, generation), RUN_TIMEOUT_SECONDS))
+                if result.ok:
+                    state, code, text = "completed", None, result.answer[:MAX_RESULT_CHARS]
+                elif result.status == "input_limit":
+                    code, text = "agent_run_task_too_long", "Die Aufgabe ist für das Modell zu lang. Kürze den Text oder teile die Aufgabe."
+                elif result.status == "tool_limit":
+                    code, text = "agent_run_model_requested_tools", "Das Modell wollte Werkzeuge nutzen. Agenten laufen ohne Werkzeuge."
+                else:
+                    code, text = "agent_run_model_failed", "Das lokale Modell hat nicht geantwortet."
+        except asyncio.TimeoutError:
+            code, text = "agent_run_timeout", "Das lokale Modell hat nicht rechtzeitig geantwortet."
+        except Exception:  # The run must end in a state a person can see, whatever went wrong.
+            pass
+        self._finish(generation, state, code, text, name)
+
+    def _finish(self, generation: str, state: str, code: str | None, text: str, name: str = "Agent") -> None:
+        with self.db._connect() as conn:
+            run = conn.execute("SELECT * FROM device_agent_runs WHERE generation=?", (generation,)).fetchone()
+        if run["state"] != "running":  # Marked interrupted meanwhile: the task belongs to whoever has it now.
+            return
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        header = f"\n\n--- {name} · {stamp} ---\n"
+        body = text if state == "completed" else f"Blockiert: {text}"
+
+        def settle(task: dict) -> dict:
+            description, cut = _append(task["description"], header, body)
+            note = {"run": generation, "state": state, "error_code": code, "reason": None if state == "completed" else text,
+                    "result_cut": cut}
+            changes = {"description": description, "metadata": {**task["metadata"], "agent_run": note}}
+            if task["status"] == "in_progress":  # A person who moved the task meanwhile keeps their status.
+                changes["status"] = "review" if state == "completed" else "blocked"
+            return changes
+
+        self._revise(run["task_id"], settle)
+        self._close(generation, state, code, text)
+
+    def _close(self, generation: str, state: str, code: str | None, result: str) -> None:
+        with self.db._connect() as conn:
+            conn.execute("UPDATE device_agent_runs SET state=?, error_code=?, result=?, finished_at=? "
+                         "WHERE generation=? AND state='running'", (state, code, result, _utc_now(), generation))
+
+    def _revise(self, task_id: int, change) -> None:
+        """Change a task from its current text. A concurrent edit makes the change start over from that edit."""
+        for _ in range(5):
+            task = self.db.get_task(task_id)
+            changes = change(task) if task else None
+            if changes is None:
+                return
+            try:
+                self.db.update_task(task_id, expected_version=task["version"], **changes)
+                return
+            except TaskConflictError:
+                continue
+
+    def _recover(self) -> None:
+        """A run still marked running belongs to a host that died: mark it and give its task back."""
+        with self.db._connect() as conn:
+            stale = conn.execute("SELECT generation, task_id FROM device_agent_runs WHERE state='running'").fetchall()
+        for row in stale:
+            def reopen(task: dict, generation: str = row["generation"]) -> dict | None:
+                if task["status"] != "in_progress":
+                    return None
+                note = {"run": generation, "state": "interrupted", "error_code": "agent_run_interrupted"}
+                return {"status": "open", "metadata": {**task["metadata"], "agent_run": note}}
+
+            self._revise(row["task_id"], reopen)
+            self._close(row["generation"], "interrupted", "agent_run_interrupted", "Der Host wurde während des Laufs beendet.")
+
+    # -- what the GUI reads --------------------------------------------------------------------------------
+    @staticmethod
+    def _response(run) -> dict:
+        terminal = run["state"] != "running"
+        return {"success": True, "runtime_verified": True, "execution": {
+            "schema": RUN_SCHEMA, "worker_id": f"system-blueprint-{run['blueprint_id']}",
+            "start_request_id": run["start_request_id"], "service_instance": run["service_instance"],
+            "generation": run["generation"], "state": run["state"], "error_code": run["error_code"],
+            "task_id": run["task_id"], "terminal": terminal, "worker_thread_started": True,
+        }}
+
+    def read(self, device: str, blueprint_id: int, generation: str) -> dict:
+        with self.store.transaction() as conn:
+            self.store.find(conn, device, blueprint_id=blueprint_id, include_deleted=True)
+            run = conn.execute("SELECT * FROM device_agent_runs WHERE generation=? AND blueprint_id=?",
+                               (generation, blueprint_id)).fetchone()
+        if run is None:
+            raise HTTPException(404, "agent_run_not_found")
+        return {**self._response(run), "result": run["result"], "started_at": run["started_at"],
+                "finished_at": run["finished_at"]}
+
+
+def build_agent_run_router(runs: AgentRuns) -> APIRouter:
+    router = APIRouter(prefix="/api/agent-studio")
+
+    @router.post("/blueprints/{blueprint_id}/start")
+    async def start(blueprint_id: PathID, request: Request, device: DeviceID) -> dict:
+        return await run_in_threadpool(runs.start, device, blueprint_id, await _body(request))
+
+    @router.get("/blueprints/{blueprint_id}/runs/{generation}")
+    def read(blueprint_id: PathID, generation: Annotated[str, Path(pattern="^[a-f0-9]{32}$")], device: DeviceID) -> dict:
+        return runs.read(device, blueprint_id, generation)
+
+    return router

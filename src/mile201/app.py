@@ -19,9 +19,11 @@ from starlette.concurrency import run_in_threadpool
 
 from mile201.adapters import AdapterRegistry
 from mile201.agent_profiles import MODEL_MISSING, build_agent_profile_router
+from mile201.agent_runs import AgentRuns, build_agent_run_router
 from mile201.blueprints import BlueprintStore, build_blueprint_router
 from mile201.db import (
     SCHEMA_VERSION,
+    TASK_DESCRIPTION_LIMIT,
     VALID_FACKEL_PREFS,
     VALID_MESSAGE_ROLES,
     VALID_MODES,
@@ -62,7 +64,7 @@ def _utc_now() -> str:
 # ----------------------------------------------------------------------
 class TaskCreateRequest(BaseModel):
     title: str = Field(..., min_length=1, max_length=500)
-    description: str = Field(default="", max_length=20000)
+    description: str = Field(default="", max_length=TASK_DESCRIPTION_LIMIT)
     status: str = Field(default="open")
     priority: str = Field(default="normal")
     assignee: str = Field(default="", max_length=200)
@@ -72,7 +74,7 @@ class TaskCreateRequest(BaseModel):
 
 class TaskUpdateRequest(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=500)
-    description: str | None = Field(default=None, max_length=20000)
+    description: str | None = Field(default=None, max_length=TASK_DESCRIPTION_LIMIT)
     status: str | None = Field(default=None)
     priority: str | None = Field(default=None)
     assignee: str | None = Field(default=None, max_length=200)
@@ -364,6 +366,8 @@ def build_control_router(
 
     @router.post("/api/slots", dependencies=[Depends(require_auth)])
     def api_update_slot(body: SlotUpdateRequest) -> dict[str, Any]:
+        if body.slot_id.startswith("system-blueprint-"):
+            raise HTTPException(status_code=422, detail="agent_profile_slot_read_only")  # Agents change on their role.
         slots = dict(db.get_kv("runtime.slots", {}))
         current = dict(slots.get(body.slot_id, {})) if isinstance(slots.get(body.slot_id), dict) else {}
         current.update(body.updates)
@@ -594,6 +598,10 @@ def create_app(
         blueprints=blueprints,
     )
     app.include_router(chat_router)
+    if blueprints is not None:
+        runs = AgentRuns(store, blueprints, registry, chat_config, chat_unavailable)
+        blueprints.runner = runs
+        app.include_router(build_agent_run_router(runs))
 
     # ---- Tasks API ----------------------------------------------------
     @app.get("/api/tasks")
@@ -902,6 +910,14 @@ def create_app(
             endpoints.append({"method": "POST", "path": "/api/agent-studio/blueprints/{id}/materialize", "kind": "write",
                               "available": chat_config is not None, "auth": auth_mode,
                               "reason_code": MODEL_MISSING if chat_config is None else None})
+            endpoints.extend(
+                {"method": method, "path": path, "kind": kind, "available": chat_unavailable is None, "auth": auth_mode,
+                 "reason_code": chat_unavailable}
+                for method, path, kind in (
+                    ("POST", "/api/agent-studio/blueprints/{id}/start", "action"),
+                    ("GET", "/api/agent-studio/blueprints/{id}/runs/{run}", "read"),
+                )
+            )
         return {
             "schema": GUI_CAPABILITIES_SCHEMA,
             "schema_version": SCHEMA_VERSION,

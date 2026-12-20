@@ -141,6 +141,7 @@ class BlueprintStore:
     def __init__(self, db: Mile201DB, library: RoleLibrary | None = None) -> None:  # Only saving needs the library.
         self.db = db
         self.library = library
+        self.runner = None  # Set where agents can run. Without it every agent reports that it cannot.
 
     @contextmanager
     def transaction(self, *, write: bool = False):
@@ -186,20 +187,25 @@ class BlueprintStore:
                 "restored_from_version": row["restored_from_version"]}
 
     def agents(self, conn, device: str) -> list[dict]:
-        """Agents this device set up from a role. The host cannot run them, and every runtime field says so."""
+        """Agents this device set up from a role, with what the host can really say about running them."""
         rows = conn.execute(
             """SELECT p.* FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
                WHERE b.device_id=? AND b.deleted=0 ORDER BY p.blueprint_id""", (device,),
         ).fetchall()
+        active = {row[0] for row in conn.execute("SELECT blueprint_id FROM device_agent_runs WHERE state='running'")}
         agents = []
         for row in rows:
             snapshot = self.revision(conn, row["blueprint_id"], row["blueprint_version"])["snapshot"]
+            reason = self.runner.reason(snapshot, row) if self.runner else RUNTIME_UNAVAILABLE
+            running = row["blueprint_id"] in active
             agents.append({
                 **dict(row), "id": f"system-blueprint-{row['blueprint_id']}", "name": snapshot["title"],
                 "description": snapshot["description"], "persona_role": snapshot["persona_role"],
-                "chat_slot_id": chat_slot_id(snapshot), "model_fallbacks": [], "mode": "safe", "status": "configured",
-                "enabled": False, "running": None, "living": None, "runtime_verified": False,
-                "runtime_reason_code": RUNTIME_UNAVAILABLE,
+                "chat_slot_id": chat_slot_id(snapshot), "model_fallbacks": [], "mode": "safe",
+                "status": "running" if running else "ready" if reason is None else "configured",
+                "enabled": reason is None, "running": running if reason is None else None,
+                "living": reason is None and not running or None, "deletable": not running,
+                "runtime_verified": reason is None, "runtime_reason_code": reason,
             })
         return agents
 
@@ -349,6 +355,9 @@ def build_blueprint_router(store: BlueprintStore) -> APIRouter:
             row = store.find(conn, device, blueprint_id=blueprint_id)
             if row["version"] != expected_version:
                 raise HTTPException(409, "blueprint_version_conflict")
+            if conn.execute("SELECT 1 FROM device_agent_runs WHERE blueprint_id=? AND state='running'",
+                            (blueprint_id,)).fetchone():
+                raise HTTPException(409, "agent_run_active")
             conn.execute("UPDATE device_blueprints SET deleted=1 WHERE id=? AND device_id=?", (blueprint_id, device))
         return {"success": True, "status": "deleted"}
 

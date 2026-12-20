@@ -135,6 +135,32 @@ class LoopbackModel:
             raise RuntimeError("Local model unavailable") from exc
 
 
+def model_reason(execution: dict[str, Any], persona: str, config: GuiChatConfig | None, chat_module: Any) -> str | None:
+    """Why a role or agent cannot use the configured local model, or None when it can."""
+    if config is None:
+        return None
+    if not execution.get("model"):
+        return "blueprint_local_model_not_selected"
+    if execution.get("backend") != config.backend or execution["model"] != config.model:
+        return "blueprint_local_model_not_configured"
+    if execution.get("model_fallbacks"):
+        return "blueprint_local_fallbacks_not_supported"
+    if len(persona) + 2_000 > chat_module.ChatRuntime.MAX_CONTEXT_CHARS:
+        return "blueprint_role_prompt_exceeds_chat_context"
+    return None
+
+
+async def ask_model(
+    chat_module: Any, provider: LoopbackModel, persona: str, prompt: str, chat_id: str,
+    history: list[dict[str, str]] | None = None,
+) -> Any:
+    """One tool-free model turn with the saved role prompt. Nothing is stored."""
+    with closing(chat_module.SQLiteChatStore(":memory:")) as chat_store:
+        chat_store.replace(chat_id, history or [])
+        runtime = chat_module.ChatRuntime(provider, system_prompt=persona, store=chat_store, max_tool_rounds=0)
+        return await runtime.process_result(prompt, chat_id)
+
+
 def build_gui_chat_router(
     db: Mile201DB,
     adapters: AdapterRegistry,
@@ -179,16 +205,8 @@ def build_gui_chat_router(
     def role_model_reason(role: dict[str, Any] | None) -> str | None:
         if role is None or config is None:
             return None
-        execution = role["snapshot"]["contractus"].get("execution", {})
-        if not execution.get("model"):
-            return "blueprint_local_model_not_selected"
-        if execution.get("backend") != config.backend or execution["model"] != config.model:
-            return "blueprint_local_model_not_configured"
-        if execution.get("model_fallbacks"):
-            return "blueprint_local_fallbacks_not_supported"
-        if len(role["snapshot"]["persona_prompt"]) + 2_000 > chat_module.ChatRuntime.MAX_CONTEXT_CHARS:
-            return "blueprint_role_prompt_exceeds_chat_context"
-        return None
+        snapshot = role["snapshot"]
+        return model_reason(snapshot["contractus"].get("execution", {}), snapshot["persona_prompt"], config, chat_module)
 
     def require_local_gui_chat_access(request: Request) -> None:
         if request.client is None or request.client.host not in LOOPBACK_HOSTS:
@@ -308,11 +326,8 @@ def build_gui_chat_router(
             for turn in turns
             for speaker, column in (("user", "prompt"), ("assistant", "answer"))
         ]
-        with closing(chat_module.SQLiteChatStore(":memory:")) as chat_store:
-            chat_store.replace(body.chat_id, history)
-            persona = role["snapshot"]["persona_prompt"] if role else ""
-            runtime = chat_module.ChatRuntime(provider, system_prompt=persona, store=chat_store, max_tool_rounds=0)
-            result = await runtime.process_result(body.prompt, body.chat_id)
+        persona = role["snapshot"]["persona_prompt"] if role else ""
+        result = await ask_model(chat_module, provider, persona, body.prompt, body.chat_id, history)
         if not result.ok:
             if result.status == "tool_limit":
                 raise HTTPException(502, "gui_chat_model_requested_tools")
