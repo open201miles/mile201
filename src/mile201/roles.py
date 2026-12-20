@@ -1,0 +1,312 @@
+"""Read public module roles from explicitly bound workspace Git objects."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException, Request
+
+from mile201.adapters import _LEGACY_NAMESPACE
+from mile201.device_auth import request_device_id
+
+MODULE_MANIFEST = f"{_LEGACY_NAMESPACE}-module.v2.json"
+INSTALL_SCHEMA = f"{_LEGACY_NAMESPACE}.open-ocean-install-state.v1"
+REPORT_SCHEMA = f"{_LEGACY_NAMESPACE}.open-ocean-up-report.v1"
+LIBRARY_SCHEMA = f"{_LEGACY_NAMESPACE}.agent-library.v1"
+MODULE_SCHEMA = f"{_LEGACY_NAMESPACE}.module.v2"
+ORIGIN_SCHEMA = "bach.module-role-origin.v1"
+MODULE_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,79}")
+ROLE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
+SHA = re.compile(r"[0-9a-f]{40}")
+MAX_PROMPT_BYTES = 64 * 1024
+
+
+class RoleUnavailable(ValueError):
+    """Bounded reason for unverified role metadata."""
+
+
+def _repository(module_id: str) -> str:
+    return f"https://github.com/open201miles/{module_id}"
+
+
+def _same_repository(value, module_id: str) -> bool:
+    return isinstance(value, str) and value.removesuffix(".git") == _repository(module_id)
+
+
+def _object_mapping(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _plain(path: Path, *, directory: bool) -> None:
+    mode = path.lstat()
+    shape = stat.S_ISDIR if directory else stat.S_ISREG
+    if not shape(mode.st_mode) or (
+        getattr(mode, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise RoleUnavailable("role_source_not_regular")
+
+
+def _literal_parts(path: str) -> list[str]:
+    parts = path.split("/")
+    if any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", part) or part in {".", ".."} for part in parts):
+        raise RoleUnavailable("role_prompt_reference_invalid")
+    return parts
+
+
+def _declared_pins(pins: tuple[str, ...]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for spec in pins:
+        module_id, _, commit = spec.partition("=")
+        if not MODULE_ID.fullmatch(module_id) or not SHA.fullmatch(commit) or module_id in result:
+            raise RoleUnavailable("role_binding_invalid")
+        result[module_id] = commit
+    return result
+
+
+def _installed_pins(workspace: Path) -> dict[str, str]:
+    receipt = workspace / "ocean.install.json"
+    try:
+        _plain(receipt, directory=False)
+    except FileNotFoundError as exc:
+        raise RoleUnavailable("role_binding_missing") from exc
+    with receipt.open("rb") as stream:
+        raw = stream.read(16 * 1024 * 1024 + 1)
+    if len(raw) > 16 * 1024 * 1024:
+        raise RoleUnavailable("role_binding_invalid")
+    document = _object_mapping(json.loads(raw))
+    expected_workspace = os.path.normcase(os.path.normpath(str(workspace)))
+    recorded_workspace = document.get("workspace")
+    transaction = _object_mapping(_object_mapping(document.get("plan")).get("transaction"))
+    components = transaction.get("components")
+    if (
+        document.get("schema") != INSTALL_SCHEMA
+        or not isinstance(recorded_workspace, str)
+        or os.path.normcase(os.path.normpath(recorded_workspace)) != expected_workspace
+        or transaction.get("schema") != REPORT_SCHEMA or transaction.get("apply") is not True
+        or not isinstance(components, list)
+    ):
+        raise RoleUnavailable("role_binding_invalid")
+
+    pins: dict[str, str] = {}
+    for item in components:
+        component = _object_mapping(item)
+        detail = _object_mapping(component.get("detail"))
+        binding = _object_mapping(detail.get("binding"))
+        proof = _object_mapping(binding.get("verification"))
+        module_id = binding.get("catalog_id")
+        commit = binding.get("commit")
+        if (
+            component.get("kind") == "module" and component.get("status") == "resolved"
+            and binding.get("provider_verified") is True
+            and isinstance(module_id, str) and MODULE_ID.fullmatch(module_id)
+            and component.get("ref") == f"module:{module_id}" and binding.get("placement_id") == module_id
+            and binding.get("provider_manifest") == MODULE_MANIFEST
+            and isinstance(commit, str) and SHA.fullmatch(commit)
+            and _same_repository(binding.get("repository"), module_id)
+            and proof.get("provider_id") == module_id and proof.get("head") == commit
+            and _same_repository(proof.get("repository"), module_id)
+        ):
+            if module_id in pins:
+                raise RoleUnavailable("role_binding_invalid")
+            pins[module_id] = commit
+    if not pins:
+        raise RoleUnavailable("role_binding_missing")
+    return pins
+
+
+class _PinnedGit:
+    def __init__(self, module: Path, module_id: str, commit: str) -> None:
+        self.module = module
+        self.binary = shutil.which("git")
+        if self.binary is None:
+            raise RoleUnavailable("role_git_unavailable")
+        _plain(module.parent, directory=True)
+        _plain(module, directory=True)
+        git_dir = module / ".git"
+        _plain(git_dir, directory=True)
+        for directory in ("objects", "objects/info", "objects/pack", "refs"):
+            _plain(git_dir / directory, directory=True)
+        for file in ("config", "HEAD"):
+            _plain(git_dir / file, directory=False)
+        for path in (git_dir / "commondir", git_dir / "objects/info/alternates", git_dir / "objects/info/http-alternates"):
+            if path.exists() or path.is_symlink():
+                raise RoleUnavailable("role_git_external_storage")
+        origin = self._run("config", "--local", "--no-includes", "--get-all", "remote.origin.url")
+        if not _same_repository(origin.decode("utf-8").strip(), module_id):
+            raise RoleUnavailable("role_origin_mismatch")
+        if self._run("rev-parse", "--verify", "HEAD").strip() != commit.encode():
+            raise RoleUnavailable("role_pin_mismatch")
+        raw = self._read_object(commit, "commit", 256 * 1024)
+        root = raw.split(b"\n", 1)[0].removeprefix(b"tree ").decode("ascii")
+        if not SHA.fullmatch(root):
+            raise RoleUnavailable("role_git_object_invalid")
+        self.root_tree = root
+        self._trees: dict[str, dict[bytes, tuple[bytes, str]]] = {}
+
+    def _run(self, *args: str) -> bytes:
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+        try:
+            return subprocess.run(
+                [self.binary, "--no-replace-objects", "-c", "protocol.allow=never", *args],
+                cwd=self.module, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=4, check=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RoleUnavailable("role_git_read_failed") from exc
+
+    def _read_object(self, oid: str, kind: str, limit: int) -> bytes:
+        size = int(self._run("cat-file", "-s", oid))
+        if not 0 <= size <= limit:
+            raise RoleUnavailable("role_git_object_too_large")
+        data = self._run("cat-file", kind, oid)
+        header = f"{kind} {len(data)}\0".encode("ascii")
+        if len(data) != size or hashlib.sha1(header + data, usedforsecurity=False).hexdigest() != oid:
+            raise RoleUnavailable("role_git_object_invalid")
+        return data
+
+    def _tree(self, oid: str) -> dict[bytes, tuple[bytes, str]]:
+        if oid not in self._trees:
+            raw = self._read_object(oid, "tree", 512 * 1024)
+            entries = {}
+            left = 0
+            while left < len(raw):
+                space = raw.index(b" ", left)
+                end = raw.index(b"\0", space)
+                target = raw[end + 1:end + 21]
+                if len(target) != 20:
+                    raise RoleUnavailable("role_git_object_invalid")
+                entries[raw[space + 1:end]] = (raw[left:space], target.hex())
+                left = end + 21
+            self._trees[oid] = entries
+        return self._trees[oid]
+
+    def text(self, path: str, *, limit: int) -> str:
+        parts = _literal_parts(path)
+        oid = self.root_tree
+        for index, part in enumerate(parts):
+            expected_mode = b"100644" if index == len(parts) - 1 else b"40000"
+            match = self._tree(oid).get(part.encode())
+            if match is None or match[0] != expected_mode:
+                raise RoleUnavailable("role_path_not_regular_blob")
+            oid = match[1]
+        text = self._read_object(oid, "blob", limit).decode("utf-8")
+        if "\0" in text:
+            raise RoleUnavailable("role_blob_not_text")
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _module_roles(workspace: Path, module_id: str, commit: str) -> list[dict]:
+    source = _PinnedGit(workspace / "modules" / module_id, module_id, commit)
+    manifest = _object_mapping(json.loads(source.text(MODULE_MANIFEST, limit=256 * 1024)))
+    authority = _object_mapping(manifest.get("source_of_truth"))
+    if (
+        manifest.get("schema") != MODULE_SCHEMA or manifest.get("id") != module_id
+        or manifest.get("visibility") != "public" or authority.get("type") != "git-repository"
+        or authority.get("path") != "." or not _same_repository(authority.get("repository"), module_id)
+    ):
+        raise RoleUnavailable("role_manifest_not_public_bound")
+    roles = manifest.get("roles", [])
+    if not isinstance(roles, list) or len(roles) > 64:
+        raise RoleUnavailable("role_manifest_invalid")
+    result = []
+    seen = set()
+    for candidate in roles:
+        role = _object_mapping(candidate)
+        role_id, label, reference = role.get("id"), role.get("label"), role.get("prompt")
+        if (
+            not isinstance(role_id, str) or not ROLE_ID.fullmatch(role_id) or role_id in seen
+            or not isinstance(label, str) or not label.strip() or len(label) > 160 or not label.isprintable()
+            or not isinstance(reference, str) or len(reference) > 512
+        ):
+            raise RoleUnavailable("role_manifest_invalid")
+        seen.add(role_id)
+        providers = role.get("providers", [])
+        if not isinstance(providers, list) or len(providers) > 16 or not all(
+            isinstance(name, str) and ROLE_ID.fullmatch(name) for name in providers
+        ):
+            raise RoleUnavailable("role_manifest_invalid")
+        if Path(reference).suffix.lower() not in (".md", ".txt"):
+            raise RoleUnavailable("role_prompt_reference_invalid")
+        _literal_parts(reference)
+        try:
+            prompt = source.text(reference, limit=MAX_PROMPT_BYTES)
+        except (RoleUnavailable, ValueError):
+            prompt = ""
+        result.append({
+            "id": f"{module_id}:{role_id}", "module_id": module_id, "role_id": role_id,
+            "source": "module_manifest_role", "origin": "manifest", "repository": _repository(module_id),
+            "source_revision": commit, "label": label, "prompt": reference, "prompt_text": prompt,
+            "providers": providers, "draft_available": bool(prompt.strip()),
+        })
+    return result
+
+
+class RoleLibrary:
+    def __init__(self, workspace: Path | None, declared_pins: tuple[str, ...]) -> None:
+        self.roles: list[dict] = []
+        self.unavailable: dict[str, str] = {}
+        self.reason: str | None = None
+        try:
+            if workspace is None:
+                raise RoleUnavailable("role_workspace_missing")
+            workspace = workspace.resolve(strict=True)
+            pins = _declared_pins(declared_pins) if declared_pins else _installed_pins(workspace)
+        except RoleUnavailable as exc:
+            self.reason = str(exc)
+            return
+        except (OSError, ValueError, RecursionError):
+            self.reason = "role_binding_invalid"
+            return
+        for module_id, commit in pins.items():
+            try:
+                self.roles.extend(_module_roles(workspace, module_id, commit))
+            except RoleUnavailable as exc:
+                self.unavailable[module_id] = str(exc)
+            except (OSError, ValueError, RecursionError):
+                self.unavailable[module_id] = "role_source_unavailable"
+        if len(self.unavailable) == len(pins):
+            self.reason = "role_sources_unavailable"
+
+    def resolve(self, draft: dict) -> dict:
+        if self.reason:
+            raise HTTPException(503, self.reason)
+        origin = _object_mapping(draft.get("module_role_origin"))
+        if draft.get("kind") != "role" or origin.get("schema") != ORIGIN_SCHEMA or origin.get("source") != "module_manifest_role":
+            raise HTTPException(422, "bound_module_role_required")
+        role = next((
+            item for item in self.roles
+            if item["module_id"] == origin.get("module_id") and item["role_id"] == origin.get("role_id")
+            and origin.get("source_revision") in (None, item["source_revision"])
+        ), None)
+        if not role or not role["draft_available"]:
+            raise HTTPException(404, "module_role_not_bound")
+        return role
+
+
+def build_role_router(library: RoleLibrary) -> APIRouter:
+    router = APIRouter()
+
+    def require_device(request: Request) -> None:
+        if request_device_id(request) is None:
+            raise HTTPException(401, "device_credential_required")
+
+    @router.get("/api/agenten/library")
+    def get_library(request: Request) -> dict:
+        require_device(request)
+        if library.reason:
+            raise HTTPException(503, library.reason)
+        return {
+            "schema": LIBRARY_SCHEMA, "templates": library.roles, "prompt_agents": [], "chains": [],
+            "state": "available", "unavailable_modules": library.unavailable, "draft_only": True,
+            "role_socket_catalog": {"provider_sockets": {}},
+        }
+
+    return router

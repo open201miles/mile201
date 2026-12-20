@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from mile201.adapters import AdapterRegistry
+from mile201.blueprints import BlueprintStore, build_blueprint_router
 from mile201.db import (
     SCHEMA_VERSION,
     VALID_FACKEL_PREFS,
@@ -43,6 +44,7 @@ from mile201.device_dashboard import build_device_dashboard_router
 from mile201.gui_chat import GuiChatConfig, build_gui_chat_router, configured_gui_chat
 from mile201.gui_dist import MANIFEST, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
 from mile201.notes import DeviceNotes, build_notes_router
+from mile201.roles import RoleLibrary, build_role_router
 from mile201.scheduler import SchedulerConfiguration, build_scheduler_router
 
 RUNTIME_VERSION = "0.1.0"
@@ -529,6 +531,7 @@ def create_app(
     gui_chat_config: GuiChatConfig | None = None,
     auth_token: str | None = None,
     device_auth: bool = True,
+    role_module_pins: tuple[str, ...] = (),
     adapters: AdapterRegistry | None = None,
     include_control_routes: bool = True,
     title: str = "mile201 Runtime Host",
@@ -566,6 +569,7 @@ def create_app(
         app.include_router(
             build_control_router(store, registry, gui_info_fn=gui_info, require_auth=require_auth)
         )
+    blueprints = None
     if device_auth:
         app.include_router(build_device_auth_router(store))
         app.include_router(build_device_dashboard_router())
@@ -573,8 +577,14 @@ def create_app(
         app.include_router(build_notes_router(notes))
         scheduler = SchedulerConfiguration(store.path, registry)
         app.include_router(build_scheduler_router(scheduler))
+        installed = store.path.parent.parent if store.path.parent.name == "state" else None
+        roles = RoleLibrary(workspace or installed, role_module_pins)
+        app.include_router(build_role_router(roles))
+        blueprints = BlueprintStore(store, roles)
+        app.include_router(build_blueprint_router(blueprints))
     chat_router, chat_unavailable = build_gui_chat_router(
         store, registry, chat_config, auth_token=token, require_bearer=require_auth, device_auth=device_auth,
+        blueprints=blueprints,
     )
     app.include_router(chat_router)
 
@@ -855,6 +865,7 @@ def create_app(
                     ("GET", "/api/agent-triggers/{id}"), ("PUT", "/api/agent-triggers/{id}"),
                     ("DELETE", "/api/agent-triggers/{id}"),
                 )),
+                ("roles", "/agenten/blueprints", roles.reason, (("GET", "/api/agenten/library"),)),
             ):
                 pages.append({"id": page_id, "path": page_path,
                               "status": "configured" if reason is None else "unavailable",
@@ -864,8 +875,22 @@ def create_app(
                      "available": reason is None, "auth": auth_mode, "reason_code": reason}
                     for method, path in routes
                 )
-            endpoints.append({"method": "GET", "path": "/api/scheduler/status", "kind": "read",
-                              "available": True, "auth": auth_mode})
+            endpoints.extend(
+                {"method": method, "path": path, "kind": kind, "available": True, "auth": auth_mode}
+                for method, path, kind in (
+                    ("GET", "/api/scheduler/status", "read"),
+                    ("GET", "/api/system/workers/models", "read"),
+                    ("POST", "/api/agent-studio/synthesize-prompt", "read"),
+                    ("GET", "/api/agent-studio/blueprints", "read"),
+                    ("POST", "/api/agent-studio/blueprints", "write"),
+                    ("GET", "/api/agent-studio/blueprints/{id}", "read"),
+                    ("DELETE", "/api/agent-studio/blueprints/{id}", "write"),
+                    ("GET", "/api/agent-studio/blueprints/{id}/revisions", "read"),
+                    ("GET", "/api/agent-studio/blueprints/{id}/revisions/diff", "read"),
+                    ("GET", "/api/agent-studio/blueprints/{id}/revisions/{version}", "read"),
+                    ("POST", "/api/agent-studio/blueprints/{id}/revisions/{version}/restore", "write"),
+                )
+            )
         return {
             "schema": GUI_CAPABILITIES_SCHEMA,
             "schema_version": SCHEMA_VERSION,

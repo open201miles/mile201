@@ -229,6 +229,34 @@ and authorities are rejected.
 Without a library, or with another version of it, the host still starts and
 `/api/gui/capabilities` lists the page as unavailable with a reason.
 
+## Roles and role chat
+
+The **Rollen** tab (`/agenten/blueprints?tab=roles`) lists the roles that installed
+public modules declare in their manifest. The host reads them with Git from the exact
+commits in the installer's receipt, so edited files in a module folder have no effect.
+In a workspace without a receipt, name the commit of a module in
+`<workspace>/modules/`:
+
+```bash
+mile201 serve --workspace /path/to/workspace --role-module task-master=COMMIT
+```
+
+**Als Entwurf verwenden** opens a role in the editor. Saving creates a private,
+versioned definition for the paired device. Earlier versions can be compared and
+restored as a new version. Changes need the current version number, otherwise the
+host answers `409`. Deleting a definition frees its name and keeps its versions readable.
+
+**Role chat:** select the model of the local GUI chat in the editor and save. The
+definition then has a `chat_slot_id`. Requests to `/api/chat-control/*` with the chat ID
+`slot:<chat_slot_id>:<32 hex digits>` use the prompt of exactly this saved version.
+`GET /api/chat-control/history?slot_id=<chat_slot_id>` lists its conversations. The host
+refuses another model or fallback models with a reason. The editor calls the provider
+`ollama`. Start the host with `--gui-chat-backend lmstudio` (or
+`MILE201_GUI_CHAT_BACKEND`) if LM Studio serves the model.
+
+GUI 0.2.45 saves roles but has no button for the role chat yet. The host does not set up
+or start agents from a role. `Als Agent einrichten` therefore reports an error.
+
 ## HTTP & Control APIs
 
 When running `mile201 serve`, the runtime exposes real, database-backed read and write endpoints:
@@ -248,6 +276,10 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `GET`, `POST` | `/api/agent-triggers` | `:8000` | List or create schedule definitions (managed, not run) |
 | `GET`, `PUT`, `DELETE` | `/api/agent-triggers/{id}` | `:8000` | Read, edit or delete a definition with `expected_version` CAS |
 | `GET` | `/api/scheduler/status` | `:8000` | Availability of the schedule store and execution state |
+| `GET` | `/api/agenten/library` | `:8000` | Roles of installed public modules |
+| `GET`, `POST` | `/api/agent-studio/blueprints` | `:8000` | List or save role definitions of the paired device |
+| `GET`, `DELETE` | `/api/agent-studio/blueprints/{id}` | `:8000` | Read or delete a role definition with `expected_version` CAS |
+| `GET`, `POST` | `/api/agent-studio/blueprints/{id}/revisions` | `:8000` | Read, compare (`/diff`) and restore (`/{version}/restore`) versions |
 | `GET` | `/api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin` | `:8000` | Runtime capability, branding, and origin metadata |
 | `GET`, `POST` | `/api/slots`, `/api/permissions`, `/api/talk/config` | `:8000`, `:8081` | Runtime slot bindings, capability permissions, and talk settings |
 | `POST`, `GET` | `/api/chat`, `/api/history` | `:8000`, `:8081` | Dispatch chat prompt (`201miles-chat` or local fallback) and fetch history |

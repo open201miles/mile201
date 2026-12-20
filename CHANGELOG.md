@@ -2,9 +2,13 @@
 
 ## Unreleased
 
+- Added the roles of installed public modules (`/api/agenten/library`) and private, versioned role definitions per paired device (`/api/agent-studio/blueprints`). The database schema moves to version 4 and only adds tables.
+
+- Added role chats: a chat ID can name a saved role version, and the local model then answers with that prompt. New option `--gui-chat-backend`.
+
 - Added personal notes and a logbook per paired device (`/api/notes`, optional `llm-note` 1.0.5).
 
-- Added managed schedule definitions (`/api/agent-triggers`, `/api/scheduler/status`, optional `201miles-scheduler` 0.3.7). The host stores them and does not run them. The database schema stays at version 3.
+- Added managed schedule definitions (`/api/agent-triggers`, `/api/scheduler/status`, optional `201miles-scheduler` 0.3.7). The host stores them and does not run them.
 
 - `/api/gui/capabilities` now lists the notes and schedules pages with their availability and reason.
 

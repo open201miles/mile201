@@ -14,10 +14,12 @@ It provides a self-contained Python package (`mile201`), a SQLite WAL database (
 ## Core package structure
 
 - `src/mile201/db.py`: SQLite WAL persistence (`mile201.db`) with versioned migrations and five core tables (`tasks`, `sessions`, `messages`, `modules`, `kv_state`).
-- `src/mile201/app.py`: FastAPI runtime host (`:8000`) and control API router (`:8081`) implementing `/health`, `/api/status`, `/api/tasks` (GET/POST/PATCH/PUT), `/api/modules`, `/api/chat/sessions`, `/api/chat`, `/api/history`, `/api/slots`, `/api/permissions`, `/api/talk/config`, `/api/notes`, `/api/agent-triggers`, `/api/scheduler/status`, `/api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin`, with device authentication by default and path-traversal-safe static GUI `dist/` serving.
+- `src/mile201/app.py`: FastAPI runtime host (`:8000`) and control API router (`:8081`) implementing `/health`, `/api/status`, `/api/tasks` (GET/POST/PATCH/PUT), `/api/modules`, `/api/chat/sessions`, `/api/chat`, `/api/history`, `/api/slots`, `/api/permissions`, `/api/talk/config`, `/api/notes`, `/api/agent-triggers`, `/api/scheduler/status`, `/api/agenten/library`, `/api/agent-studio/blueprints`, `/api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin`, with device authentication by default and path-traversal-safe static GUI `dist/` serving.
 - `src/mile201/adapters.py`: fail-safe optional adapter probes for `assistant-core`, `201miles-chat`, `usmc`, `lock-master`, `ticket-master`, `policy-registry`, `201miles-scheduler`, `connectors`, and `llm-note`.
 - `src/mile201/notes.py`: notes and logbook, one `llm-note` store per paired device.
 - `src/mile201/scheduler.py`: manages schedule definitions in the `201miles-scheduler` store. The host does not run them.
+- `src/mile201/roles.py`: reads roles of installed public modules from pinned Git commits.
+- `src/mile201/blueprints.py`: private, versioned role definitions per paired device, also used for role chats.
 - `src/mile201/cli.py`: CLI entry point (`mile201 init`, `mile201 status`, `mile201 doctor`, `mile201 serve`, `mile201 devices pair|list|revoke`).
 
 ## Key ecosystem repositories
