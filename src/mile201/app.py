@@ -553,6 +553,7 @@ def create_app(
     store = db or Mile201DB(db_path=db_path, workspace=workspace)
     store.init()
     registry = adapters or AdapterRegistry(gui_dist_dir=dist_path)
+    registry.reuse_verified_gui(dist_path, dist)
     registry.sync_to_db(store)
 
     require_auth = _make_auth_dependency(token)

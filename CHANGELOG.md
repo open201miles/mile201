@@ -12,6 +12,8 @@
 
 - Added managed schedule definitions (`/api/agent-triggers`, `/api/scheduler/status`, optional `201miles-scheduler` 0.3.7). The host stores them and does not run them.
 
+- The host starts faster with many modules: it no longer runs Git for installed modules that declare no roles. These modules also no longer appear under `unavailable_modules`. At startup it also checks the GUI files once instead of twice.
+
 - `/api/gui/capabilities` now lists the notes and schedules pages with their availability and reason.
 
 - Updated device enrollment with code guidance, retry and keyboard focus. A stale dashboard can no longer sign out a different device after a tab switch or remove a newer local session on a delayed response.

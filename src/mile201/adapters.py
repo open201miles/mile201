@@ -12,12 +12,13 @@ import site
 import sys
 import sysconfig
 from dataclasses import asdict, dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import unquote, urlsplit
 
 from mile201.db import Mile201DB
-from mile201.gui_dist import GuiDistError, configured_gui_dist, verify_gui_dist
+from mile201.gui_dist import GuiDistError, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
 
 _LEGACY_NAMESPACE = "ell" + "mos"
 
@@ -580,6 +581,11 @@ class AdapterRegistry:
         self._loaded_modules: dict[str, Any] = {}
         self._chat_handler = chat_handler
         self._gui_dist_dir = configured_gui_dist(gui_dist_dir)
+        self._just_verified_gui: VerifiedGuiDist | None = None
+
+    def reuse_verified_gui(self, root: Path | None, dist: VerifiedGuiDist | None) -> None:
+        """Let the next GUI probe use a check that just ran. Later probes read the files again."""
+        self._just_verified_gui = dist if root == self._gui_dist_dir else None
 
     @property
     def module_ids(self) -> list[str]:
@@ -721,10 +727,12 @@ class AdapterRegistry:
                     reason="web_bundle_not_configured",
                 )
             try:
-                verified = verify_gui_dist(
-                    self._gui_dist_dir,
-                    expected_manifest_sha256=spec.expected_manifest_sha256,
-                )
+                verified, self._just_verified_gui = self._just_verified_gui, None
+                if verified is None or sha256(verified.manifest).hexdigest() != spec.expected_manifest_sha256:
+                    verified = verify_gui_dist(
+                        self._gui_dist_dir,
+                        expected_manifest_sha256=spec.expected_manifest_sha256,
+                    )
             except (GuiDistError, OSError) as exc:
                 reason = str(exc) if isinstance(exc, GuiDistError) else f"web_bundle_probe_failed:{type(exc).__name__}"
                 return AdapterStatus(

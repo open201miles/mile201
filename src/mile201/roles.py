@@ -203,7 +203,18 @@ class _PinnedGit:
         return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _declares_no_roles(manifest: Path) -> bool:
+    """Skip the slow Git check for modules without roles. An edited file can hide roles, never add any."""
+    try:
+        with manifest.open("rb") as stream:
+            return not _object_mapping(json.loads(stream.read(256 * 1024))).get("roles")
+    except (OSError, ValueError):
+        return False
+
+
 def _module_roles(workspace: Path, module_id: str, commit: str) -> list[dict]:
+    if _declares_no_roles(workspace / "modules" / module_id / MODULE_MANIFEST):
+        return []
     source = _PinnedGit(workspace / "modules" / module_id, module_id, commit)
     manifest = _object_mapping(json.loads(source.text(MODULE_MANIFEST, limit=256 * 1024)))
     authority = _object_mapping(manifest.get("source_of_truth"))

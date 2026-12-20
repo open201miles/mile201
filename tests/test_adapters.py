@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +19,7 @@ from mile201.adapters import (
     probe_adapters,
 )
 from mile201.db import Mile201DB
+from mile201.gui_dist import VerifiedGuiDist
 
 
 def test_public_adapter_catalog_covers_the_runtime_modules() -> None:
@@ -455,6 +458,34 @@ def test_gui_marker_component_is_probed_as_verified_static_bundle(
     assert calls == [
         (tmp_path, "0046a1e43e9aa81c952ec62cb055cea5724bf51d10d9e843053e3a32a99735e7")
     ]
+
+
+def test_gui_probe_uses_a_fresh_check_once_and_only_for_the_same_pinned_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    calls: list[Path | None] = []
+
+    def verified(root: Path | None, *, expected_manifest_sha256: str | None = None):
+        calls.append(root)
+        raise adapters_module.GuiDistError("gui_dist_manifest_pin_mismatch")
+
+    monkeypatch.setattr(adapters_module, "verify_gui_dist", verified)
+    registry = AdapterRegistry(profile="marker", gui_dist_dir=tmp_path)
+    gui_id = f"{adapters_module._LEGACY_NAMESPACE}-system-gui"
+    manifest = b"fixture"
+    pinned = replace(registry._specs[gui_id], expected_manifest_sha256=sha256(manifest).hexdigest())
+    registry._specs[gui_id] = pinned
+    fresh = VerifiedGuiDist("a" * 40, {"index.html": b"ok"}, manifest, True)
+
+    registry.reuse_verified_gui(tmp_path, fresh)
+    assert registry.probe_one(gui_id).available is True and calls == []
+    assert registry.probe_one(gui_id).available is False and calls == [tmp_path]  # Used once, then read again.
+
+    registry.reuse_verified_gui(tmp_path / "other", fresh)
+    assert registry.probe_one(gui_id).available is False
+    registry.reuse_verified_gui(tmp_path, replace(fresh, manifest=b"changed"))
+    assert registry.probe_one(gui_id).available is False
+    assert calls == [tmp_path] * 3
 
 
 def test_missing_and_broken_adapters_degrade_safely(tmp_path: Path) -> None:

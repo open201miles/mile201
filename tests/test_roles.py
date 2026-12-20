@@ -6,7 +6,7 @@ from test_app import device_headers, local_client
 
 from mile201.app import create_app
 from mile201.cli import main
-from mile201.roles import INSTALL_SCHEMA, MODULE_SCHEMA, REPORT_SCHEMA
+from mile201.roles import INSTALL_SCHEMA, MODULE_SCHEMA, REPORT_SCHEMA, RoleLibrary
 from mile201.roles import MODULE_MANIFEST as MANIFEST
 
 LIBRARY = "/api/agenten/library"
@@ -82,6 +82,26 @@ def test_native_cli_role_binding_reads_committed_bytes_and_keeps_drafts_inert(tm
         assert client.post("/api/agent-studio/blueprints/1/start", headers=auth, json={}).status_code in (404, 405)
         assert client.post("/api/device-auth/logout", headers=auth).status_code == 204
         assert client.get(LIBRARY, headers=auth).status_code == 401
+
+
+def test_modules_without_roles_start_no_git_process(tmp_path, monkeypatch):
+    repo, commit = _module(tmp_path)
+    for name, manifest in (("plain", {"schema": MODULE_SCHEMA, "id": "plain"}), ("broken", None)):
+        (tmp_path / "modules" / name).mkdir()
+        (tmp_path / "modules" / name / MANIFEST).write_text(json.dumps(manifest) if manifest else "{", encoding="utf-8")
+    used = []
+    run = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: (used.append(kwargs["cwd"].name), run(*args, **kwargs))[1])
+    library = RoleLibrary(tmp_path, (f"{MODULE}={commit}", "plain=" + "a" * 40, "broken=" + "b" * 40))
+    assert [role["module_id"] for role in library.roles] == [MODULE]
+    assert set(used) == {MODULE}
+    assert list(library.unavailable) == ["broken"]  # An unreadable manifest still goes through the full check.
+
+    # The checked-out file never supplies a role: an added one is ignored, the committed one is used.
+    document = json.loads((repo / MANIFEST).read_text(encoding="utf-8"))
+    document["roles"].append({**document["roles"][0], "id": "added"})
+    (repo / MANIFEST).write_text(json.dumps(document), encoding="utf-8")
+    assert [role["role_id"] for role in RoleLibrary(tmp_path, (f"{MODULE}={commit}",)).roles] == ["reviewer"]
 
 
 def test_installed_roles_require_native_verified_bindings_and_matching_git_state(tmp_path):
