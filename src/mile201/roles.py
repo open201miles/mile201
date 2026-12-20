@@ -283,7 +283,7 @@ class RoleLibrary:
                 self.unavailable[module_id] = str(exc)
             except (OSError, ValueError, RecursionError):
                 self.unavailable[module_id] = "role_source_unavailable"
-        if len(self.unavailable) == len(pins):
+        if self.unavailable and not self.roles:
             self.reason = "role_sources_unavailable"
 
     def resolve(self, draft: dict) -> dict:

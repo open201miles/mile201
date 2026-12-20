@@ -97,6 +97,12 @@ def test_modules_without_roles_start_no_git_process(tmp_path, monkeypatch):
     assert set(used) == {MODULE}
     assert list(library.unavailable) == ["broken"]  # An unreadable manifest still goes through the full check.
 
+    # Without Git the list is empty for a reason: say so even when other modules declare no roles.
+    monkeypatch.setattr("mile201.roles.shutil.which", lambda _name: None)
+    library = RoleLibrary(tmp_path, (f"{MODULE}={commit}", "plain=" + "a" * 40))
+    assert library.roles == [] and library.reason == "role_sources_unavailable"
+    monkeypatch.undo()
+
     # The checked-out file never supplies a role: an added one is ignored, the committed one is used.
     document = json.loads((repo / MANIFEST).read_text(encoding="utf-8"))
     document["roles"].append({**document["roles"][0], "id": "added"})
