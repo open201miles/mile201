@@ -89,8 +89,8 @@ def test_a_due_schedule_gives_its_agent_one_task_and_the_agent_works_on_it(works
 
         _round(client, seconds=1801)
         assert len(_tasks(client)) == 2
-        assert "Morgenbriefing" not in _tasks(client)[1]["description"]  # Earlier results are not fed back.
         _ended(client, _tasks(client)[1]["id"])
+        assert "Offene Aufgaben (1):" in calls[1]["messages"][-1]["content"]  # Earlier results are not fed back.
 
 
 @pytest.mark.parametrize("schedule", [
