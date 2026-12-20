@@ -61,10 +61,17 @@ class AgentRuns:
     # -- one host per workspace ----------------------------------------------------------------------------
     def open(self) -> None:
         """Give back what a dead host left behind. While another host lives, its run is left alone."""
-        if self._claim():
-            self._recover()
-        else:
+        if not self._claim():
             threading.Thread(target=self._wait_for_host, daemon=True).start()
+            return
+        try:
+            self._recover()
+        except sqlite3.OperationalError:  # Busy. The host starts all the same and recovers as soon as it can write.
+            threading.Thread(target=self._until_written, args=(self._recover,), daemon=True).start()
+
+    @property
+    def holds_workspace(self) -> bool:
+        return self._host is not None
 
     def close(self) -> None:
         self._closed.set()
@@ -113,6 +120,14 @@ class AgentRuns:
         request_id = payload.get("start_request_id")
         if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
             raise HTTPException(422, "invalid_start_request_id")
+        return self._start(device, blueprint_id, request_id, expected=(expected, payload.get("configuration_version")))
+
+    def start_task(self, device: str, blueprint_id: int, request_id: str, task_id: int) -> dict:
+        """Start the agent on one given open task, as a schedule does."""
+        return self._start(device, blueprint_id, request_id, task_id=task_id)
+
+    def _start(self, device: str, blueprint_id: int, request_id: str, *, expected: tuple | None = None,
+               task_id: int | None = None) -> dict:
         active = self.chat.active  # The run keeps this model even if the host's choice changes meanwhile.
         with self.store.transaction(write=True) as conn:
             blueprint = self.store.find(conn, device, blueprint_id=blueprint_id)
@@ -124,11 +139,12 @@ class AgentRuns:
             agent = next((item for item in agents if item["blueprint_id"] == blueprint_id), None)
             if agent is None:
                 raise HTTPException(404, "agent_not_set_up")
-            if blueprint["version"] != expected or payload.get("configuration_version") != _configuration_version(device, agents):
+            if expected and expected != (blueprint["version"], _configuration_version(device, agents)):
                 raise HTTPException(409, "agent_profile_configuration_conflict")
             if agent["runtime_reason_code"]:
                 raise HTTPException(409, agent["runtime_reason_code"])
-            task = self.next_tasks(conn, agents).get(blueprint_id)
+            task = self.next_tasks(conn, agents).get(blueprint_id) if task_id is None else conn.execute(
+                "SELECT id, version FROM tasks WHERE id=? AND status='open'", (task_id,)).fetchone()
             if task is None:
                 raise HTTPException(409, NO_TASK.format(names=f"system-blueprint-{blueprint_id}“ oder „{agent['name']}"))
             run = {"generation": uuid.uuid4().hex, "service_instance": self.instance, "blueprint_id": blueprint_id,

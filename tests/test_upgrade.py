@@ -7,6 +7,7 @@ from contextlib import closing
 from test_app import local_client
 
 from mile201.app import create_app
+from mile201.db import SCHEMA_VERSION
 
 # Frozen copy of the schema 3 that published hosts wrote. Do not regenerate it from the current code.
 SCHEMA_3 = """
@@ -113,7 +114,7 @@ def test_published_schema_5_workspace_gets_the_run_table_and_keeps_its_agent(tmp
     for _start in range(2):
         with local_client(create_app(db_path=path)) as client:
             health = client.app.state.db.health_check()
-            assert health["ok"] and health["schema_version"] == 6
+            assert health["ok"] and health["schema_version"] == SCHEMA_VERSION
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute("SELECT blueprint_id, model FROM device_agent_profiles").fetchall() == [(7, "old-model")]
         assert conn.execute("SELECT status FROM tasks").fetchall() == [("in_progress",)]  # No run owns it: left as it was.

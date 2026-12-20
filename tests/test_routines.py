@@ -1,0 +1,280 @@
+import sqlite3
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from test_agent_runs import TASKS, _agent, _app, _model_busy, _task, _task_now, model_server
+from test_app import device_headers, local_client
+from test_blueprints import BLUEPRINTS
+from test_roles import _module
+from test_scheduler import LIBRARY, STATUS, TRIGGERS, _draft
+
+from mile201 import routines
+
+pytest.importorskip("miles201_chat")
+pytest.importorskip(LIBRARY)
+
+BRIEFING = "morning-briefing"
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    monkeypatch.setattr(routines, "POLL_SECONDS", 3600)  # The tests say when a round runs, and at what time.
+    _module(tmp_path)
+    return tmp_path
+
+
+@contextmanager
+def _host(workspace):
+    with model_server() as (config, calls, release), local_client(_app(workspace, config)) as client:
+        owner = device_headers(client)
+        client.headers.update(owner)
+        yield client, owner, calls, release
+
+
+def _schedule(client, headers, agent, *, text="Fasse den Tag zusammen.", identifier=BRIEFING, **changes):
+    created = client.post(TRIGGERS, headers=headers, json=_draft(
+        id=identifier, agent_id=f"system-blueprint-{agent}", executor="agent",
+        **{"payload": {"title": "Morgenbriefing", "text": text}, **changes}))
+    assert created.status_code == 201, created.text
+    return created.json()["trigger"]
+
+
+def _round(client, **later):
+    client.app.state.routines.tick(datetime.now(timezone.utc) + timedelta(**later))
+
+
+def _tasks(client, title="Morgenbriefing"):
+    """The oldest first."""
+    return [task for task in reversed(client.get(TASKS).json()["tasks"]) if task["title"].startswith(title)]
+
+
+def _ended(client, task_id):
+    for _ in range(200):
+        task = _task_now(client, task_id)
+        if task["status"] not in ("open", "in_progress"):
+            return task
+        time.sleep(0.05)
+    raise AssertionError("the run did not end")
+
+
+def _last(client, identifier=BRIEFING):
+    return client.get(STATUS).json()["appointments"][identifier]["last"]
+
+
+def test_a_due_schedule_gives_its_agent_one_task_and_the_agent_works_on_it(workspace):
+    with _host(workspace) as (client, owner, calls, _):
+        agent = _agent(client, owner)
+        _task(client, owner, "Rechnung\nschreiben", "", priority="high")
+        _task(client, owner, "Erledigt", "", status="done")
+        _schedule(client, owner, agent, payload={"title": "Morgenbriefing", "text": "Fasse zusammen.", "include_tasks": True})
+        status = client.get(STATUS).json()
+        assert status["execution_enabled"] is True and status["supported_executors"] == ["noop", "agent"]
+        assert status["appointments"][BRIEFING]["next_due_at"] and _last(client) is None
+
+        _round(client)
+        assert _tasks(client) == [] and calls == []  # Not due yet.
+
+        for _ in range(3):  # A repeated round makes no second task.
+            _round(client, seconds=901)
+        task, = _tasks(client)
+        done = _ended(client, task["id"])
+        assert done["status"] == "review" and done["assignee"] == f"system-blueprint-{agent}" and len(calls) == 1
+        prompt = calls[0]["messages"][-1]["content"]
+        assert "Fasse zusammen." in prompt and "Heute ist " in prompt and "Erledigt" not in prompt
+        assert "Offene Aufgaben (1):\n- Rechnung schreiben (Priorität hoch, offen, seit " in prompt
+        last = _last(client)
+        assert (last["task_id"], last["task_status"], last["reason_code"]) == (task["id"], "review", None)
+
+        _round(client, seconds=1801)
+        assert len(_tasks(client)) == 2
+        assert "Morgenbriefing" not in _tasks(client)[1]["description"]  # Earlier results are not fed back.
+        _ended(client, _tasks(client)[1]["id"])
+
+
+@pytest.mark.parametrize("schedule", [
+    {"kind": "daily", "time": "07:00", "timezone": "Europe/Berlin"},
+    {"kind": "cron", "expression": "0 7 * * *", "timezone": "Europe/Berlin"},
+    {"kind": "interval", "seconds": 3600},
+])
+def test_only_the_last_of_several_missed_appointments_is_made_up_for(workspace, schedule):
+    with _host(workspace) as (client, owner, _, _release):
+        _schedule(client, owner, _agent(client, owner), schedule=schedule)
+        _round(client, days=5)
+        task, = _tasks(client)
+        _ended(client, task["id"])
+        assert _last(client)["task_id"] == task["id"]
+
+
+def test_a_once_schedule_runs_once_and_survives_a_busy_host(workspace):
+    with _host(workspace) as (client, owner, calls, release):
+        first = _agent(client, owner)
+        second = _agent(client, owner, name="second-role", title="Second")
+        at = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+        for identifier, agent in (("a", first), ("b", second)):
+            _schedule(client, owner, agent, identifier=identifier, schedule={"kind": "once", "at": at},
+                      payload={"title": f"Auftrag {identifier}", "text": "HANG"})
+        _round(client, minutes=6)
+        _model_busy(calls, 1)
+        hanging, waiting = sorted(_tasks(client, "Auftrag"), key=lambda task: task["status"])
+        assert (hanging["status"], waiting["status"]) == ("in_progress", "open")  # One agent at a time.
+        release.set()
+        _ended(client, hanging["id"])
+        _round(client, minutes=7)
+        _ended(client, waiting["id"])
+        _round(client, days=3)
+        assert len(_tasks(client, "Auftrag")) == 2
+        assert client.get(STATUS).json()["appointments"]["a"]["next_due_at"] is None
+
+
+def test_an_appointment_is_skipped_while_the_task_before_it_is_unfinished(workspace):
+    with _host(workspace) as (client, owner, calls, release):
+        _schedule(client, owner, _agent(client, owner), text="HANG")
+        _round(client, seconds=901)
+        _model_busy(calls, 1)
+        _round(client, seconds=1801)
+        task, = _tasks(client)
+        assert _last(client)["reason_code"] == "previous_task_unfinished"
+        release.set()
+        _ended(client, task["id"])
+        _round(client, seconds=2701)
+        assert len(_tasks(client)) == 2
+
+
+def test_a_stopped_run_is_not_repeated_and_does_not_hold_up_the_next_appointment(workspace):
+    with _host(workspace) as (client, owner, calls, release):
+        agent = _agent(client, owner)
+        _schedule(client, owner, agent, text="HANG")
+        _round(client, seconds=901)
+        _model_busy(calls, 1)
+        listed, = client.get("/api/system/core-agents").json()["agents"]
+        assert client.post(f"{BLUEPRINTS}/{agent}/runs/{listed['last_run']['generation']}/stop").status_code == 200
+        _round(client, seconds=902)
+        task, = _tasks(client)
+        assert task["status"] == "open" and len(calls) == 1
+        release.set()
+        _round(client, seconds=1801)
+        assert len(_tasks(client)) == 2
+
+
+def test_a_retry_of_the_same_appointment_finds_the_task_it_made(workspace, monkeypatch):
+    with _host(workspace) as (client, owner, _, _release):
+        _schedule(client, owner, _agent(client, owner))
+        runner = client.app.state.routines
+        store = type(runner.scheduler.store())
+        finish, broken = store.finish_run, []
+
+        def fail_once(self, *args, **fields):
+            if not broken:
+                broken.append(True)
+                raise sqlite3.OperationalError("the host dies here")
+            return finish(self, *args, **fields)
+
+        monkeypatch.setattr(store, "finish_run", fail_once)
+        with pytest.raises(sqlite3.OperationalError):
+            _round(client, seconds=901)
+        made, = _tasks(client)
+        assert made["status"] == "open"
+        _round(client, seconds=901 + 901)  # The lease of the broken attempt is over: the same appointment comes again.
+        assert [task["id"] for task in _tasks(client)] == [made["id"]]
+        assert _ended(client, made["id"])["status"] == "review"
+
+
+def test_a_disabled_or_deleted_schedule_starts_nothing_and_missed_time_is_not_made_up_for(workspace):
+    with _host(workspace) as (client, owner, calls, _):
+        agent = _agent(client, owner)
+        _schedule(client, owner, agent)
+        item = f"{TRIGGERS}/{BRIEFING}"
+        assert client.put(item, json={"expected_version": 1, "changes": {"enabled": False}}).status_code == 200
+        _round(client, seconds=901)
+        assert _tasks(client) == []
+
+        path = workspace / "state" / "mile201.scheduler.db"
+        with sqlite3.connect(path) as conn:  # As if the appointment had passed while the schedule was off.
+            conn.execute("UPDATE jobs SET next_due_at=?", ((datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),))
+        assert client.put(item, json={"expected_version": 2, "changes": {"enabled": True}}).status_code == 200
+        _round(client)
+        assert _tasks(client) == [] and _last(client)["reason_code"] == "before_last_change"
+
+        assert client.request("DELETE", item, json={"expected_version": 3}).status_code == 200
+        _round(client, days=1)
+        assert _tasks(client) == [] and calls == []
+
+
+def test_a_lost_agent_or_device_ends_the_schedule_with_a_reason(workspace):
+    with _host(workspace) as (client, owner, calls, _):
+        kept, gone = _agent(client, owner), _agent(client, owner, name="gone-role", title="Gone")
+        _schedule(client, owner, kept, identifier="kept")
+        _schedule(client, owner, gone, identifier="gone")
+        assert client.delete(f"{BLUEPRINTS}/{gone}", params={"expected_version": 1}).status_code == 200
+        reader = device_headers(client)
+        assert client.post("/api/device-auth/logout", headers=owner).status_code == 204
+        client.headers.update(reader)
+        _round(client, seconds=901)
+        assert {_last(client, name)["reason_code"] for name in ("kept", "gone")} == {"agent_missing"}
+        pause = {"expected_version": 1, "changes": {"enabled": False}}
+        assert client.put(f"{TRIGGERS}/gone", json=pause).status_code == 200
+        assert _tasks(client) == [] and calls == []
+
+
+def test_only_a_complete_order_for_an_own_agent_is_accepted(workspace):
+    with _host(workspace) as (client, owner, _, _release):
+        agent, peer = _agent(client, owner), device_headers(client)
+        name = f"system-blueprint-{agent}"
+        good = _draft(agent_id=name, executor="agent", payload={"title": "Morgen", "text": "Los"})
+        for changes in (
+            {"agent_id": "assistant"}, {"agent_id": "system-blueprint-999"}, {"payload": {}}, {"executor": "noop"},
+            {"payload": {"title": "Morgen", "text": " "}}, {"payload": {"title": "x" * 161, "text": "Los"}},
+            {"payload": {"title": "Morgen", "text": "Los", "command": "x"}},
+            {"payload": {"title": "Morgen", "text": "Los", "include_tasks": "yes"}},
+            {"schedule": {"kind": "interval", "seconds": 299}}, {"authorities": [{"source": "other"}]},
+            {"schedule": {"kind": "cron", "expression": "* * * * *"}},
+            {"schedule": {"kind": "cron", "expression": "0,4,30 7 * * *"}},
+        ):
+            assert client.post(TRIGGERS, json={**good, **changes}).status_code == 422, changes
+        never = {"schedule": {"kind": "cron", "expression": "never"}}
+        assert client.post(TRIGGERS, json={**good, **never}).status_code == 400
+        assert client.post(TRIGGERS, headers=peer, json=good).status_code == 422
+        assert client.get(TRIGGERS).json()["triggers"] == []
+
+        assert client.post(TRIGGERS, json=good).status_code == 201
+        item = f"{TRIGGERS}/{good['id']}"
+        for changes in ({"payload": {}}, {"executor": "noop"}, {"agent_id": "assistant"}):
+            assert client.put(item, json={"expected_version": 1, "changes": changes}).status_code == 422, changes
+        # Any device may pause a schedule, as it may delete it. Only the owner of the agent starts it again.
+        assert client.put(item, headers=peer, json={"expected_version": 1, "changes": {"enabled": False}}).status_code == 200
+        assert client.put(item, headers=peer, json={"expected_version": 2, "changes": {"enabled": True}}).status_code == 422
+        every_five = {"enabled": True, "schedule": {"kind": "cron", "expression": "*/5 * * * *"}}
+        assert client.put(item, json={"expected_version": 2, "changes": every_five}).status_code == 200
+
+
+def test_the_host_runs_rounds_by_itself_and_goes_on_after_a_broken_one(workspace, monkeypatch):
+    monkeypatch.setattr(routines, "POLL_SECONDS", 0.05)
+    seen = []
+
+    def tick(_self, now=None):
+        seen.append(now)
+        if len(seen) == 2:
+            raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(routines.Routines, "tick", tick)
+    with _host(workspace) as (client, *_):
+        for _ in range(200):
+            if len(seen) > 3:
+                break
+            time.sleep(0.05)
+        assert len(seen) > 3 and client.get(STATUS).json()["execution_reason_code"] is None
+    count = len(seen)
+    time.sleep(0.3)
+    assert len(seen) == count  # Closing the host ends the rounds.
+
+
+def test_a_second_host_on_the_workspace_leaves_the_schedules_alone(workspace, monkeypatch):
+    monkeypatch.setattr(routines, "POLL_SECONDS", 0.05)
+    with _host(workspace) as (first, *_), _host(workspace) as (second, *_):
+        rounds = []
+        monkeypatch.setattr(second.app.state.routines, "tick", lambda now=None: rounds.append(now))
+        time.sleep(0.5)
+        assert first.app.state.routines.runs.holds_workspace and not second.app.state.routines.runs.holds_workspace
+        assert rounds == []

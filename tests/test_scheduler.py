@@ -50,8 +50,8 @@ def test_native_trigger_crud_cas_and_restart_use_public_scheduler_store(tmp_path
         assert client.post(TRIGGERS, json=_draft()).status_code == 401
         state = client.get(STATUS, headers=auth).json()
         assert state["provider"] == PACKAGE and state["version"] == scheduler.__version__
-        assert state["state"] == "available" and state["execution_enabled"] is False
-        assert state["worker_started"] is False
+        assert state["state"] == "available" and state["execution_enabled"] is True
+        assert state["appointments"] == {}
 
         created = client.post(TRIGGERS, headers=auth, json=_draft())
         assert created.status_code == 201
