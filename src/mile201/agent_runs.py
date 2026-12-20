@@ -55,6 +55,7 @@ class AgentRuns:
         self.instance = uuid.uuid4().hex
         self._host: sqlite3.Connection | None = None
         self._closed = threading.Event()
+        self._settling = threading.Lock()  # A run ends once: by its own result or by a person who stops it.
 
     # -- one host per workspace ----------------------------------------------------------------------------
     def open(self) -> None:
@@ -127,7 +128,9 @@ class AgentRuns:
                 raise HTTPException(409, "agent_profile_configuration_conflict")
             if agent["runtime_reason_code"]:
                 raise HTTPException(409, agent["runtime_reason_code"])
-            task = self._next_task(conn, agents, blueprint_id, agent["name"])
+            task = self.next_tasks(conn, agents).get(blueprint_id)
+            if task is None:
+                raise HTTPException(409, NO_TASK.format(names=f"system-blueprint-{blueprint_id}“ oder „{agent['name']}"))
             run = {"generation": uuid.uuid4().hex, "service_instance": self.instance, "blueprint_id": blueprint_id,
                    "start_request_id": request_id, "task_id": task["id"], "state": "running", "error_code": None,
                    "result": None, "started_at": _utc_now(), "finished_at": None}
@@ -149,8 +152,8 @@ class AgentRuns:
             self._finish(run["generation"], "blocked", "agent_run_not_started", "Der Lauf konnte nicht gestartet werden.")
         return self._response(run)
 
-    def _next_task(self, conn, agents: list[dict], blueprint_id: int, title: str) -> sqlite3.Row:
-        """The oldest open task of the highest priority that names this agent. A name two agents share names neither."""
+    def next_tasks(self, conn, agents: list[dict]) -> dict[int, sqlite3.Row]:
+        """Per agent the oldest open task of the highest priority that names it. A name two agents share names neither."""
         owners: dict[str, set[int]] = {}
         for item in agents:
             snapshot = self.store.revision(conn, item["blueprint_id"], item["blueprint_version"])["snapshot"]
@@ -158,13 +161,13 @@ class AgentRuns:
             names = [name for name in (_norm(snapshot["title"]), _norm(snapshot["name"])) if not AGENT_ID.fullmatch(name)]
             for alias in (item["id"], *names):
                 owners.setdefault(alias, set()).add(item["blueprint_id"])
-        mine = {alias for alias, ids in owners.items() if ids == {blueprint_id}}
-        candidates = [row for row in conn.execute(
-            "SELECT id, version, priority, created_at, assignee FROM tasks WHERE status='open'",
-        ) if _norm(row["assignee"]) in mine]
-        if not candidates:
-            raise HTTPException(409, NO_TASK.format(names=f"system-blueprint-{blueprint_id}“ oder „{title}"))
-        return min(candidates, key=lambda row: (PRIORITY_RANK[row["priority"]], row["created_at"], row["id"]))
+        rows = conn.execute("SELECT id, version, title, priority, created_at, assignee FROM tasks WHERE status='open'").fetchall()
+        tasks: dict[int, sqlite3.Row] = {}
+        for row in sorted(rows, key=lambda row: (PRIORITY_RANK[row["priority"]], row["created_at"], row["id"])):
+            ids = owners.get(_norm(row["assignee"]), ())
+            if len(ids) == 1:
+                tasks.setdefault(*ids, row)
+        return tasks
 
     # -- the run -------------------------------------------------------------------------------------------
     def _execute(self, generation: str, active: ActiveChat, version: int) -> None:
@@ -199,7 +202,11 @@ class AgentRuns:
             pass
         self._until_written(self._finish, generation, state, code, text, name)
 
-    def _finish(self, generation: str, state: str, code: str | None, text: str, name: str = "Agent") -> None:
+    def _finish(self, *result) -> None:
+        with self._settling:
+            self._settle(*result)
+
+    def _settle(self, generation: str, state: str, code: str | None, text: str, name: str = "Agent") -> None:
         with self.db._connect() as conn:
             run = conn.execute("SELECT * FROM device_agent_runs WHERE generation=?", (generation,)).fetchone()
         if run["state"] != "running":  # Marked interrupted meanwhile: the task belongs to whoever has it now.
@@ -246,14 +253,26 @@ class AgentRuns:
             stale = conn.execute("SELECT generation, task_id FROM device_agent_runs WHERE state='running' AND service_instance<>?",
                                  (self.instance,)).fetchall()
         for row in stale:
-            def reopen(task: dict, generation: str = row["generation"]) -> dict | None:
-                if task["status"] != "in_progress":
-                    return None
-                note = {"run": generation, "state": "interrupted", "error_code": "agent_run_interrupted"}
-                return {"status": "open", "metadata": {**task["metadata"], "agent_run": note}}
+            self._interrupt(row, "agent_run_interrupted", "Der Host wurde während des Laufs beendet.")
 
-            self._revise(row["task_id"], reopen)
-            self._close(row["generation"], "interrupted", "agent_run_interrupted", "Der Host wurde während des Laufs beendet.")
+    def _interrupt(self, run, code: str, text: str) -> None:
+        """End a run without a result and give its task back, unless a person has moved the task meanwhile."""
+        def reopen(task: dict) -> dict | None:
+            if task["status"] != "in_progress":
+                return None
+            note = {"run": run["generation"], "state": "interrupted", "error_code": code}
+            return {"status": "open", "metadata": {**task["metadata"], "agent_run": note}}
+
+        self._revise(run["task_id"], reopen)
+        self._close(run["generation"], "interrupted", code, text)
+
+    def stop(self, device: str, blueprint_id: int, generation: str) -> dict:
+        """End a run now. The model may go on for a while, but its late answer is dropped."""
+        with self._settling:
+            run = self.read(device, blueprint_id, generation)["execution"]
+            if not run["terminal"]:
+                self._interrupt(run, "agent_run_stopped", "Der Lauf wurde angehalten.")
+        return self.read(device, blueprint_id, generation)
 
     # -- what the GUI reads --------------------------------------------------------------------------------
     @staticmethod
@@ -287,5 +306,9 @@ def build_agent_run_router(runs: AgentRuns) -> APIRouter:
     @router.get("/blueprints/{blueprint_id}/runs/{generation}")
     def read(blueprint_id: PathID, generation: Annotated[str, Path(pattern="^[a-f0-9]{32}$")], device: DeviceID) -> dict:
         return runs.read(device, blueprint_id, generation)
+
+    @router.post("/blueprints/{blueprint_id}/runs/{generation}/stop")
+    def stop(blueprint_id: PathID, generation: Annotated[str, Path(pattern="^[a-f0-9]{32}$")], device: DeviceID) -> dict:
+        return runs.stop(device, blueprint_id, generation)
 
     return router

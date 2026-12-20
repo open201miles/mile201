@@ -353,6 +353,42 @@ def test_one_run_at_a_time_no_delete_meanwhile_and_a_dead_host_gives_the_task_ba
             assert restarted.delete(f"{BLUEPRINTS}/{agent}?expected_version=1", headers=owner).status_code == 200
 
 
+def test_the_agent_list_names_the_current_the_last_and_the_next_task_and_a_run_can_be_stopped(workspace):
+    with model_server() as (config, calls, release):
+        with local_client(_app(workspace, config)) as client:
+            owner, peer = device_headers(client), device_headers(client)
+            client.headers.update(owner)
+            agent = _agent(client, owner)
+
+            def listed():
+                return client.get(AGENTS, headers=owner).json()["agents"][0]
+
+            assert (listed()["last_run"], listed()["next_task"]) == (None, None)
+            later = _task(client, owner, "Later", f"system-blueprint-{agent}")
+            hung = _task(client, owner, "HANG first", "Review documentation", priority="high")
+            assert listed()["next_task"] == {"id": hung, "title": "HANG first"}
+            generation = _start(client, owner, agent).json()["execution"]["generation"]
+            _model_busy(calls, 1)
+            assert (listed()["last_run"]["state"], listed()["last_run"]["task_title"]) == ("running", "HANG first")
+            assert listed()["next_task"]["id"] == later
+
+            stop = f"{BLUEPRINTS}/{agent}/runs/{generation}/stop"
+            assert client.post(stop, headers=peer).status_code == 404
+            stopped = client.post(stop, headers=owner).json()["execution"]
+            assert (stopped["state"], stopped["error_code"], stopped["terminal"]) == ("interrupted", "agent_run_stopped", True)
+            assert listed()["running"] is False and listed()["next_task"]["id"] == hung  # The task is open again.
+
+            client.patch(f"{TASKS}/{hung}", headers=owner, json={"title": "First", "expected_version": _task_now(client, hung)["version"]})
+            second = _finished(client, owner, agent, _start(client, owner, agent, "s" * 32))
+            release.set()  # The stopped run answers late: neither its task nor the list may change.
+            time.sleep(0.5)
+            assert client.post(stop, headers=owner).json()["execution"]["error_code"] == "agent_run_stopped"
+            assert _task_now(client, hung)["status"] == "review" and _task_now(client, hung)["description"].count("---") == 2
+            last = listed()["last_run"]
+            assert last["generation"] == second["execution"]["generation"]
+            assert (last["state"], last["task_id"], last["task_status"]) == ("completed", hung, "review")
+
+
 def test_agent_slots_cannot_be_written_through_the_slot_api(workspace):
     with model_server() as (config, _, _):
         with local_client(_app(workspace, config)) as client:

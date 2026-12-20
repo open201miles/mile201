@@ -942,6 +942,7 @@ def create_app(
                 for method, path, kind in (
                     ("POST", "/api/agent-studio/blueprints/{id}/start", "action"),
                     ("GET", "/api/agent-studio/blueprints/{id}/runs/{run}", "read"),
+                    ("POST", "/api/agent-studio/blueprints/{id}/runs/{run}/stop", "action"),
                 )
             )
         return {

@@ -194,12 +194,17 @@ class BlueprintStore:
             """SELECT p.* FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
                WHERE b.device_id=? AND b.deleted=0 ORDER BY p.blueprint_id""", (device,),
         ).fetchall()
-        active = {row[0] for row in conn.execute("SELECT blueprint_id FROM device_agent_runs WHERE state='running'")}
+        runs = {row["blueprint_id"]: dict(row) for row in conn.execute(
+            """SELECT r.blueprint_id, r.generation, r.state, r.error_code, r.started_at, r.finished_at, r.task_id,
+                      t.title AS task_title, t.status AS task_status
+               FROM device_agent_runs r LEFT JOIN tasks t ON t.id=r.task_id
+               ORDER BY r.started_at, r.rowid""")}  # The last run of each agent wins.
         agents = []
         for row in rows:
             snapshot = self.revision(conn, row["blueprint_id"], row["blueprint_version"])["snapshot"]
             reason = self.runner.reason(snapshot, row) if self.runner else RUNTIME_UNAVAILABLE
-            running = row["blueprint_id"] in active
+            last = runs.get(row["blueprint_id"])
+            running = last is not None and last["state"] == "running"
             agents.append({
                 **dict(row), "id": f"system-blueprint-{row['blueprint_id']}", "name": snapshot["title"],
                 "description": snapshot["description"], "persona_role": snapshot["persona_role"],
@@ -207,8 +212,12 @@ class BlueprintStore:
                 "status": "running" if running else "ready" if reason is None else "configured",
                 "enabled": reason is None, "running": running if reason is None else None,
                 "living": reason is None and not running or None, "deletable": not running,
-                "runtime_verified": reason is None, "runtime_reason_code": reason,
+                "runtime_verified": reason is None, "runtime_reason_code": reason, "last_run": last,
             })
+        waiting = self.runner.next_tasks(conn, agents) if self.runner else {}
+        for agent in agents:
+            task = waiting.get(agent["blueprint_id"])
+            agent["next_task"] = {"id": task["id"], "title": task["title"]} if task else None
         return agents
 
     def slots(self, device: str) -> dict[str, dict]:
