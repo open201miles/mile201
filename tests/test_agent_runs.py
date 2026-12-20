@@ -361,7 +361,29 @@ def test_agent_slots_cannot_be_written_through_the_slot_api(workspace):
             agent = _agent(client, owner)
             refused = client.post("/api/slots", headers=owner, json={"slot_id": f"system-blueprint-{agent}", "updates": {"mode": "full"}})
             assert refused.status_code == 422 and refused.json()["detail"] == "agent_profile_slot_read_only"
-            assert client.get("/api/slots", headers=owner).json()["slots"][f"system-blueprint-{agent}"]["mode"] == "safe"
+            slot = client.get("/api/slots", headers=owner).json()["slots"][f"system-blueprint-{agent}"]
+            assert (slot["mode"], slot["enabled"]) == ("safe", True)  # It can run here, so it is not shown as switched off.
+
+
+def test_a_role_the_user_wrote_runs_without_any_module(tmp_path):
+    with model_server() as (config, calls, _):
+        with local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as client:  # No role module at all.
+            owner = device_headers(client)
+            client.headers.update(owner)
+            own = _payload(name="mein-helfer", title="Mein Helfer", persona_role="task_worker",
+                           persona_prompt="Antworte als Gedicht.")
+            own.pop("module_role_origin")
+            preview = client.post(f"{BLUEPRINTS.rsplit('/', 1)[0]}/synthesize-prompt", headers=owner, json={"blueprint": own})
+            assert preview.json()["start_prompt"] == "Antworte als Gedicht."
+            agent = client.post(BLUEPRINTS, headers=owner, json=own).json()["id"]
+            saved = client.get(f"{BLUEPRINTS}/{agent}", headers=owner).json()
+            assert saved["module_role_origin"] is None and saved["verified_module_role_source"] is None
+            assert _setup(client, owner, agent).status_code == 200
+            _task(client, owner, "Begrüße das Team", "Mein Helfer")
+            assert _finished(client, owner, agent, _start(client, owner, agent))["execution"]["state"] == "completed"
+            assert "Antworte als Gedicht." in json.dumps(calls, ensure_ascii=False)
+            edited = client.post(BLUEPRINTS, headers=owner, json={**own, "title": "Dichter", "expected_version": 1})
+            assert edited.status_code == 200 and edited.json()["version"] == 2
 
 
 def test_a_second_host_leaves_a_running_agent_alone_until_the_first_host_is_gone(workspace):

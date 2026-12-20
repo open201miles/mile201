@@ -368,7 +368,8 @@ def build_control_router(
         slots = dict(db.get_kv("runtime.slots", {}))
         device = request_device_id(request)
         if device:
-            slots.update(BlueprintStore(db).slots(device))
+            # The store of the main app knows whether an agent can run; the separate control app does not.
+            slots.update((getattr(request.app.state, "blueprints", None) or BlueprintStore(db)).slots(device))
         return {"ok": True, "slots": slots}
 
     @router.post("/api/slots", dependencies=[Depends(require_auth)])
@@ -609,7 +610,7 @@ def create_app(
         installed = store.path.parent.parent if store.path.parent.name == "state" else None
         roles = RoleLibrary(workspace or installed, role_module_pins, exported_roles)
         app.include_router(build_role_router(roles))
-        blueprints = BlueprintStore(store, roles)
+        app.state.blueprints = blueprints = BlueprintStore(store, roles)
         app.include_router(build_blueprint_router(blueprints))
         app.include_router(build_agent_profile_router(blueprints, chat))
         app.include_router(build_chat_provider_router(chat))

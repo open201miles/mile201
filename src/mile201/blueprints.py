@@ -122,7 +122,9 @@ def _definition(payload: dict) -> dict:
     return definition
 
 
-def _bound_source(library: RoleLibrary, payload: dict) -> dict:
+def _role_source(library: RoleLibrary, payload: dict) -> dict:
+    if payload.get("module_role_origin") is None:  # The user wrote this role. It may do no more than a module role.
+        return {"module_role_origin": None, "verified_module_role_source": None}
     role = library.resolve(payload)
     source = {
         "source_revision": role["source_revision"], "repository": role["repository"],
@@ -236,7 +238,7 @@ class BlueprintStore:
 
     def source_for_creation(self, conn, device: str, payload: dict) -> dict:
         if "derived_from" not in payload:
-            return _bound_source(self.library, payload)
+            return _role_source(self.library, payload)
         lineage = payload["derived_from"]
         if (
             not isinstance(lineage, dict) or type(lineage.get("blueprint_id")) is not int
@@ -293,7 +295,7 @@ class BlueprintStore:
                     else:
                         self.source_for_creation(conn, device, draft)
                 return text
-        self.library.resolve(draft)
+        _role_source(self.library, draft)
         return text
 
     def restore(self, device: str, blueprint_id: int, version: int, expected: int) -> dict:
