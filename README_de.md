@@ -293,6 +293,13 @@ Trennzeile mit Agentenname und Zeit an die Beschreibung der Aufgabe angehängt, 
 danach auf `review`. Ein Mensch nimmt sie ab, der Agent setzt nie `done`. Nicht zugewiesene und
 anderen zugewiesene Aufgaben rührt er nie an.
 
+**Gedächtnis des Agenten:** Kurze Merksätze, an die sich ein Agent immer hält, zum Beispiel „Antworte in
+Stichpunkten“. Du legst sie mit `POST /api/agents/system-blueprint-<id>/memory` an (`content`, bis
+1.000 Zeichen, je Agent bis 8.000). Sie ergänzen bei jedem Lauf den Rollenprompt. Ein Agent sieht nur
+seine eigenen Merksätze und kann sie nicht ändern. Wird die Rolle gelöscht, verschwinden auch die
+Merksätze. Nötig ist das Modul `usmc` ab Commit `1eafc88`, ohne es laufen Agenten ohne Merksätze.
+Gespeichert wird in `mile201.db.memory.db` neben der Workspace-Datenbank. Sichere beide Dateien zusammen.
+
 - Die GUI zeigt den Startknopf nur, wenn `GET /api/system/core-agents` für den Agenten
   `runtime_verified: true` meldet. Das setzt das lokale Chatmodell, `201miles-chat` und eine
   Rollenart `hintergrund_worker`, `task_worker`, `boss_routing` oder `expert_role` voraus; andere
@@ -335,6 +342,8 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 | `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Eine Nachricht zur Sitzung hinzufügen |
 | `GET`, `POST` | `/api/notes` | `:8000` | Notizen des angemeldeten Geräts auflisten, durchsuchen oder anlegen |
 | `POST` | `/api/notes/{id}/archive`, `/api/notes/{id}/unarchive` | `:8000` | Notiz archivieren oder wiederherstellen |
+| `GET`, `POST` | `/api/agents/{id}/memory` | `:8000` | Merksätze eines Agenten lesen oder ergänzen |
+| `DELETE` | `/api/agents/{id}/memory/{entry}` | `:8000` | Einen Merksatz löschen |
 | `GET`, `POST` | `/api/agent-triggers` | `:8000` | Zeitpläne auflisten oder anlegen (nur Verwaltung, keine Ausführung) |
 | `GET`, `PUT`, `DELETE` | `/api/agent-triggers/{id}` | `:8000` | Zeitplan lesen, bearbeiten oder löschen, mit `expected_version`-CAS |
 | `GET` | `/api/scheduler/status` | `:8000` | Verfügbarkeit des Zeitplanspeichers und Ausführungszustand |

@@ -287,6 +287,13 @@ The model answers once with the saved role prompt. The answer is appended to the
 below a separator line with the agent name and time, and the task moves to `review`. A person accepts
 it, the agent never sets `done`. Unassigned tasks and tasks assigned to someone else are never touched.
 
+**Agent memory:** Short notes an agent always follows, such as "Answer in bullet points". Add them with
+`POST /api/agents/system-blueprint-<id>/memory` (`content`, up to 1,000 characters, 8,000 per agent).
+They are added to the role prompt of every run. An agent sees only its own notes and cannot change them.
+Deleting the role deletes its notes. This needs the module `usmc` from commit `1eafc88` or later; without it,
+agents run without notes. The notes are stored in `mile201.db.memory.db` next to the workspace database.
+Back up both files together.
+
 - The GUI shows the start button only when `GET /api/system/core-agents` reports `runtime_verified: true`
   for the agent. That needs the local chat model, `201miles-chat` and a role kind `hintergrund_worker`,
   `task_worker`, `boss_routing` or `expert_role`; other kinds stay configured only.
@@ -326,6 +333,8 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Append a session message |
 | `GET`, `POST` | `/api/notes` | `:8000` | List, search or create notes of the paired device |
 | `POST` | `/api/notes/{id}/archive`, `/api/notes/{id}/unarchive` | `:8000` | Archive or restore a note |
+| `GET`, `POST` | `/api/agents/{id}/memory` | `:8000` | Read or add the notes an agent always follows |
+| `DELETE` | `/api/agents/{id}/memory/{entry}` | `:8000` | Delete one of these notes |
 | `GET`, `POST` | `/api/agent-triggers` | `:8000` | List or create schedule definitions (managed, not run) |
 | `GET`, `PUT`, `DELETE` | `/api/agent-triggers/{id}` | `:8000` | Read, edit or delete a definition with `expected_version` CAS |
 | `GET` | `/api/scheduler/status` | `:8000` | Availability of the schedule store and execution state |

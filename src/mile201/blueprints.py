@@ -371,6 +371,8 @@ def build_blueprint_router(store: BlueprintStore) -> APIRouter:
             if conn.execute("SELECT 1 FROM device_agent_runs WHERE blueprint_id=? AND state='running'",
                             (blueprint_id,)).fetchone():
                 raise HTTPException(409, "agent_run_active")
+            if store.runner:  # Before the role goes: a failure here must leave both, so the user can try again.
+                store.runner.memory.clear(blueprint_id)
             conn.execute("UPDATE device_blueprints SET deleted=1 WHERE id=? AND device_id=?", (blueprint_id, device))
         return {"success": True, "status": "deleted"}
 
