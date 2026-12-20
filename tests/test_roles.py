@@ -84,6 +84,33 @@ def test_native_cli_role_binding_reads_committed_bytes_and_keeps_drafts_inert(tm
         assert client.get(LIBRARY, headers=auth).status_code == 401
 
 
+def test_exported_roles_work_without_git_and_module_checkouts(tmp_path, monkeypatch, capsys):
+    _repo, commit = _module(tmp_path)
+    exported, package = tmp_path / "roles.json", tmp_path / "package"
+    export = ["export-roles", "--workspace", str(tmp_path), "--output", str(exported), "--role-module"]
+    assert main([*export, f"{MODULE}=" + "a" * 40]) == 1 and not exported.exists()
+    assert main([*export, f"{MODULE}={commit}"]) == 0
+    digest = capsys.readouterr().out.strip()
+    expected = RoleLibrary(tmp_path, (f"{MODULE}={commit}",)).roles
+
+    monkeypatch.setattr("mile201.roles.shutil.which", lambda _name: None)
+    apps = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: apps.append(app))
+    serve = ["serve", "--workspace", str(package), "--control-port", "0", "--role-library", str(exported)]
+    assert main([*serve, "--role-library-sha256", digest]) == 0
+    with local_client(apps[0]) as client:
+        auth = device_headers(client)
+        assert client.get(LIBRARY, headers=auth).json()["templates"] == expected
+        assert client.post(PREVIEW, headers=auth, json=_draft()).status_code == 200
+
+    assert main(serve) == 1
+    assert main([*serve, "--role-library-sha256", digest, "--role-module", f"{MODULE}={commit}"]) == 1
+    exported.write_bytes(exported.read_bytes() + b" ")
+    assert main([*serve, "--role-library-sha256", digest]) == 1
+    assert "role_file_hash_mismatch" in capsys.readouterr().err
+    assert len(apps) == 1
+
+
 def test_modules_without_roles_start_no_git_process(tmp_path, monkeypatch):
     repo, commit = _module(tmp_path)
     for name, manifest in (("plain", {"schema": MODULE_SCHEMA, "id": "plain"}), ("broken", None)):

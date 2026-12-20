@@ -6,6 +6,8 @@
 
 - Added the roles of installed public modules (`/api/agenten/library`) and private, versioned role definitions per paired device (`/api/agent-studio/blueprints`). The database schema moves to version 4 and only adds tables.
 
+- Added `export-roles` and `serve --role-library FILE --role-library-sha256 HASH`: a package that ships no module checkouts offers the same roles from one verified file, without Git.
+
 - Added role chats: a chat ID can name a saved role version, and the local model then answers with that prompt. New option `--gui-chat-backend`.
 
 - Added personal notes and a logbook per paired device (`/api/notes`, optional `llm-note` 1.0.5).

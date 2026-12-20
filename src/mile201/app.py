@@ -537,6 +537,7 @@ def create_app(
     auth_token: str | None = None,
     device_auth: bool = True,
     role_module_pins: tuple[str, ...] = (),
+    exported_roles: list[dict] | None = None,
     adapters: AdapterRegistry | None = None,
     include_control_routes: bool = True,
     title: str = "mile201 Runtime Host",
@@ -584,7 +585,7 @@ def create_app(
         scheduler = SchedulerConfiguration(store.path, registry)
         app.include_router(build_scheduler_router(scheduler))
         installed = store.path.parent.parent if store.path.parent.name == "state" else None
-        roles = RoleLibrary(workspace or installed, role_module_pins)
+        roles = RoleLibrary(workspace or installed, role_module_pins, exported_roles)
         app.include_router(build_role_router(roles))
         blueprints = BlueprintStore(store, roles)
         app.include_router(build_blueprint_router(blueprints))

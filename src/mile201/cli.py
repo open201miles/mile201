@@ -18,6 +18,7 @@ from mile201.db import Mile201DB, default_db_path
 from mile201.device_auth import LOOPBACK_HOSTS, PAIRING_TTL, DeviceAuthConfigError, create_pairing_code
 from mile201.gui_chat import BACKENDS, GuiChatConfigError, configured_gui_chat
 from mile201.gui_dist import GuiDistError, configured_gui_dist, verify_gui_dist
+from mile201.roles import RoleLibrary, RoleUnavailable, export_roles, read_role_file
 
 
 def _resolve_db(db_path: str | None, workspace: str | None) -> Mile201DB:
@@ -186,6 +187,15 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if healthy else 1
 
 
+def _cmd_export_roles(args: argparse.Namespace) -> int:
+    try:
+        print(export_roles(RoleLibrary(Path(args.workspace), tuple(args.role_module)), Path(args.output)))
+    except (RoleUnavailable, OSError) as exc:
+        print(f"mile201 export-roles: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -199,6 +209,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         if device_auth and args.auth_token is not None:
             raise DeviceAuthConfigError("--auth-token requires --legacy-local-auth")
         chat_config = configured_gui_chat(args.gui_chat_base_url, args.gui_chat_model, args.gui_chat_backend)
+        exported_roles = None
+        if args.role_library or args.role_library_sha256:
+            if not (args.role_library and args.role_library_sha256) or args.role_module:
+                raise RoleUnavailable("--role-library needs --role-library-sha256 and excludes --role-module")
+            exported_roles = read_role_file(args.role_library, args.role_library_sha256)
         main_app = create_app(
             db=db,
             gui_dist_dir=gui_dist_dir,
@@ -207,6 +222,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             auth_token=args.auth_token,
             device_auth=device_auth,
             role_module_pins=tuple(args.role_module),
+            exported_roles=exported_roles,
             adapters=adapters,
             include_control_routes=True,
         )
@@ -218,6 +234,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         return 1
     except DeviceAuthConfigError as exc:
         print(f"mile201 serve: authentication configuration rejected ({exc})", file=sys.stderr)
+        return 1
+    except RoleUnavailable as exc:
+        print(f"mile201 serve: role library rejected ({exc})", file=sys.stderr)
         return 1
 
     settings = dict(host=args.host, log_level=args.log_level, workers=1, proxy_headers=False, access_log=False)
@@ -347,10 +366,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--role-module", action="append", default=[], metavar="MODULE_ID=COMMIT",
                          help="Read roles from workspace/modules/MODULE_ID at this exact commit instead of the "
                               "installed module list (repeatable)")
+    p_serve.add_argument("--role-library", metavar="FILE",
+                         help="Read roles from a file written by export-roles instead of module checkouts")
+    p_serve.add_argument("--role-library-sha256", metavar="SHA256", help="Expected SHA-256 of the --role-library file")
     p_serve.add_argument("--legacy-local-auth", action="store_true", help="Use a shared Bearer token for API-only clients")
     p_serve.add_argument("--auth-token", default=None, help="Legacy local token (prefer MILE201_AUTH_TOKEN)")
     p_serve.add_argument("--log-level", default="info", help="Uvicorn log level")
     p_serve.set_defaults(func=_cmd_serve)
+
+    p_export = sub.add_parser("export-roles", help="Write the module roles to one file and print its SHA-256")
+    p_export.add_argument("--workspace", required=True, help="Workspace directory with the module checkouts")
+    p_export.add_argument("--role-module", action="append", default=[], metavar="MODULE_ID=COMMIT",
+                          help="Module and exact commit instead of the installed module list (repeatable)")
+    p_export.add_argument("--output", required=True, metavar="FILE", help="File to write")
+    p_export.set_defaults(func=_cmd_export_roles)
 
     p_devices = sub.add_parser("devices", help="Authorize and revoke devices in the local workspace")
     device_commands = p_devices.add_subparsers(dest="device_command", required=True)
