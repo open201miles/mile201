@@ -260,7 +260,8 @@ leaves the agent on its old version until you update it. Deleting the role remov
 **The host does not start agents yet.** `GET /api/system/core-agents` therefore reports
 `runtime_verified: false`, and the GUI shows the status as unknown.
 
-GUI 0.2.45 has no button for the role chat yet and does not list the profiles on its agents page.
+The agents page of the GUI lists the profiles through `GET /api/slots`, by ID and as disabled.
+GUI 0.2.45 has no button for the role chat yet.
 
 ## HTTP & Control APIs
 

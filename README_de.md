@@ -266,8 +266,8 @@ aktualisierst. Wird die Rolle gelöscht, verschwindet auch der Agent. **Der Host
 keine Agenten.** `GET /api/system/core-agents` meldet deshalb `runtime_verified: false`, und
 die GUI zeigt den Status als unbekannt an.
 
-Die GUI 0.2.45 hat noch keine Schaltfläche für den Rollenchat und führt die Profile nicht auf
-ihrer Agentenseite auf.
+Die Agentenseite der GUI führt die Profile über `GET /api/slots` auf, mit ihrer ID und als
+deaktiviert. Die GUI 0.2.45 hat noch keine Schaltfläche für den Rollenchat.
 
 ## HTTP- und Control-APIs
 

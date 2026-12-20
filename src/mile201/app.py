@@ -355,8 +355,12 @@ def build_control_router(
         return {"ok": True, "preference": body.preference}
 
     @router.get("/api/slots")
-    def api_get_slots() -> dict[str, Any]:
-        return {"ok": True, "slots": db.get_kv("runtime.slots", {})}
+    def api_get_slots(request: Request) -> dict[str, Any]:
+        slots = dict(db.get_kv("runtime.slots", {}))
+        device = request_device_id(request)
+        if device:
+            slots.update(BlueprintStore(db).slots(device))
+        return {"ok": True, "slots": slots}
 
     @router.post("/api/slots", dependencies=[Depends(require_auth)])
     def api_update_slot(body: SlotUpdateRequest) -> dict[str, Any]:

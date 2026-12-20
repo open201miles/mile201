@@ -2,7 +2,7 @@ from test_app import device_headers, local_client
 from test_blueprints import BLUEPRINTS, _payload
 from test_roles import MODULE, _module
 
-from mile201.app import create_app
+from mile201.app import create_app, create_control_app
 from mile201.gui_chat import GuiChatConfig
 
 AGENTS = "/api/system/core-agents"
@@ -52,6 +52,12 @@ def test_agent_profile_is_private_versioned_and_never_claims_to_run(tmp_path):
         assert client.get(blueprint, headers=owner).json()["instance"] == agent
         assert client.get(BLUEPRINTS, headers=owner).json()["blueprints"][0]["instance"] == agent
         assert client.get(AGENTS, headers=peer).json()["agents"] == []
+        slots = client.get("/api/slots", headers=owner).json()["slots"]
+        with local_client(create_control_app(db=client.app.state.db)) as control:
+            assert control.get("/api/slots", headers=owner).json()["slots"] == slots
+        assert slots.pop(agent["id"]) == {"name": agent["name"], "backend": "ollama", "model": "test-model",
+                                          "mode": "safe", "enabled": False}
+        assert slots == client.get("/api/slots", headers=peer).json()["slots"]  # The shared slots stay as they were.
         assert _setup(client, owner, saved["id"], version=before["configuration_version"]).status_code == 409
 
         # An edited role leaves the agent on its old version until it is updated explicitly.

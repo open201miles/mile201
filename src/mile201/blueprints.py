@@ -138,7 +138,7 @@ def _bound_source(library: RoleLibrary, payload: dict) -> dict:
 
 
 class BlueprintStore:
-    def __init__(self, db: Mile201DB, library: RoleLibrary) -> None:
+    def __init__(self, db: Mile201DB, library: RoleLibrary | None = None) -> None:  # Only saving needs the library.
         self.db = db
         self.library = library
 
@@ -202,6 +202,12 @@ class BlueprintStore:
                 "runtime_reason_code": RUNTIME_UNAVAILABLE,
             })
         return agents
+
+    def slots(self, device: str) -> dict[str, dict]:
+        """The same agents in the shape of `/api/slots`, which the GUI lists on its agents page."""
+        with self.transaction() as conn:
+            return {agent["id"]: {key: agent[key] for key in ("name", "backend", "model", "mode", "enabled")}
+                    for agent in self.agents(conn, device)}
 
     @staticmethod
     def record(conn, blueprint_id: int, version: int, definition: dict, *, restored_from: int | None = None) -> str:
