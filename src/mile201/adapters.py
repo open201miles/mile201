@@ -87,6 +87,14 @@ PUBLIC_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         dist_candidates=("usmc",),
     ),
     AdapterSpec(
+        module_id="llm-note",
+        role="Personal notes and logbook",
+        repo_url="https://github.com/13upto200/llm-note",
+        capabilities=("notes.local",),
+        import_candidates=("llm_note",),
+        dist_candidates=("llm-note",),
+    ),
+    AdapterSpec(
         module_id="lock-master",
         role="Portable multi-agent LOCK*.txt coordination and permissions",
         repo_url="https://github.com/open201miles/lock-master",
@@ -323,6 +331,19 @@ MARKER_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         requirement="optional",
         profile="marker",
         source_commit="87f8bf2decf7c2a614eee07a22c4161de9d64227",
+    ),
+    # Not part of the bundle snapshot above: the host's own optional notes page uses it.
+    AdapterSpec(
+        module_id="llm-note",
+        role="Optional personal notes and logbook",
+        repo_url="https://github.com/13upto200/llm-note",
+        capabilities=("notes.local",),
+        import_candidates=("llm_note",),
+        dist_candidates=("llm-note",),
+        requires_python=">=3.10",
+        requirement="optional",
+        profile="marker",
+        source_commit="641654d378c58c8c492b1da982f4de1901f5159e",
     ),
 )
 

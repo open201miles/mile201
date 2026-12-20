@@ -19,11 +19,12 @@ from mile201.adapters import (
 from mile201.db import Mile201DB
 
 
-def test_public_adapter_catalog_covers_eight_core_modules() -> None:
+def test_public_adapter_catalog_covers_the_runtime_modules() -> None:
     expected = {
         "assistant-core",
         "201miles-chat",
         "usmc",
+        "llm-note",
         "lock-master",
         "ticket-master",
         "policy-registry",
@@ -67,6 +68,7 @@ def test_marker_catalog_uses_pinned_distribution_import_and_python_names() -> No
             "201miles-agent-bridge", ("miles201_agent_bridge",), ">=3.10", "required",
         ),
         f"{legacy}-talk": (f"{legacy}-talk", (f"{legacy}_talk",), ">=3.10", "optional"),
+        "llm-note": ("llm-note", ("llm_note",), ">=3.10", "optional"),
     }
 
     assert set(specs) == set(expected)
@@ -522,9 +524,10 @@ def test_chat_turn_custom_handler_and_fallback() -> None:
 
 def test_probe_adapters_returns_serializable_dicts() -> None:
     items = probe_adapters()
-    assert len(items) == 8
+    assert len(items) == len(PUBLIC_ADAPTER_SPECS)
     for item in items:
         assert "module_id" in item
         assert "available" in item
         assert "state" in item
-        assert "open201miles" in item["repo_url"]
+        owner = "13upto200" if item["module_id"] == "llm-note" else "open201miles"
+        assert item["repo_url"].startswith(f"https://github.com/{owner}/")

@@ -9,8 +9,16 @@
 - [x] CLI (`mile201 init`, `mile201 status`, `mile201 doctor`, `mile201 serve`)
 - [x] Showroom overhaul (`README.md`, `README_de.md`, `llms.txt`, `SKILL.md`) and cross-platform CI
 
+## Notes and Schedules
+
+- [x] Personal notes per paired device and managed schedule definitions for the shared GUI
+- [ ] Run enabled schedule definitions (the host only manages them so far)
+- [ ] Keep notes reachable after a browser is paired again
+
 ## Next Milestones (Follow-up Repositories)
 
 - [ ] `open201miles/201miles-bundles`: add the `marker` bundle referencing `module:mile201` as `runtime.host` + `201miles-universal-gui` + Ring-1 core modules, and update `modules.catalog.json` URLs to `open201miles`
 - [ ] `open201miles/201miles-adaptive-installer`: register `mile201` as default `runtime.host` adapter in lifecycle tooling and remove legacy private pins
+- [ ] `open201miles/201miles-bundles`: offer `llm-note` as an optional module of `marker`, so installations get the notes page
+- [ ] `open201miles/201miles-universal-gui`: show the notes and schedules pages in the mile201 menu from `pages` in `/api/gui/capabilities`
 - [ ] `open201miles/201miles-universal-gui` + `open201miles/201miles-tray`: align capability/brand endpoints and ship unified MSIX/WACK desktop packaging

@@ -38,7 +38,7 @@
 - **100 % öffentlich & eigenständig** — installiert sauber aus öffentlichen Abhängigkeiten (`fastapi`, `uvicorn`, `pydantic`), ohne proprietäre oder private Laufzeitpakete.
 - **Schlanke SQLite-WAL-Datenbank (`mile201.db`)** — versioniertes Schema mit fünf klaren Kerntabellen (`tasks`, `sessions`, `messages`, `modules`, `kv_state`).
 - **Echte Schreib- und Lese-APIs** — bedient `:8000` (Kern-API + optionales statisches GUI-`dist/`) und `:8081` (lokale Control-API) direkt nach dem Start.
-- **Ausfallsichere optionale Adapter** — erkennt installierte `open201miles`-Module (`assistant-core`, `201miles-chat`, `usmc`, `lock-master`, `ticket-master`, `policy-registry`, `201miles-scheduler`, `connectors`) und degradiert sauber, wenn ein Paket nicht installiert ist.
+- **Ausfallsichere optionale Adapter** — erkennt installierte `open201miles`-Module (`assistant-core`, `201miles-chat`, `usmc`, `lock-master`, `ticket-master`, `policy-registry`, `201miles-scheduler`, `connectors`) sowie `llm-note` und degradiert sauber, wenn ein Paket nicht installiert ist.
 - **Deklarativ komponierbar** — wird gemeinsam mit [`201miles-bundles`](https://github.com/open201miles/201miles-bundles) und [`201miles-adaptive-installer`](https://github.com/open201miles/201miles-adaptive-installer) SHA-256-verifiziert und rückrollbar zusammengesetzt.
 
 ---
@@ -69,11 +69,12 @@ flowchart TD
         CTRL --> ADP
     end
 
-    subgraph Modules["3. Optionale öffentliche open201miles-Module"]
+    subgraph Modules["3. Optionale öffentliche Module"]
         CHAT["201miles-chat & assistant-core\n(Chat-Laufzeit & Benachrichtigungen)"]:::adapter
         MEM["usmc & policy-registry\n(Kuratiertes Gedächtnis & Regeln)"]:::adapter
         COORD["lock-master & ticket-master\n(Dateisperren & Ticket-Erfassung)"]:::adapter
         SCHED["201miles-scheduler & connectors\n(Zeitpläne & Messaging-Bridges)"]:::adapter
+        NOTE["llm-note\n(Notizen & Logbuch)"]:::adapter
     end
 
     subgraph Composition["4. Deklarative Komposition & Einzelwerkzeuge"]
@@ -91,6 +92,7 @@ flowchart TD
     ADP -.->|"Optionaler Hook"| MEM
     ADP -.->|"Optionaler Hook"| COORD
     ADP -.->|"Optionaler Hook"| SCHED
+    ADP -.->|"Optionaler Hook"| NOTE
 ```
 
 ---
@@ -206,6 +208,32 @@ Bestehende API-Clients können `mile201 serve --legacy-local-auth` mit einem
 gemeinsamen Bearer-Token in `MILE201_AUTH_TOKEN` verwenden. Dieser Modus verlangt
 das Token bei Lese- und Schreibzugriffen und startet ausschließlich ohne GUI-Distribution.
 
+## Notizen und Zeitpläne
+
+Zwei Seiten der gemeinsamen GUI verwenden optionale Bibliotheken. Installiere die
+geprüften Versionen in der Python-Umgebung der Runtime:
+
+```bash
+pip install "git+https://github.com/13upto200/llm-note@641654d378c58c8c492b1da982f4de1901f5159e"
+pip install "git+https://github.com/open201miles/201miles-scheduler@db640590c29d1d702e6235e7febbff6988b1c106"
+```
+
+**Notizen** (`/notizen`, `llm-note` 1.0.5): Ein angemeldeter Browser kann Notizen und
+Logbucheinträge schreiben, durchsuchen, archivieren und wiederherstellen. Jedes Gerät
+hat eine eigene SQLite-Datei in `mile201.db.notes/` neben der Workspace-Datenbank.
+Eine erneute Anmeldung des Browsers legt ein neues Gerät mit leerer Liste an. Die
+Notizen des bisherigen Geräts bleiben auf der Festplatte und werden nicht angezeigt.
+
+**Zeitpläne** (`/routinen`, `201miles-scheduler` 0.3.7): Ein angemeldeter Browser kann
+einmalige, tägliche, Intervall- und Cron-Einträge anlegen, bearbeiten und löschen. Sie
+liegen in `mile201.scheduler.db`, die der Host beim Start anlegt. **Der Host verwaltet
+diese Einträge nur und führt sie nicht aus.** `GET /api/scheduler/status` meldet
+`execution_enabled: false`. Ereignis-Auslöser, andere Executor als `noop`, Payloads und
+Authorities lehnt er ab.
+
+Fehlt eine Bibliothek oder ist eine andere Version installiert, startet der Host
+trotzdem. `/api/gui/capabilities` führt die Seite dann mit Grund als nicht verfügbar auf.
+
 ## HTTP- und Control-APIs
 
 Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte Lese- und Schreib-Endpunkte bereit:
@@ -220,6 +248,11 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 | `GET`, `POST` | `/api/chat/sessions` | `:8000` | Persistente Chat-Sitzungen auflisten oder anlegen |
 | `GET` | `/api/chat/sessions/{id}` | `:8000` | Sitzung und Nachrichten lesen |
 | `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Eine Nachricht zur Sitzung hinzufügen |
+| `GET`, `POST` | `/api/notes` | `:8000` | Notizen des angemeldeten Geräts auflisten, durchsuchen oder anlegen |
+| `POST` | `/api/notes/{id}/archive`, `/api/notes/{id}/unarchive` | `:8000` | Notiz archivieren oder wiederherstellen |
+| `GET`, `POST` | `/api/agent-triggers` | `:8000` | Zeitpläne auflisten oder anlegen (nur Verwaltung, keine Ausführung) |
+| `GET`, `PUT`, `DELETE` | `/api/agent-triggers/{id}` | `:8000` | Zeitplan lesen, bearbeiten oder löschen, mit `expected_version`-CAS |
+| `GET` | `/api/scheduler/status` | `:8000` | Verfügbarkeit des Zeitplanspeichers und Ausführungszustand |
 | `GET` | `/api/gui/capabilities`, `/api/gui/brand`, `/api/gui/backend-origin` | `:8000` | Laufzeitfähigkeiten, Branding und Herkunftsangaben |
 | `GET`, `POST` | `/api/slots`, `/api/permissions`, `/api/talk/config` | `:8000`, `:8081` | Slot-Bindungen, Berechtigungen und Talk-Konfiguration |
 | `POST`, `GET` | `/api/chat`, `/api/history` | `:8000`, `:8081` | Chat-Prompt ausführen (`201miles-chat` oder lokaler Fallback) & Verlauf lesen |
@@ -274,7 +307,7 @@ Neben dem Assistenz-Kern bietet [`13upto200`](https://github.com/13upto200) übe
 
 ## Garantien
 
-- **Local-First & Zero-Telemetry:** Alle Laufzeitdaten liegen ausschließlich lokal in `mile201.db`; Standard-Bindung ist Loopback (`127.0.0.1`).
+- **Local-First & Zero-Telemetry:** Alle Laufzeitdaten liegen lokal in `mile201.db` und den Notiz- und Zeitplandateien daneben; Standard-Bindung ist Loopback (`127.0.0.1`).
 - **Kein alter Monolith:** Keine Abhängigkeiten auf private Laufzeiten oder Alt-Monolith-Datenbanken.
 - **Ausfallsichere Degradation:** Fehlende optionale Module werden in `/api/modules` und `mile201 doctor --json` sauber als `unavailable` ausgewiesen, ohne die Kern-API zu beeinträchtigen.
 - **Optimistische Nebenläufigkeit & Pfadschutz:** Task-Updates unterstützen `expected_version`-CAS (`409` bei Konflikt); statische GUI-Auslieferung prüft jeden Pfad gegen Traversal-Angriffe.
