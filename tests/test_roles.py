@@ -1,3 +1,4 @@
+import hashlib
 import json
 import subprocess
 
@@ -6,7 +7,7 @@ from test_app import device_headers, local_client
 
 from mile201.app import create_app
 from mile201.cli import main
-from mile201.roles import INSTALL_SCHEMA, MODULE_SCHEMA, REPORT_SCHEMA, RoleLibrary
+from mile201.roles import INSTALL_SCHEMA, MODULE_SCHEMA, REPORT_SCHEMA, ROLE_FILE_SCHEMA, RoleLibrary
 from mile201.roles import MODULE_MANIFEST as MANIFEST
 
 LIBRARY = "/api/agenten/library"
@@ -109,6 +110,22 @@ def test_exported_roles_work_without_git_and_module_checkouts(tmp_path, monkeypa
     assert main([*serve, "--role-library-sha256", digest]) == 1
     assert "role_file_hash_mismatch" in capsys.readouterr().err
     assert len(apps) == 1
+
+
+def test_export_and_start_name_what_is_wrong(tmp_path, capsys):
+    _repo, commit = _module(tmp_path, reference="prompts/missing.md")
+    exported = tmp_path / "roles.json"
+    export = ["export-roles", "--workspace", str(tmp_path), "--output", str(exported), "--role-module"]
+    assert main([*export, f"UPPER={commit}"]) == 1 and "'UPPER'" in capsys.readouterr().err
+    # A package must not ship a role without its text.
+    assert main([*export, f"{MODULE}={commit}"]) == 1 and not exported.exists()
+    assert f"role_prompt_unreadable: {MODULE}:reviewer" in capsys.readouterr().err
+    for content in ("no JSON", "[]", json.dumps({"schema": ROLE_FILE_SCHEMA, "roles": "text"}),
+                    json.dumps({"schema": ROLE_FILE_SCHEMA, "roles": [{"id": "incomplete"}]})):
+        exported.write_text(content, encoding="utf-8")
+        assert main(["serve", "--workspace", str(tmp_path / "package"), "--role-library", str(exported),
+                     "--role-library-sha256", hashlib.sha256(exported.read_bytes()).hexdigest()]) == 1
+        assert "role library rejected (role_file_invalid)" in capsys.readouterr().err
 
 
 def test_modules_without_roles_start_no_git_process(tmp_path, monkeypatch):
