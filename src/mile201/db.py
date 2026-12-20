@@ -287,6 +287,10 @@ def _row_to_module(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+class NewerDatabaseError(RuntimeError):
+    """A newer mile201 has already changed this database."""
+
+
 class Mile201DB:
     """Thread-safe SQLite store for mile201 core entities."""
 
@@ -316,6 +320,12 @@ class Mile201DB:
     def init(self) -> dict[str, Any]:
         """Create schema tables, enable WAL mode, record migration, and seed defaults."""
         with self._lock, self._connect(wal=True) as conn:
+            found = conn.execute("PRAGMA user_version").fetchone()[0]
+            if found > SCHEMA_VERSION:
+                raise NewerDatabaseError(
+                    f"{self.path} was last used by a newer mile201 (schema {found}, this version knows {SCHEMA_VERSION}). "
+                    "Start the newer version or restore a backup from before the update. Nothing was changed."
+                )
             conn.executescript(_SCHEMA_V1_SQL)
             conn.execute("BEGIN")
             conn.execute(_SCHEMA_V2_SQL)
