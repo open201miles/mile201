@@ -9,6 +9,8 @@ import stat
 from collections import Counter
 from contextlib import closing, contextmanager
 from pathlib import Path
+from shutil import rmtree
+from tempfile import mkdtemp
 from threading import Lock
 from typing import Literal
 
@@ -76,13 +78,18 @@ class DeviceNotes:
                     return None
                 self.root.mkdir(mode=0o700, exist_ok=True)
                 _is_local_path(self.root, directory=True)
+                # Finish the store aside, then rename it. A crash on the way leaves a stray draft folder,
+                # never a half-made store that would look like lost notes.
+                draft = Path(mkdtemp(prefix=f".{device_id}.", dir=self.root))
                 try:
-                    device_dir.mkdir(mode=0o700)
-                except FileExistsError:
-                    _is_local_path(device_dir, directory=True)
-                else:
-                    database.touch(mode=0o600, exist_ok=False)
-                    return self.module.NoteStore(database)
+                    (draft / database.name).touch(mode=0o600, exist_ok=False)
+                    self.module.NoteStore(draft / database.name)
+                    draft.rename(device_dir)
+                except OSError:
+                    if not _is_local_path(device_dir, directory=True):  # Otherwise another process was first.
+                        raise
+                finally:
+                    rmtree(draft, ignore_errors=True)
             if not _is_local_path(database, directory=False):
                 raise NotesUnavailable("notes_store_missing")
             # The library constructor provisions a file. Confirm an existing store
