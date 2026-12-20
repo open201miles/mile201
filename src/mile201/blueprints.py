@@ -20,6 +20,7 @@ from mile201.roles import MAX_PROMPT_BYTES, ORIGIN_SCHEMA, RoleLibrary
 REVISION_SCHEMA = "bach.blueprint-revisions.v1"
 NAME = re.compile(r"[a-z0-9._-]{1,80}")
 ROLE_SLOT = re.compile(r"module-role-([1-9][0-9]{0,9})-v([1-9][0-9]{0,9})")
+RUNTIME_UNAVAILABLE = "agent_runtime_unavailable"
 MAX_ID = 2**31 - 1
 MAX_DRAFT_BYTES = 400 * 1024
 MAX_DIFF_CHARS = 128 * 1024
@@ -44,6 +45,10 @@ def _json(value: dict, *, pretty: bool = False) -> str:
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def chat_slot_id(snapshot: dict) -> str:
+    return f"module-role-{snapshot['id']}-v{snapshot['version']}"
 
 
 def _text(value, limit: int, *, required: bool = False) -> str:
@@ -133,7 +138,7 @@ def _bound_source(library: RoleLibrary, payload: dict) -> dict:
 
 
 class BlueprintStore:
-    def __init__(self, db: Mile201DB, library: RoleLibrary) -> None:
+    def __init__(self, db: Mile201DB, library: RoleLibrary | None = None) -> None:  # Only saving needs the library.
         self.db = db
         self.library = library
 
@@ -179,6 +184,30 @@ class BlueprintStore:
         return {"schema": REVISION_SCHEMA, "blueprint_id": blueprint_id, "version": version,
                 "snapshot": snapshot, "snapshot_sha256": row["snapshot_sha256"], "recorded_at": row["recorded_at"],
                 "restored_from_version": row["restored_from_version"]}
+
+    def agents(self, conn, device: str) -> list[dict]:
+        """Agents this device set up from a role. The host cannot run them, and every runtime field says so."""
+        rows = conn.execute(
+            """SELECT p.* FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
+               WHERE b.device_id=? AND b.deleted=0 ORDER BY p.blueprint_id""", (device,),
+        ).fetchall()
+        agents = []
+        for row in rows:
+            snapshot = self.revision(conn, row["blueprint_id"], row["blueprint_version"])["snapshot"]
+            agents.append({
+                **dict(row), "id": f"system-blueprint-{row['blueprint_id']}", "name": snapshot["title"],
+                "description": snapshot["description"], "persona_role": snapshot["persona_role"],
+                "chat_slot_id": chat_slot_id(snapshot), "model_fallbacks": [], "mode": "safe", "status": "configured",
+                "enabled": False, "running": None, "living": None, "runtime_verified": False,
+                "runtime_reason_code": RUNTIME_UNAVAILABLE,
+            })
+        return agents
+
+    def slots(self, device: str) -> dict[str, dict]:
+        """The same agents in the shape of `/api/slots`, which the GUI lists on its agents page."""
+        with self.transaction() as conn:
+            return {agent["id"]: {key: agent[key] for key in ("name", "backend", "model", "mode", "enabled")}
+                    for agent in self.agents(conn, device)}
 
     @staticmethod
     def record(conn, blueprint_id: int, version: int, definition: dict, *, restored_from: int | None = None) -> str:
@@ -277,10 +306,11 @@ class BlueprintStore:
 def build_blueprint_router(store: BlueprintStore) -> APIRouter:
     router = APIRouter(prefix="/api/agent-studio")
 
-    def view(revision: dict) -> dict:
+    def view(revision: dict, agents: list[dict]) -> dict:
         snapshot = revision["snapshot"]
-        return {**snapshot, "content_sha256": revision["snapshot_sha256"],
-                "chat_slot_id": f"module-role-{snapshot['id']}-v{snapshot['version']}"}
+        result = {**snapshot, "content_sha256": revision["snapshot_sha256"], "chat_slot_id": chat_slot_id(snapshot)}
+        agent = next((item for item in agents if item["blueprint_id"] == snapshot["id"]), None)
+        return {**result, "instance": agent} if agent else result
 
     @router.post("/synthesize-prompt")
     async def preview(request: Request, device: DeviceID) -> dict:
@@ -295,10 +325,11 @@ def build_blueprint_router(store: BlueprintStore) -> APIRouter:
         with store.transaction() as conn:
             rows = conn.execute("SELECT id, version FROM device_blueprints WHERE device_id=? AND deleted=0 ORDER BY id",
                                 (device,)).fetchall()
+            agents = store.agents(conn, device)
             blueprints = []
             for row in rows:
                 revision = store.revision(conn, row["id"], row["version"])
-                blueprints.append(view(revision))
+                blueprints.append(view(revision, agents))
         return {"templates": [], "blueprints": blueprints, "blueprint_revision_contract": REVISION_SCHEMA}
 
     @router.post("/blueprints")
@@ -310,7 +341,7 @@ def build_blueprint_router(store: BlueprintStore) -> APIRouter:
         with store.transaction() as conn:
             row = store.find(conn, device, blueprint_id=blueprint_id)
             revision = store.revision(conn, blueprint_id, row["version"])
-        return view(revision)
+            return view(revision, store.agents(conn, device))
 
     @router.delete("/blueprints/{blueprint_id}")
     def delete_blueprint(blueprint_id: PathID, expected_version: QueryVersion, device: DeviceID) -> dict:

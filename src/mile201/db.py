@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 VALID_TASK_STATUSES = ("open", "in_progress", "blocked", "review", "done", "cancelled")
 VALID_TASK_PRIORITIES = ("low", "normal", "high", "critical")
@@ -166,6 +166,15 @@ _SCHEMA_V4_SQL = (
     )""",
 )
 
+_SCHEMA_V5_SQL = (
+    """CREATE TABLE IF NOT EXISTS device_agent_profiles (
+        blueprint_id INTEGER PRIMARY KEY REFERENCES device_blueprints(id),
+        profile_version INTEGER NOT NULL, blueprint_version INTEGER NOT NULL,
+        backend TEXT NOT NULL, model TEXT NOT NULL, configured_at TEXT NOT NULL,
+        FOREIGN KEY (blueprint_id, blueprint_version) REFERENCES device_blueprint_revisions(blueprint_id, version)
+    )""",
+)
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -289,13 +298,14 @@ class Mile201DB:
             conn.executescript(_SCHEMA_V1_SQL)
             conn.execute("BEGIN")
             conn.execute(_SCHEMA_V2_SQL)
-            for statement in (*_SCHEMA_V3_SQL, *_SCHEMA_V4_SQL):
+            for statement in (*_SCHEMA_V3_SQL, *_SCHEMA_V4_SQL, *_SCHEMA_V5_SQL):
                 conn.execute(statement)
             now = _utc_now()
             conn.executemany(
                 "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
                 [(1, "initial_core_schema", now), (2, "isolated_gui_chat_turns", now),
-                 (3, "local_device_auth", now), (4, "device_role_blueprints", now)],
+                 (3, "local_device_auth", now), (4, "device_role_blueprints", now),
+                 (5, "device_agent_profiles", now)],
             )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             for key, value in DEFAULT_KV_STATE.items():
@@ -326,6 +336,7 @@ class Mile201DB:
         expected = {
             "schema_migrations", "tasks", "sessions", "messages", "modules", "kv_state", "gui_chat_turns",
             "device_credentials", "device_pairings", "device_blueprints", "device_blueprint_revisions",
+            "device_agent_profiles",
         }
         missing = sorted(expected - tables)
         return {

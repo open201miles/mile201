@@ -91,7 +91,6 @@ def test_blueprint_history_restore_and_native_copy_are_device_owned(tmp_path):
         assert client.post(BLUEPRINTS, headers=peer, json=_payload()).status_code == 200
         assert client.get(revisions, headers=owner).json()["current_version"] is None
         assert client.get(revisions + "/3", headers=owner).json()["restored_from_version"] == 1
-        assert client.post(url + "/materialize", headers=owner, json={}).status_code in (404, 405)
         assert client.post(url + "/start", headers=owner, json={}).status_code in (404, 405)
         assert client.post("/api/device-auth/logout", headers=owner).status_code == 204
         assert client.get(revisions, headers=owner).status_code == 401

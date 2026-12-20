@@ -1,0 +1,78 @@
+"""Agents a paired device sets up from its saved roles.
+
+A profile only records which role version and model an agent uses. Nothing here
+starts one. Whoever adds that must check the role's rights before each start.
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
+
+from mile201.blueprints import (
+    RUNTIME_UNAVAILABLE,
+    BlueprintStore,
+    DeviceID,
+    PathID,
+    _body,
+    _expected,
+    _json,
+    _sha256,
+)
+from mile201.db import _utc_now
+from mile201.gui_chat import GuiChatConfig
+
+AGENTS_SCHEMA = "bach.core-system-agents.v1"
+MODEL_MISSING = "agent_profile_local_model_not_configured"
+UNSUPPORTED_FIELDS = ("base_url", "model_url", "api_url", "api_key", "command", "tools")
+
+
+def _configuration_version(device: str, agents: list[dict]) -> str:
+    return _sha256(_json({"device": device, "agents": [[a["blueprint_id"], a["profile_version"]] for a in agents]}))
+
+
+def build_agent_profile_router(store: BlueprintStore, config: GuiChatConfig | None) -> APIRouter:
+    router = APIRouter()
+
+    def save(device: str, blueprint_id: int, payload: dict) -> dict:
+        expected = _expected(payload, creation_allowed=False)
+        execution = payload.get("execution")
+        if not isinstance(execution, dict):
+            raise HTTPException(422, "agent_profile_execution_required")
+        with store.transaction(write=True) as conn:
+            blueprint = store.find(conn, device, blueprint_id=blueprint_id)
+            current = _configuration_version(device, store.agents(conn, device))
+            if blueprint["version"] != expected or payload.get("configuration_version") != current:
+                raise HTTPException(409, "agent_profile_configuration_conflict")
+            if config is None:
+                raise HTTPException(503, MODEL_MISSING)
+            if any(field in execution for field in UNSUPPORTED_FIELDS):
+                raise HTTPException(422, "agent_profile_execution_fields_not_supported")
+            if (execution.get("backend"), execution.get("model")) != (config.backend, config.model):
+                raise HTTPException(422, MODEL_MISSING)
+            if execution.get("mode") != "safe" or execution.get("model_fallbacks", []) != []:
+                raise HTTPException(422, "agent_profile_safe_local_only")
+            conn.execute(
+                """INSERT INTO device_agent_profiles VALUES (?, 1, ?, ?, ?, ?)
+                   ON CONFLICT(blueprint_id) DO UPDATE SET profile_version=profile_version+1,
+                   blueprint_version=excluded.blueprint_version, backend=excluded.backend, model=excluded.model,
+                   configured_at=excluded.configured_at""",
+                (blueprint_id, expected, config.backend, config.model, _utc_now()),
+            )
+            agents = store.agents(conn, device)
+        agent = next(item for item in agents if item["blueprint_id"] == blueprint_id)
+        return {"slot_id": agent["id"], "configuration_version": _configuration_version(device, agents),
+                "profile_version": agent["profile_version"], "worker_started": False}
+
+    @router.get("/api/system/core-agents")
+    def listing(device: DeviceID) -> dict:
+        with store.transaction() as conn:
+            agents = store.agents(conn, device)
+        return {"schema": AGENTS_SCHEMA, "agents": agents, "configuration_version": _configuration_version(device, agents),
+                "runtime_verified": False, "runtime_reason_code": RUNTIME_UNAVAILABLE}
+
+    @router.post("/api/agent-studio/blueprints/{blueprint_id}/materialize")
+    async def materialize(blueprint_id: PathID, request: Request, device: DeviceID) -> dict:
+        return await run_in_threadpool(save, device, blueprint_id, await _body(request))
+
+    return router

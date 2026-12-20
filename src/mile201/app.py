@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from mile201.adapters import AdapterRegistry
+from mile201.agent_profiles import MODEL_MISSING, build_agent_profile_router
 from mile201.blueprints import BlueprintStore, build_blueprint_router
 from mile201.db import (
     SCHEMA_VERSION,
@@ -354,8 +355,12 @@ def build_control_router(
         return {"ok": True, "preference": body.preference}
 
     @router.get("/api/slots")
-    def api_get_slots() -> dict[str, Any]:
-        return {"ok": True, "slots": db.get_kv("runtime.slots", {})}
+    def api_get_slots(request: Request) -> dict[str, Any]:
+        slots = dict(db.get_kv("runtime.slots", {}))
+        device = request_device_id(request)
+        if device:
+            slots.update(BlueprintStore(db).slots(device))
+        return {"ok": True, "slots": slots}
 
     @router.post("/api/slots", dependencies=[Depends(require_auth)])
     def api_update_slot(body: SlotUpdateRequest) -> dict[str, Any]:
@@ -582,6 +587,7 @@ def create_app(
         app.include_router(build_role_router(roles))
         blueprints = BlueprintStore(store, roles)
         app.include_router(build_blueprint_router(blueprints))
+        app.include_router(build_agent_profile_router(blueprints, chat_config))
     chat_router, chat_unavailable = build_gui_chat_router(
         store, registry, chat_config, auth_token=token, require_bearer=require_auth, device_auth=device_auth,
         blueprints=blueprints,
@@ -880,6 +886,7 @@ def create_app(
                 for method, path, kind in (
                     ("GET", "/api/scheduler/status", "read"),
                     ("GET", "/api/system/workers/models", "read"),
+                    ("GET", "/api/system/core-agents", "read"),
                     ("POST", "/api/agent-studio/synthesize-prompt", "read"),
                     ("GET", "/api/agent-studio/blueprints", "read"),
                     ("POST", "/api/agent-studio/blueprints", "write"),
@@ -891,6 +898,9 @@ def create_app(
                     ("POST", "/api/agent-studio/blueprints/{id}/revisions/{version}/restore", "write"),
                 )
             )
+            endpoints.append({"method": "POST", "path": "/api/agent-studio/blueprints/{id}/materialize", "kind": "write",
+                              "available": chat_config is not None, "auth": auth_mode,
+                              "reason_code": MODEL_MISSING if chat_config is None else None})
         return {
             "schema": GUI_CAPABILITIES_SCHEMA,
             "schema_version": SCHEMA_VERSION,
