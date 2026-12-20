@@ -457,7 +457,7 @@ def test_gui_marker_component_is_probed_as_verified_static_bundle(
     assert status.available is True
     assert status.import_name == ""
     assert calls == [
-        (tmp_path, "0046a1e43e9aa81c952ec62cb055cea5724bf51d10d9e843053e3a32a99735e7")
+        (tmp_path, "f920e14bf4451051b40d5abf7ccd2b7de73440fcd8adb818b1c315edbe8bc6cb")
     ]
 
 
