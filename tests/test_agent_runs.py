@@ -353,6 +353,29 @@ def test_one_run_at_a_time_no_delete_meanwhile_and_a_dead_host_gives_the_task_ba
             assert restarted.delete(f"{BLUEPRINTS}/{agent}?expected_version=1", headers=owner).status_code == 200
 
 
+def test_a_busy_database_does_not_keep_the_host_from_starting_and_the_dead_run_is_still_given_back(workspace):
+    with model_server() as (config, calls, _):
+        with local_client(_app(workspace, config)) as client:
+            owner = device_headers(client)
+            agent = _agent(client, owner)
+            hung = _task(client, owner, "HANG", "review-documentation")
+            _start(client, owner, agent)
+            _model_busy(calls, 1)
+        app = _app(workspace, config)
+        blocker = sqlite3.connect(app.state.db.path, isolation_level=None)
+        blocker.execute("BEGIN IMMEDIATE")
+        with local_client(app) as restarted:
+            restarted.headers.update(owner)
+            assert _task_now(restarted, hung)["status"] == "in_progress"
+            blocker.execute("ROLLBACK")
+            blocker.close()
+            for _ in range(200):
+                if _task_now(restarted, hung)["status"] == "open":
+                    break
+                time.sleep(0.1)
+            assert _task_now(restarted, hung)["status"] == "open"
+
+
 def test_the_agent_list_names_the_current_the_last_and_the_next_task_and_a_run_can_be_stopped(workspace):
     with model_server() as (config, calls, release):
         with local_client(_app(workspace, config)) as client:

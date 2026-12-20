@@ -230,10 +230,23 @@ disk and are not shown.
 
 **Schedules** (`/routinen`, `201miles-scheduler` 0.3.7): a paired browser can create,
 edit and delete one-time, daily, interval and cron definitions. They are stored in
-`mile201.scheduler.db`, which the host creates at startup. **The host only manages
-these definitions and does not run them.** `GET /api/scheduler/status` reports
-`execution_enabled: false`. Event triggers, executors other than `noop`, payloads
-and authorities are rejected.
+`mile201.scheduler.db`, which the host creates at startup. A definition with the executor
+`agent` names an agent of the same device and an order (`title`, `text`, optional
+`include_tasks`). At each appointment the host creates one task for this agent and starts
+it. The task text carries the date and, with `include_tasks`, the list of open tasks,
+because agents have no tools. The result waits in the task for review.
+
+- An appointment creates its task once, also after a crash or a restart.
+- Of several missed appointments only the last one is made up for, and none from before
+  the schedule was last changed.
+- While the task of an earlier appointment waits or runs, the next one is skipped.
+- A run that failed, was stopped or was interrupted is not repeated by itself.
+- Intervals are at least 300 seconds. With two hosts on one workspace, the first one runs
+  the schedules.
+
+`GET /api/scheduler/status` reports per schedule the next appointment and what came of the
+last one. Definitions with the executor `noop` are stored and never run. Event triggers,
+other executors and authorities are rejected.
 
 Without a library, or with another version of it, the host still starts and
 `/api/gui/capabilities` lists the page as unavailable with a reason.
@@ -337,7 +350,7 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `DELETE` | `/api/agents/{id}/memory/{entry}` | `:8000` | Delete one of these notes |
 | `GET`, `POST` | `/api/agent-triggers` | `:8000` | List or create schedule definitions (managed, not run) |
 | `GET`, `PUT`, `DELETE` | `/api/agent-triggers/{id}` | `:8000` | Read, edit or delete a definition with `expected_version` CAS |
-| `GET` | `/api/scheduler/status` | `:8000` | Availability of the schedule store and execution state |
+| `GET` | `/api/scheduler/status` | `:8000` | Availability of the schedule store, next and last appointments |
 | `GET` | `/api/agenten/library` | `:8000` | Roles of installed public modules |
 | `GET` | `/api/system/core-agents` | `:8000` | Agent profiles of the paired device, with `runtime_verified`, `running` and `deletable` |
 | `POST` | `/api/agent-studio/blueprints/{id}/start` | `:8000` | Run the agent on the next task assigned to it |

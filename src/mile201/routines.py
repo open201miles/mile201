@@ -1,0 +1,216 @@
+"""Lets a schedule start an agent: an appointment becomes one task for it, and the agent then works on that task.
+
+Each appointment creates its task once, also after a crash or a restart. Of several missed appointments only the last
+one is made up for, and none from before the schedule was last changed. While the task of an earlier appointment waits
+or runs, the next one is skipped. A run that ended is never repeated by itself. Only the host that holds the workspace
+does any of this.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sqlite3
+import threading
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from fastapi import HTTPException
+
+from mile201.agent_runs import PRIORITY_RANK, AgentRuns
+from mile201.db import _utc_now
+from mile201.scheduler import AGENT_EXECUTOR, SchedulerConfiguration
+
+POLL_SECONDS = 10.0
+CATCH_UP_STEPS = 500  # Missed appointments looked at per round. The rest follows in the next round.
+MAX_LISTED_TASKS = 40
+AGENT_ID = re.compile(r"system-blueprint-([1-9][0-9]{0,9})")
+REASON = re.compile(r"[a-z_]{1,60}")
+WEEKDAYS = ("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag")
+PRIORITIES = {"critical": "kritisch", "high": "hoch", "normal": "normal", "low": "niedrig"}
+STATES = {"open": "offen", "in_progress": "in Arbeit", "blocked": "blockiert", "review": "wartet auf Prüfung"}
+
+log = logging.getLogger(__name__)
+
+
+def _moment(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+class Routines:
+    def __init__(self, scheduler: SchedulerConfiguration, runs: AgentRuns) -> None:
+        self.scheduler, self.runs, self.db = scheduler, runs, runs.db
+        self.failed = False  # Whether the last round broke off. The status shows it.
+        self._closed = threading.Event()
+        self._thread: threading.Thread | None = None
+        if scheduler.module_reason is None:
+            registry = scheduler.module.ExecutorRegistry(include_standard=False)
+            registry.register_contextual(AGENT_EXECUTOR, self._appoint)
+            self._registry = registry
+        scheduler.routines = self
+
+    def open(self) -> None:
+        if self.scheduler.module_reason is None:
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+
+    def close(self) -> None:
+        self._closed.set()
+        if self._thread:
+            self._thread.join(timeout=10)
+
+    def _loop(self) -> None:
+        while not self._closed.is_set():
+            if self.runs.holds_workspace:
+                try:
+                    self.tick()
+                    self.failed = False
+                except Exception:  # A broken round must not end all later ones.
+                    if not self.failed:
+                        log.exception("Schedules could not be processed")
+                    self.failed = True
+            self._closed.wait(POLL_SECONDS)
+
+    def check_agent(self, device: str, agent_id: str) -> None:
+        """Only the device that set up an agent may put it on a schedule."""
+        match = AGENT_ID.fullmatch(agent_id) if isinstance(agent_id, str) else None
+        if match:
+            with self.runs.store.transaction() as conn:
+                if conn.execute("""SELECT 1 FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
+                                   WHERE b.id=? AND b.device_id=? AND b.deleted=0""", (int(match[1]), device)).fetchone():
+                    return
+        raise HTTPException(422, {"schema": "bach.agent-triggers.error.v1", "state": "invalid",
+                                  "reason_code": "schedule_agent_not_set_up"})
+
+    # -- one round -----------------------------------------------------------------------------------------
+    def tick(self, now: datetime | None = None) -> None:
+        """Turn due appointments into tasks, then start the oldest task that waits."""
+        store = self.scheduler.store()
+        jobs = [job for job in store.list_jobs() if job["executor"] == AGENT_EXECUTOR]
+        for job in jobs:
+            if json.loads(job["schedule_json"])["kind"] == "interval" and job["misfire_policy"] == "replay":
+                store.set_misfire_policy(job["id"], "coalesce_latest", expected_generation=job["generation"],
+                                         expected_policy="replay")
+        if jobs:
+            service = self.scheduler.module.SchedulerService(store, f"mile201-{self.runs.instance}", self._registry)
+            for _ in range(CATCH_UP_STEPS):
+                if not service.tick(now=now, job_ids=[job["id"] for job in jobs]):
+                    break
+        self._start_next(store)
+
+    def _appoint(self, payload: dict, _timeout: int, context):
+        """Runs inside the scheduler's round. A failure here loses the appointment, so a busy database is waited for."""
+        result = self.scheduler.module.ExecutionResult
+        for _ in range(10):
+            try:
+                outcome = self._make_task(payload, context)
+            except (HTTPException, sqlite3.Error):  # The first is how the store reports a database it cannot use.
+                if self._closed.wait(1):
+                    break
+            else:
+                return (result("failed", error=outcome["failed"]) if "failed" in outcome
+                        else result("succeeded", output=json.dumps(outcome)))
+        return result("failed", error="task_not_saved")
+
+    def _make_task(self, payload: dict, context) -> dict:
+        """Once per appointment. A retry after a crash finds the task the first attempt made."""
+        with self.runs.store.transaction() as conn:
+            made = conn.execute("SELECT task_id FROM device_agent_appointments WHERE occurrence=?",
+                                (context.occurrence_id,)).fetchone()
+        if made:
+            return {"task_id": made["task_id"]}
+        trigger = payload["_agent_trigger"]["id"]
+        store = self.scheduler.store()
+        job = next(item for item in store.list_jobs() if item["id"] == context.job_id)
+        with store.read_connection() as conn:
+            changed = conn.execute("SELECT updated_at FROM agent_trigger_definitions WHERE id=?", (trigger,)).fetchone()[0]
+        started = _moment(context.started_at)
+        if _moment(context.scheduled_for) < _moment(changed):
+            return {"skipped": "before_last_change"}
+        if not job["exhausted"] and _moment(job["next_due_at"]) <= started:
+            return {"skipped": "later_appointment_due"}
+        blueprint_id = int(AGENT_ID.fullmatch(payload["agent_id"])[1])
+        schedule = json.loads(job["schedule_json"])
+        local = started.astimezone(ZoneInfo(schedule["timezone"]) if "timezone" in schedule else None)
+        with self.runs.store.transaction(write=True) as conn:
+            if not conn.execute("""SELECT 1 FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
+                                   JOIN device_credentials d ON d.id=b.device_id
+                                   WHERE b.id=? AND b.deleted=0 AND d.revoked_at IS NULL""", (blueprint_id,)).fetchone():
+                return {"failed": "agent_missing"}
+            if conn.execute("""SELECT 1 FROM device_agent_appointments a JOIN tasks t ON t.id=a.task_id WHERE a.trigger_id=?
+                               AND (EXISTS (SELECT 1 FROM device_agent_runs r WHERE r.task_id=t.id AND r.state='running')
+                                    OR t.status='open' AND NOT EXISTS
+                                       (SELECT 1 FROM device_agent_runs r WHERE r.task_id=t.id))""", (trigger,)).fetchone():
+                return {"skipped": "previous_task_unfinished"}
+            text = (f"{payload['text'].strip()}\n\nHeute ist {WEEKDAYS[local.weekday()]}, {local:%d.%m.%Y}, "
+                    f"{local:%H:%M} Uhr.")
+            if payload.get("include_tasks"):
+                text += self._open_tasks(conn)
+            task_id = conn.execute(
+                """INSERT INTO tasks (title, description, status, priority, assignee, tags_json, metadata_json, version,
+                                      created_at, updated_at) VALUES (?, ?, 'open', 'normal', ?, ?, ?, 1, ?, ?)""",
+                (f"{payload['title'].strip()} · {local:%d.%m.%Y}", text, payload["agent_id"],
+                 json.dumps(["Zeitplan"]), json.dumps({"schedule": trigger}), _utc_now(), _utc_now())).lastrowid
+            conn.execute("INSERT INTO device_agent_appointments VALUES (?, ?, ?, ?, ?)",
+                         (context.occurrence_id, trigger, blueprint_id, task_id, _utc_now()))
+        return {"task_id": task_id}
+
+    @staticmethod
+    def _open_tasks(conn) -> str:
+        """The agent has no tools, so what it should know travels with the task. Earlier scheduled tasks are left out."""
+        rows = conn.execute("""SELECT title, status, priority, created_at FROM tasks WHERE status NOT IN ('done', 'cancelled')
+                               AND id NOT IN (SELECT task_id FROM device_agent_appointments)""").fetchall()
+        rows.sort(key=lambda row: (PRIORITY_RANK[row["priority"]], row["created_at"]))
+        lines = [f"- {' '.join(row['title'].split())[:120]} (Priorität {PRIORITIES[row['priority']]}, {STATES[row['status']]}, "
+                 f"seit {_moment(row['created_at']).astimezone():%d.%m.%Y})" for row in rows[:MAX_LISTED_TASKS]]
+        if len(rows) > MAX_LISTED_TASKS:
+            lines.append(f"- … und {len(rows) - MAX_LISTED_TASKS} weitere")
+        return f"\n\nOffene Aufgaben ({len(rows)}):\n" + ("\n".join(lines) or "- keine")
+
+    def _start_next(self, store) -> None:
+        """Start one waiting task. It stays open while its agent cannot run or another agent is at work."""
+        enabled = {item["id"] for item in self.scheduler.module.AgentTriggers(store).list() if item["enabled"]}
+        with self.runs.store.transaction() as conn:
+            waiting = conn.execute(
+                """SELECT a.*, b.device_id FROM device_agent_appointments a JOIN tasks t ON t.id=a.task_id
+                   JOIN device_blueprints b ON b.id=a.blueprint_id JOIN device_credentials d ON d.id=b.device_id
+                   WHERE t.status='open' AND t.assignee='system-blueprint-' || a.blueprint_id AND d.revoked_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM device_agent_runs r WHERE r.task_id=a.task_id)
+                   ORDER BY a.created_at, a.rowid""").fetchall()
+        for row in waiting:
+            if row["trigger_id"] not in enabled:
+                continue
+            try:
+                self.runs.start_task(row["device_id"], row["blueprint_id"], row["occurrence"], row["task_id"])
+                return
+            except HTTPException as exc:
+                if str(exc.detail).startswith("agent_run_already_active"):
+                    return
+
+    # -- what the GUI reads --------------------------------------------------------------------------------
+    def overview(self, store) -> dict[str, dict]:
+        """Per schedule the next appointment and what came of the last one."""
+        found: dict[str, tuple[int, dict]] = {}
+        for job in store.list_jobs():
+            trigger = json.loads(job["payload_json"]).get("_agent_trigger")
+            if job["executor"] != AGENT_EXECUTOR or not trigger:
+                continue
+            if trigger["revision"] > found.get(trigger["id"], (0, {}))[0]:
+                found[trigger["id"]] = (trigger["revision"], job)
+        result = {}
+        for identifier, (_, job) in found.items():
+            with store.read_connection() as conn:
+                run = conn.execute("SELECT * FROM runs WHERE job_id=? ORDER BY scheduled_for DESC, attempt DESC LIMIT 1",
+                                   (job["id"],)).fetchone()
+            outcome = json.loads(run["output"]) if run and run["status"] == "succeeded" else {}
+            task = self.db.get_task(outcome["task_id"]) if "task_id" in outcome else None
+            reason = outcome.get("skipped")
+            if run and run["status"] == "failed":
+                reason = run["error"] if REASON.fullmatch(run["error"] or "") else "appointment_failed"
+            result[identifier] = {
+                "next_due_at": None if job["exhausted"] else job["next_due_at"],
+                "last": {"due_at": run["scheduled_for"], "task_id": outcome.get("task_id"),
+                         "task_status": task["status"] if task else None, "reason_code": reason} if run else None,
+            }
+        return result

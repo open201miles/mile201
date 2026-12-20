@@ -19,7 +19,9 @@ from mile201.device_auth import request_device_id
 PACKAGE = f"{_LEGACY_NAMESPACE}-scheduler"
 MODULE_IDS = ("201miles-scheduler", PACKAGE)  # Default catalog, marker profile.
 VERSION = "0.3.7"
-SAFE_EXECUTOR = "noop"
+SAFE_EXECUTOR = "noop"  # Stored, never run.
+AGENT_EXECUTOR = "agent"  # Gives an agent a task at each appointment, see routines.py.
+MIN_AGENT_INTERVAL = 300  # As long as one run may take.
 TIMED_SCHEDULES = {
     "once": ({"kind", "at"}, set()),
     "daily": ({"kind", "time"}, {"timezone"}),
@@ -36,23 +38,25 @@ class SchedulerUnavailable(RuntimeError):
 class SchedulerConfiguration:
     def __init__(self, database_path: Path, adapters: AdapterRegistry) -> None:
         self.path = database_path.with_suffix(".scheduler.db")
+        self.routines = None  # Set where agents can run. Without it schedules are stored and not run.
         module_id = next((name for name in MODULE_IDS if name in adapters.module_ids), MODULE_IDS[0])
         self.module = adapters.get_loaded_module(module_id)
         if self.module is None:
             self.module_reason = "scheduler_module_unavailable"
         elif getattr(self.module, "__version__", None) != VERSION or not all(
             callable(getattr(self.module, name, None))
-            for name in ("SchedulerStore", "execute_trigger_request", "TriggerProjectionError")
+            for name in ("SchedulerStore", "execute_trigger_request", "TriggerProjectionError", "SchedulerService",
+                         "ExecutorRegistry", "ExecutionResult", "AgentTriggers")
         ):
             self.module_reason = "scheduler_module_incompatible"
         else:
             self.module_reason = None
             try:
-                self._store(provision=True).init()
+                self.store(provision=True).init()
             except (SchedulerUnavailable, sqlite3.Error, OSError):
                 pass  # status() and every request report the bounded reason; the host still starts.
 
-    def _store(self, *, provision: bool = False):
+    def store(self, *, provision: bool = False):
         if self.module_reason:
             raise SchedulerUnavailable(self.module_reason)
         try:
@@ -73,23 +77,27 @@ class SchedulerConfiguration:
     def _project(self, store, operation, *, identifier=None, body=None, agent_id=None, credentials=()) -> dict:
         response = self.module.execute_trigger_request(
             store, operation, identifier=identifier, payload=body, agent_id=agent_id,
-            registered_executors=(SAFE_EXECUTOR,), transport_credentials=credentials,
+            registered_executors=(SAFE_EXECUTOR, AGENT_EXECUTOR), transport_credentials=credentials,
         )
         values = response["triggers"] if operation == "list" else [response["trigger"]]
         for value in values:
             try:
-                _assert_timed_configuration(value)
+                _assert_configuration(value)
                 _reject_credential(value)
             except HTTPException as exc:
                 raise SchedulerUnavailable("scheduler_store_contains_unsupported_definition") from exc
         return response
 
     def status(self) -> dict[str, Any]:
+        appointments = {}
         try:
-            self._project(self._store(), "list")
+            store = self.store()
+            self._project(store, "list")
+            if self.routines:
+                appointments = self.routines.overview(store)
         except SchedulerUnavailable as exc:
             reason = str(exc)
-        except self.module.TriggerProjectionError:
+        except (self.module.TriggerProjectionError, sqlite3.Error):
             reason = "scheduler_store_unavailable"
         else:
             reason = None
@@ -98,17 +106,22 @@ class SchedulerConfiguration:
             "version": VERSION if self.module_reason is None else None,
             "state": "available" if reason is None else "unavailable",
             "reason_code": reason,
-            "execution_enabled": False,
-            "worker_started": False,
-            "supported_executor": SAFE_EXECUTOR,
+            "execution_enabled": reason is None and self.routines is not None,
+            "execution_reason_code": "scheduler_round_failed" if self.routines and self.routines.failed else None,
+            "supported_executors": [SAFE_EXECUTOR, *([AGENT_EXECUTOR] if self.routines else [])],
+            "appointments": appointments,
             "supported_schedules": list(TIMED_SCHEDULES),
         }
 
-    def request(self, operation: str, *, identifier=None, body=None, agent_id=None, credential: str) -> dict:
+    def request(self, operation: str, *, identifier=None, body=None, agent_id=None, device: str, credential: str) -> dict:
         try:
-            store = self._store()
+            store = self.store()
+            if operation == "create":
+                self._check(device, body)
             if operation in ("update", "delete"):
-                self._project(store, "get", identifier=identifier, credentials=(credential,))
+                current = self._project(store, "get", identifier=identifier, credentials=(credential,))["trigger"]
+                if operation == "update" and isinstance(body.get("changes"), dict):
+                    self._check(device, {**current, **body["changes"]})
             return self._project(
                 store, operation, identifier=identifier, body=body, agent_id=agent_id, credentials=(credential,),
             )
@@ -116,6 +129,13 @@ class SchedulerConfiguration:
             raise _error(503, "unavailable", str(exc)) from exc
         except self.module.TriggerProjectionError as exc:
             raise HTTPException(exc.status, exc.detail()) from exc
+
+    def _check(self, device: str, config: dict) -> None:
+        _assert_configuration(config)
+        if config.get("executor") == AGENT_EXECUTOR:
+            if self.routines is None:
+                raise _error(422, "invalid", "schedule_action_not_supported")
+            self.routines.check_agent(device, config.get("agent_id"))
 
 
 def _error(status: int, state: str, reason: str) -> HTTPException:
@@ -131,11 +151,20 @@ def _reject_credential(value) -> None:
         raise _error(422, "invalid", "credential_in_payload")
 
 
-def _assert_timed_configuration(config: dict) -> None:
-    if ("executor" in config and config["executor"] != SAFE_EXECUTOR
-            or "payload" in config and config["payload"] != {}
-            or "authorities" in config and config["authorities"] != []):
-        raise _error(422, "invalid", "only_noop_without_payload_or_authorities")
+def _is_order(payload) -> bool:
+    """What an agent is to do at each appointment."""
+    if not isinstance(payload, dict) or not {"title", "text"} <= payload.keys() <= {"title", "text", "include_tasks"}:
+        return False
+    return type(payload.get("include_tasks", False)) is bool and all(
+        isinstance(payload[key], str) and payload[key].strip() and len(payload[key]) <= limit and "\0" not in payload[key]
+        for key, limit in (("title", 160), ("text", 4_000)))
+
+
+def _assert_configuration(config: dict) -> None:
+    executor, payload = config.get("executor", SAFE_EXECUTOR), config.get("payload", {})
+    if config.get("authorities", []) != [] or not (
+            executor == SAFE_EXECUTOR and payload == {} or executor == AGENT_EXECUTOR and _is_order(payload)):
+        raise _error(422, "invalid", "schedule_action_not_supported")
     if "schedule" not in config:
         return
     schedule = config["schedule"]
@@ -147,7 +176,7 @@ def _assert_timed_configuration(config: dict) -> None:
         raise _error(422, "invalid", "invalid_schedule_fields")
     for key, value in schedule.items():
         if key == "seconds":
-            valid = type(value) is int and 1 <= value <= 315_576_000
+            valid = type(value) is int and (MIN_AGENT_INTERVAL if executor == AGENT_EXECUTOR else 1) <= value <= 315_576_000
         else:
             valid = isinstance(value, str) and 1 <= len(value) <= 120
         if not valid:
@@ -188,7 +217,7 @@ def build_scheduler_router(scheduler: SchedulerConfiguration) -> APIRouter:
         # The device-auth middleware has already verified the exact Bearer credential.
         credential = request.headers["authorization"].removeprefix("Bearer ")
         _reject_credential(fields)
-        return scheduler.request(operation, credential=credential, **fields)
+        return scheduler.request(operation, device=request_device_id(request), credential=credential, **fields)
 
     @router.get("/api/scheduler/status")
     def scheduler_status() -> dict:
@@ -205,14 +234,11 @@ def build_scheduler_router(scheduler: SchedulerConfiguration) -> APIRouter:
     @router.post("/api/agent-triggers", status_code=201)
     async def create_trigger(request: Request) -> dict:
         body = await _body(request)
-        _assert_timed_configuration(body)
         return await run_in_threadpool(project, request, "create", identifier=body.get("id"), body=body)
 
     @router.put("/api/agent-triggers/{identifier:path}")
     async def update_trigger(request: Request, identifier: str) -> dict:
         body = await _body(request)
-        if isinstance(body.get("changes"), dict):
-            _assert_timed_configuration(body["changes"])
         return await run_in_threadpool(project, request, "update", identifier=identifier, body=body)
 
     @router.delete("/api/agent-triggers/{identifier:path}")
