@@ -262,12 +262,38 @@ Anbieter `ollama`. Stellt LM Studio das Modell bereit, starte den Host mit
 **Agentenprofile:** `Als Agent einrichten` hält fest, welche gespeicherte Version und welches
 lokale Modell ein Agent verwendet. Erlaubt sind nur das Modell des lokalen GUI-Chats und der
 Modus `safe`. Eine geänderte Rolle lässt den Agenten auf seiner alten Version, bis du ihn
-aktualisierst. Wird die Rolle gelöscht, verschwindet auch der Agent. **Der Host startet noch
-keine Agenten.** `GET /api/system/core-agents` meldet deshalb `runtime_verified: false`, und
-die GUI zeigt den Status als unbekannt an.
+aktualisierst. Wird die Rolle gelöscht, verschwindet auch der Agent. 
+**Agentenläufe:** Ein Agent bearbeitet mit dem lokalen Chatmodell eine Aufgabe nach der anderen,
+ohne Werkzeuge. `Lokal starten` (`POST /api/agent-studio/blueprints/{id}/start`) nimmt die älteste
+offene Aufgabe der höchsten Priorität, bei der als Zuständiger die ID des Agenten
+(`system-blueprint-<id>`) oder Name bzw. Titel seiner Rolle steht (Groß-/Kleinschreibung und
+Randleerzeichen zählen nicht). Ein Name, den zwei Agenten des Geräts teilen, gilt für keinen.
+Das Modell antwortet einmal mit dem gespeicherten Rollenprompt. Die Antwort wird unter einer
+Trennzeile mit Agentenname und Zeit an die Beschreibung der Aufgabe angehängt, die Aufgabe steht
+danach auf `review`. Ein Mensch nimmt sie ab, der Agent setzt nie `done`. Nicht zugewiesene und
+anderen zugewiesene Aufgaben rührt er nie an.
 
-Die Agentenseite der GUI führt die Profile über `GET /api/slots` auf, mit ihrer ID und als
-deaktiviert. Die GUI 0.2.45 hat noch keine Schaltfläche für den Rollenchat.
+- Die GUI zeigt den Startknopf nur, wenn `GET /api/system/core-agents` für den Agenten
+  `runtime_verified: true` meldet. Das setzt das lokale Chatmodell, `201miles-chat` und eine
+  Rollenart `hintergrund_worker`, `task_worker`, `boss_routing` oder `expert_role` voraus; andere
+  Arten bleiben nur eingerichtet.
+- Pro Host läuft höchstens ein Lauf (ein zweiter Start ergibt 409). Dieselbe `start_request_id`
+  liefert den vorhandenen Beleg. `GET /api/agent-studio/blueprints/{id}/runs/{generation}` liest einen
+  Lauf samt vollständigem Ergebnis, für das Gerät, das ihn gestartet hat.
+- Fehlt das Modell, antwortet es nicht innerhalb von fünf Minuten, will es Werkzeuge nutzen oder ist die
+  Aufgabe zu lang für das Modell (über 16.000 Zeichen), wird die Aufgabe `blocked` mit einem kurzen
+  Grund und behält ihren Text. Eine zwischenzeitlich bearbeitete Aufgabe behält die Änderung, ein
+  zwischenzeitlich von Hand gesetzter Status bleibt. Der Aufgabentext wird nie gekürzt. Passt das
+  Ergebnis nicht in die 20.000 Zeichen der Beschreibung, wird es mit Hinweis gekürzt oder bei fehlendem
+  Platz weggelassen und bleibt im Lauf vollständig.
+- Ein Host, der mitten im Lauf endet, vermerkt den Lauf beim nächsten Start als `interrupted` und
+  öffnet die Aufgabe wieder. Das Beenden des Hosts wartet nicht auf das Modell. Es gibt keinen
+  Abbruch und keine Wiederholung.
+- Eine Rolle mit laufendem Agenten lässt sich nicht löschen (`409 agent_run_active`). Solange kein Lauf
+  aktiv ist, meldet der Agent `deletable: true`. `POST /api/slots` lehnt Agenten-IDs ab (`422`).
+
+Die Agentenseite der GUI führt die Profile über `GET /api/slots` auf, mit ihrer ID.
+Die GUI 0.2.45 hat noch keine Schaltfläche für den Rollenchat.
 
 ## HTTP- und Control-APIs
 
@@ -289,7 +315,9 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 | `GET`, `PUT`, `DELETE` | `/api/agent-triggers/{id}` | `:8000` | Zeitplan lesen, bearbeiten oder löschen, mit `expected_version`-CAS |
 | `GET` | `/api/scheduler/status` | `:8000` | Verfügbarkeit des Zeitplanspeichers und Ausführungszustand |
 | `GET` | `/api/agenten/library` | `:8000` | Rollen der installierten öffentlichen Module |
-| `GET` | `/api/system/core-agents` | `:8000` | Agentenprofile des angemeldeten Geräts (eingerichtet, nicht laufend) |
+| `GET` | `/api/system/core-agents` | `:8000` | Agentenprofile des angemeldeten Geräts, mit `runtime_verified`, `running` und `deletable` |
+| `POST` | `/api/agent-studio/blueprints/{id}/start` | `:8000` | Agent auf der nächsten ihm zugewiesenen Aufgabe laufen lassen |
+| `GET` | `/api/agent-studio/blueprints/{id}/runs/{generation}` | `:8000` | Einen Lauf und sein Ergebnis lesen |
 | `POST` | `/api/agent-studio/blueprints/{id}/materialize` | `:8000` | Agenten aus einer gespeicherten Rolle einrichten oder aktualisieren |
 | `GET`, `POST` | `/api/agent-studio/blueprints` | `:8000` | Rollenvorlagen des angemeldeten Geräts auflisten oder speichern |
 | `GET`, `DELETE` | `/api/agent-studio/blueprints/{id}` | `:8000` | Rollenvorlage lesen oder löschen, mit `expected_version`-CAS |

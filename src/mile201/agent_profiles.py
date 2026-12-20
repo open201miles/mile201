@@ -1,7 +1,7 @@
 """Agents a paired device sets up from its saved roles.
 
-A profile only records which role version and model an agent uses. Nothing here
-starts one. Whoever adds that must check the role's rights before each start.
+A profile only records which role version and model an agent uses. Starting one
+is `agent_runs`, which checks the role's rights before every start.
 """
 
 from __future__ import annotations
@@ -68,8 +68,9 @@ def build_agent_profile_router(store: BlueprintStore, config: GuiChatConfig | No
     def listing(device: DeviceID) -> dict:
         with store.transaction() as conn:
             agents = store.agents(conn, device)
+        reason = store.runner.unavailable if store.runner else RUNTIME_UNAVAILABLE
         return {"schema": AGENTS_SCHEMA, "agents": agents, "configuration_version": _configuration_version(device, agents),
-                "runtime_verified": False, "runtime_reason_code": RUNTIME_UNAVAILABLE}
+                "runtime_verified": reason is None, "runtime_reason_code": reason}
 
     @router.post("/api/agent-studio/blueprints/{blueprint_id}/materialize")
     async def materialize(blueprint_id: PathID, request: Request, device: DeviceID) -> dict:

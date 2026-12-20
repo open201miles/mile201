@@ -19,7 +19,9 @@
 
 - [x] Roles of installed modules, versioned role definitions and role chat per paired device
 - [x] Agent profiles from a saved role
-- [ ] Run a configured agent, with a check of its role rights before each start
+- [x] Run a configured agent on one assigned task, with a check of its role rights before each start
+- [ ] Agent runs: abort, retries, several tasks per start, tools in `full` mode (each needs its own rights check)
+- [ ] Unknown fields in a profile's `execution` are dropped without a message. The GUI sends the whole role execution plus instance fields there, so refusing them needs a field list agreed with `201miles-universal-gui` first
 
 ## Next Milestones (Follow-up Repositories)
 

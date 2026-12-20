@@ -73,3 +73,48 @@ def test_published_schema_3_workspace_keeps_task_device_chat_and_settings(tmp_pa
             assert client.app.state.db.health_check()["ok"]
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute("SELECT prompt, answer FROM gui_chat_turns").fetchall() == [("Frage", "Antwort")]
+
+
+# Frozen copy of what schema 5 added to schema 3 (role blueprints and agent profiles).
+SCHEMA_5 = SCHEMA_3.replace("PRAGMA user_version = 3;", """
+CREATE TABLE device_blueprints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL REFERENCES device_credentials(id),
+    name TEXT NOT NULL, version INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX idx_device_blueprints_name ON device_blueprints(device_id, name) WHERE deleted = 0;
+CREATE TABLE device_blueprint_revisions (
+    blueprint_id INTEGER NOT NULL REFERENCES device_blueprints(id), version INTEGER NOT NULL,
+    snapshot_json TEXT NOT NULL, snapshot_sha256 TEXT NOT NULL, recorded_at TEXT NOT NULL,
+    restored_from_version INTEGER, PRIMARY KEY (blueprint_id, version)
+);
+CREATE TABLE device_agent_profiles (
+    blueprint_id INTEGER PRIMARY KEY REFERENCES device_blueprints(id),
+    profile_version INTEGER NOT NULL, blueprint_version INTEGER NOT NULL,
+    backend TEXT NOT NULL, model TEXT NOT NULL, configured_at TEXT NOT NULL,
+    FOREIGN KEY (blueprint_id, blueprint_version) REFERENCES device_blueprint_revisions(blueprint_id, version)
+);
+INSERT INTO schema_migrations VALUES (4, 'device_role_blueprints', '2026-12-10'), (5, 'device_agent_profiles', '2026-12-10');
+PRAGMA user_version = 5;
+""")
+
+
+def test_published_schema_5_workspace_gets_the_run_table_and_keeps_its_agent(tmp_path):
+    path = tmp_path / "mile201.db"
+    token = "m201d_" + "y" * 43
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executescript(SCHEMA_5)
+        conn.execute("INSERT INTO device_credentials VALUES (?, 'Altgerät', ?, ?, NULL)",
+                     (DEVICE, hashlib.sha256(token.encode()).hexdigest(), STAMP))
+        conn.execute("INSERT INTO device_blueprints VALUES (7, ?, 'old-role', 1, 0)", (DEVICE,))
+        conn.execute("INSERT INTO device_blueprint_revisions VALUES (7, 1, '{}', 'digest', ?, NULL)", (STAMP,))
+        conn.execute("INSERT INTO device_agent_profiles VALUES (7, 1, 1, 'ollama', 'old-model', ?)", (STAMP,))
+        conn.execute("INSERT INTO tasks (title, status, assignee, created_at, updated_at) VALUES ('Offen', 'in_progress', 'x', ?, ?)",
+                     (STAMP, STAMP))
+    for _start in range(2):
+        with local_client(create_app(db_path=path)) as client:
+            health = client.app.state.db.health_check()
+            assert health["ok"] and health["schema_version"] == 6
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT blueprint_id, model FROM device_agent_profiles").fetchall() == [(7, "old-model")]
+        assert conn.execute("SELECT status FROM tasks").fetchall() == [("in_progress",)]  # No run owns it: left as it was.
+        assert conn.execute("SELECT COUNT(*) FROM device_agent_runs").fetchone() == (0,)

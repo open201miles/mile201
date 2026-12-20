@@ -79,7 +79,7 @@ def test_native_cli_role_binding_reads_committed_bytes_and_keeps_drafts_inert(tm
             **_draft()["blueprint"]["module_role_origin"], "source_revision": "a" * 40,
         })).status_code == 404
         assert client.post("/api/agent-studio/blueprints", headers=auth, json=_draft()).status_code == 422
-        assert client.post("/api/agent-studio/blueprints/1/start", headers=auth, json={}).status_code in (404, 405)
+        assert client.post("/api/agent-studio/blueprints/1/start", headers=auth, json={}).status_code == 422  # Starting needs a request body.
         assert client.post("/api/device-auth/logout", headers=auth).status_code == 204
         assert client.get(LIBRARY, headers=auth).status_code == 401
 

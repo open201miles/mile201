@@ -48,7 +48,8 @@ def test_agent_profile_is_private_versioned_and_never_claims_to_run(tmp_path):
         assert created["configuration_version"] == listing["configuration_version"] != before["configuration_version"]
         assert (agent["backend"], agent["model"], agent["model_fallbacks"]) == ("ollama", "test-model", [])
         assert agent["runtime_verified"] is False and agent["enabled"] is False
-        assert agent["running"] is None and agent["living"] is None
+        assert agent["running"] is None and agent["living"] is None and agent["deletable"] is True
+        assert agent["runtime_reason_code"] in ("agent_run_role_not_permitted", "gui_chat_library_unavailable")  # This role has no permitted kind.
         assert client.get(blueprint, headers=owner).json()["instance"] == agent
         assert client.get(BLUEPRINTS, headers=owner).json()["blueprints"][0]["instance"] == agent
         assert client.get(AGENTS, headers=peer).json()["agents"] == []
