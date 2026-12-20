@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The module list of a `marker` workspace no longer calls the running host itself missing.
+
 - Added a chat model choice without a restart (`/api/chat-provider`): a paired device picks a model that Ollama or LM Studio offers on this computer. A model named in the start command still takes priority. Chats, roles and agents go on with the new model.
 
 - A paired device can write a role of its own, without a module behind it.

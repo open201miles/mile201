@@ -713,6 +713,19 @@ class AdapterRegistry:
                     reason=f"probe_failed:{type(exc).__name__}",
                 )
 
+        if spec.module_kind == "runtime_host":  # This very process, wherever its source lies.
+            return AdapterStatus(
+                module_id=spec.module_id,
+                role=spec.role,
+                repo_url=spec.repo_url,
+                available=True,
+                state="available",
+                package_name=spec.module_id,
+                import_name=__package__,
+                version=spec.version,
+                capabilities=list(spec.capabilities),
+            )
+
         if spec.module_kind == "web_bundle":
             if self._gui_dist_dir is None:
                 return AdapterStatus(
