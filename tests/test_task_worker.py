@@ -123,6 +123,25 @@ def test_worker_opt_in_keeps_unassigned_and_wrong_assignee_idle(worker_host):
         assert calls == [("Summarize the assigned task.", "Assigned")]
 
 
+@pytest.mark.parametrize("damaged_works", [False, True])
+def test_a_damaged_agent_does_not_stop_the_others(worker_host, damaged_works):
+    app, _, _ = worker_host
+    with local_client(app()) as client:
+        client.headers.update(device_headers(client))
+        agent = _agent(client, auto_work=True)
+        payload = _payload(name="damaged", title="Damaged", persona_role="task_worker", persona_prompt="Work.")
+        payload.pop("module_role_origin")
+        damaged = client.post(BLUEPRINTS, json=payload).json()["id"]
+        assert _setup(client, None, damaged, auto_work=damaged_works).status_code == 200
+        with client.app.state.routines.runs.db._connect() as conn:
+            conn.execute("UPDATE device_blueprint_revisions SET snapshot_sha256='wrong' WHERE blueprint_id=?", (damaged,))
+        broken = _task(client, "Never", assignee=f"system-blueprint-{damaged}", priority="critical")
+        task = _task(client, "Assigned", assignee=f"system-blueprint-{agent}")
+        _round(client)
+        _wait_for(lambda: _read(client, task)["status"] == "review")
+        assert _read(client, broken)["status"] == "open"
+
+
 def test_worker_claim_is_atomic_and_disable_stops_new_claims(worker_host):
     app, calls, release = worker_host
     with local_client(app()) as client:

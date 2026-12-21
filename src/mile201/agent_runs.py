@@ -67,8 +67,8 @@ class AgentRuns:
         self._closing = threading.Event()
         self._closed = threading.Event()
         self._settling = threading.Lock()  # A run ends once: by its own result or by a person who stops it.
-        self._settled = threading.Event()  # Clear while a finished answer waits to be stored.
-        self._settled.set()
+        self._storing = threading.Condition()
+        self._unstored = 0  # Finished answers that wait to be stored. A stopped run may still have one.
 
     # -- one host per workspace ----------------------------------------------------------------------------
     def open(self) -> None:
@@ -87,7 +87,8 @@ class AgentRuns:
 
     def close(self) -> None:
         self._closing.set()
-        self._settled.wait(SETTLEMENT_GRACE_SECONDS)
+        with self._storing:
+            self._storing.wait_for(lambda: not self._unstored, SETTLEMENT_GRACE_SECONDS)
         self._closed.set()
         # Drain the final short SQLite attempt before releasing the workspace.
         with self._settling:
@@ -191,7 +192,7 @@ class AgentRuns:
             enabled = {row["blueprint_id"]: row["blueprint_version"] for row in rows if row["auto_work"]}
             if not enabled:
                 return
-            agents = [{**dict(row), "id": f"system-blueprint-{row['blueprint_id']}"} for row in rows]
+            agents = [{**dict(row), "id": f"system-blueprint-{row['blueprint_id']}"} for row in rows if self._readable(conn, row)]
             active = self.chat.active
             for blueprint_id, task in self.next_tasks(conn, agents, autonomous=True).items():
                 if blueprint_id not in enabled:
@@ -206,6 +207,14 @@ class AgentRuns:
             else:
                 return
         self._launch(run, active, version)
+
+    def _readable(self, conn, row) -> bool:
+        """One damaged agent must not stop the others. Its owner sees the fault in the agent list."""
+        try:
+            self.store.revision(conn, row["blueprint_id"], row["blueprint_version"])
+        except (HTTPException, ValueError):
+            return False
+        return True
 
     def _claim_run(self, conn, blueprint_id: int, request_id: str, task) -> dict:
         run = {"generation": uuid.uuid4().hex, "service_instance": self.instance, "blueprint_id": blueprint_id,
@@ -303,11 +312,14 @@ class AgentRuns:
                 if not self._closed.is_set():
                     self._settle(*result)
 
-        self._settled.clear()
+        with self._storing:
+            self._unstored += 1
         try:
             self._until_written(attempt, retry_seconds=SETTLEMENT_RETRY_SECONDS)
         finally:
-            self._settled.set()
+            with self._storing:
+                self._unstored -= 1
+                self._storing.notify_all()
 
     def _settle(self, generation: str, state: str, code: str | None, text: str, name: str = "Agent") -> None:
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")

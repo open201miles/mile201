@@ -127,6 +127,31 @@ def test_stop_works_while_an_answer_cannot_be_stored(claimed_run, monkeypatch):
     assert not worker.is_alive()
 
 
+def test_close_waits_for_a_newer_answer_when_an_older_run_ends(claimed_run, monkeypatch):
+    runs, _, _ = claimed_run
+    waiting, writable, stored = threading.Event(), threading.Event(), []
+
+    def settle(generation, *_):
+        if generation == "new" and not writable.is_set():
+            waiting.set()
+            raise sqlite3.OperationalError("database is locked")
+        stored.append(generation)
+
+    monkeypatch.setattr(runs, "_settle", settle)
+    newer = threading.Thread(target=runs._finish, args=("new", "completed", None, "Result"), daemon=True)
+    newer.start()
+    assert waiting.wait(5)
+    runs._finish("old", "completed", None, "Late")
+    closer = threading.Thread(target=runs.close, daemon=True)
+    closer.start()
+    closer.join(0.3)
+    assert closer.is_alive()
+    writable.set()
+    closer.join(5)
+    newer.join(5)
+    assert stored == ["old", "new"]
+
+
 def test_readmes_explain_shared_assignment_and_manual_restart():
     root = Path(__file__).resolve().parents[1]
     for name, phrases in {
