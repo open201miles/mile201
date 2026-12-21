@@ -1,5 +1,6 @@
 import json
 import subprocess
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -54,7 +55,7 @@ def api(tmp_path, monkeypatch, installer_config):
         refreshes.append(store)
         return original_sync(store)
 
-    def run(args, **options):
+    def report_for(args, options):
         calls.append(args)
         assert args[1:3] == [str(installer), "module"]
         assert args[5:7] == ["--workspace", str(tmp_path)]
@@ -67,18 +68,52 @@ def api(tmp_path, monkeypatch, installer_config):
             assert args[args.index(option) + 1] == str(path)
         assert "--json" in args
         assert options["cwd"] == installer.parent
-        assert options["timeout"] == module_actions.INSTALLER_TIMEOUT
+        assert options["stdin"] == subprocess.DEVNULL
+        assert options["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
         assert not options.get("shell")
-        code = installer_state["exit"] if "--apply" in args else installer_state.get("preview_exit", 0)
+        apply = "--apply" in args
+        code = installer_state["exit"] if apply else installer_state.get("preview_exit", 0)
         report = {
+            "schema": "ellmos.open-ocean.module-command.v1",
             "action": args[3], "module": {"id": args[4]},
             "pin": {"kind": "git-commit", "value": installer_state["pin"]},
-            "result": "failed" if code else "ok",
+            "result": "failed" if code else "planned",
+            "target": str(tmp_path / "modules" / args[4]),
+            "receipt_path": str(tmp_path / ".ocean-module-receipts" / f"{args[4]}.json"),
         }
+        if apply and code == 0:
+            report["result"] = "installed" if args[3] == "install" else "removed"
+            if "omit" in installer_state:
+                del report[installer_state["omit"]]
+        if code == 10:
+            report.update(expected_commit=args[args.index("--expect-commit") + 1], actual_commit=installer_state["pin"])
+        return report, code
+
+    def run(args, **options):
+        assert "--apply" not in args and "--expect-commit" not in args
+        assert options["timeout"] == module_actions.INSTALLER_TIMEOUT
+        report, code = report_for(args, options)
         return subprocess.CompletedProcess(args, code, json.dumps(report), "")
+
+    def popen(args, **options):
+        assert "--apply" in args
+        report, code = report_for(args, options)
+        process = Mock()
+
+        def wait(*, timeout):
+            assert timeout == module_actions.INSTALLER_TIMEOUT
+            if installer_state.get("timeout"):
+                raise subprocess.TimeoutExpired(args, timeout)
+            options["stdout"].write(json.dumps(report).encode("utf-8"))
+            return code
+
+        process.wait.side_effect = wait
+        installer_state["process"] = process
+        return process
 
     monkeypatch.setattr(app.state.adapters, "sync_to_db", sync)
     monkeypatch.setattr(module_actions.subprocess, "run", run)
+    monkeypatch.setattr(module_actions.subprocess, "Popen", popen)
     with local_client(app) as client:
         headers = {**device_headers(client), "Origin": ORIGIN}
         yield client, headers, calls, installer_state, refreshes
@@ -103,10 +138,10 @@ def test_preview_apply_and_replay(api, action):
     path = f"/api/modules/{action}/apply"
     response = client.post(path, headers=headers, json=payload)
     assert response.status_code == 200 and response.json()["action"] == action
-    assert len(calls) == 3 and "--apply" not in calls[1] and "--apply" in calls[2]
+    assert len(calls) == 2 and calls[1][-3:] == ["--apply", "--expect-commit", PIN]
     assert refreshes == [client.app.state.db]
     assert client.post(path, headers=headers, json=payload).status_code == 409
-    assert len(calls) == 3 and len(refreshes) == 1
+    assert len(calls) == 2 and len(refreshes) == 1
 
 
 @pytest.mark.parametrize("step", ["preview", "apply"])
@@ -152,9 +187,39 @@ def test_pin_changed_before_apply(api):
     client, headers, calls, state, refreshes = api
     payload = _preview(client, headers)
     state["pin"] = "b" * 40
+    state["exit"] = 10
     response = client.post("/api/modules/install/apply", json=payload, headers=headers)
-    assert response.status_code == 409 and response.json()["detail"] == "module_preview_pin_changed"
-    assert len(calls) == 2 and all("--apply" not in call for call in calls)
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail["result"] == "failed"
+    assert detail["expected_commit"] == PIN and detail["actual_commit"] == state["pin"]
+    assert len(calls) == 2 and calls[1][-3:] == ["--apply", "--expect-commit", PIN]
+    assert not refreshes
+
+
+def test_apply_timeout_leaves_installer_running(api):
+    client, headers, _, state, refreshes = api
+    payload = _preview(client, headers)
+    state["timeout"] = True
+    response = client.post("/api/modules/install/apply", json=payload, headers=headers)
+    assert response.status_code == 504
+    detail = response.json()["detail"]
+    assert "operation continues" in detail["message"]
+    assert detail["refresh_endpoint"] == "/api/modules/refresh"
+    state["process"].wait.assert_called_once_with(timeout=module_actions.INSTALLER_TIMEOUT)
+    state["process"].kill.assert_not_called()
+    state["process"].terminate.assert_not_called()
+    assert not refreshes
+
+
+@pytest.mark.parametrize("field", ["result", "pin", "receipt_path"])
+def test_incomplete_apply_receipt_does_not_refresh(api, field):
+    client, headers, _, state, refreshes = api
+    payload = _preview(client, headers)
+    state["omit"] = field
+    response = client.post("/api/modules/install/apply", json=payload, headers=headers)
+    assert response.status_code == 500
+    assert response.json()["detail"] == "module_installer_response_invalid"
     assert not refreshes
 
 
@@ -176,7 +241,7 @@ def test_apply_error_consumes_token_without_refresh(api, exit_code, http_status)
     response = client.post(path, json=payload, headers=headers)
     assert response.status_code == http_status and response.json()["detail"]["result"] == "failed"
     assert client.post(path, json=payload, headers=headers).status_code == 409
-    assert len(calls) == 3 and not refreshes
+    assert len(calls) == 2 and not refreshes
 
 
 def test_missing_configuration(tmp_path, monkeypatch):

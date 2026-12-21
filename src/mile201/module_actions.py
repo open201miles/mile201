@@ -11,6 +11,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryFile
 from threading import Lock
 from typing import Annotated, Any, Callable, Literal
 
@@ -99,29 +100,60 @@ def _installer_command(workspace: Path | None) -> tuple[list[str] | None, str | 
     ], None
 
 
-def _run_installer(command: list[str], action: Action, catalog_id: str, *, apply: bool) -> dict[str, Any]:
+def _run_installer(
+    command: list[str], action: Action, catalog_id: str, *, expected_commit: str | None = None,
+) -> dict[str, Any]:
     args = [*command[:3], action, catalog_id, *command[3:]]
-    if apply:
-        args.append("--apply")
+    cwd = Path(command[1]).parent
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        result = subprocess.run(
-            args, cwd=Path(command[1]).parent, stdin=subprocess.DEVNULL,
-            capture_output=True, encoding="utf-8", timeout=INSTALLER_TIMEOUT,
-            check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        if expected_commit is None:
+            result = subprocess.run(
+                args, cwd=cwd, stdin=subprocess.DEVNULL,
+                capture_output=True, encoding="utf-8", timeout=INSTALLER_TIMEOUT,
+                check=False, creationflags=creationflags,
+            )
+            stdout, returncode = result.stdout, result.returncode
+        else:
+            args.extend(["--apply", "--expect-commit", expected_commit])
+            # The child retains its output handle after a timeout and can finish
+            # writing without a pipe reader or a background thread.
+            with TemporaryFile() as output:
+                process = subprocess.Popen(
+                    args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=output,
+                    stderr=subprocess.DEVNULL, shell=False, creationflags=creationflags,
+                )
+                returncode = process.wait(timeout=INSTALLER_TIMEOUT)
+                output.seek(0)
+                stdout = output.read().decode("utf-8")
     except subprocess.TimeoutExpired as exc:
+        if expected_commit is not None:
+            raise HTTPException(504, {
+                "code": "module_installer_timeout",
+                "message": "The operation continues. Refresh module status to see the result.",
+                "refresh_endpoint": "/api/modules/refresh",
+            }) from exc
         raise HTTPException(500, "module_installer_timeout") from exc
     except (OSError, UnicodeError) as exc:
         raise HTTPException(500, "module_installer_unavailable") from exc
     try:
-        report = json.loads(result.stdout)
+        report = json.loads(stdout)
     except (ValueError, RecursionError):
         report = None
-    if result.returncode:
-        code = {2: 400, 3: 422, 6: 423}.get(result.returncode, 500)
+    if returncode:
+        code = {2: 400, 3: 422, 6: 423, 10: 409}.get(returncode, 500)
         raise HTTPException(code, report if isinstance(report, dict) else "module_installer_failed")
     if not isinstance(report, dict) or report.get("module") != {"id": catalog_id} or report.get("action") != action:
         raise HTTPException(500, "module_installer_response_invalid")
+    if expected_commit is not None:
+        completed = "installed" if action == "install" else "removed"
+        if (
+            report.get("schema") != "ellmos.open-ocean.module-command.v1"
+            or report.get("result") not in (completed, "noop")
+            or report.get("pin") != {"kind": "git-commit", "value": expected_commit}
+            or not all(isinstance(report.get(key), str) and report[key] for key in ("target", "receipt_path"))
+        ):
+            raise HTTPException(500, "module_installer_response_invalid")
     return report
 
 
@@ -156,7 +188,7 @@ def build_module_actions_router(
         device_id = authorize(request)
         if command is None:
             raise HTTPException(503, unavailable)
-        report = _run_installer(command, action, body.catalog_id, apply=False)
+        report = _run_installer(command, action, body.catalog_id)
         commit = _commit(report)
         token = secrets.token_urlsafe(32)
         with preview_lock:
@@ -180,10 +212,7 @@ def build_module_actions_router(
             ):
                 raise HTTPException(409, "module_preview_invalid_or_expired")
             del previews[body.preview_token]
-        current = _run_installer(command, action, body.catalog_id, apply=False)
-        if _commit(current) != entry.commit:
-            raise HTTPException(409, "module_preview_pin_changed")
-        report = _run_installer(command, action, body.catalog_id, apply=True)
+        report = _run_installer(command, action, body.catalog_id, expected_commit=entry.commit)
         refresh()
         return report
 

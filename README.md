@@ -384,7 +384,12 @@ With a paired device bearer and the local host's exact `Origin`, POST
 `{"catalog_id":"…"}` to `/api/modules/install/preview` or
 `/api/modules/remove/preview`. To confirm, POST the same ID and the returned
 `preview_token` to the corresponding `/apply` endpoint. The token is valid
-for five minutes and one use. A successful apply refreshes module status.
+for five minutes and one use. Apply requires an installer that supports
+`--expect-commit` for `module install` and `module remove`. The installer
+checks the preview commit under its write lock and a mismatch returns HTTP 409.
+A completed apply with a valid receipt refreshes module status. If apply
+returns HTTP 504, the installer continues running. Call
+`POST /api/modules/refresh` to recheck the module status as the operation finishes.
 
 ## Stages & Bundles (`marker` Recommended)
 

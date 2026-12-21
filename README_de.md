@@ -380,7 +380,13 @@ Sende mit einem gekoppelten Gerätetoken und dem exakten lokalen `Origin`
 `{"catalog_id":"…"}` per POST an `/api/modules/install/preview` oder
 `/api/modules/remove/preview`. Bestätige mit derselben ID und dem erhaltenen
 `preview_token` am zugehörigen `/apply`-Endpunkt. Das Token ist fünf Minuten
-und für eine Verwendung gültig. Nach Erfolg wird der Modulstatus aktualisiert.
+und für eine Verwendung gültig. Apply setzt einen Installer voraus, der
+`--expect-commit` für `module install` und `module remove` unterstützt. Der
+Installer prüft den Commit aus der Vorschau unter seiner Schreibsperre. Bei
+einer Abweichung antwortet die API mit HTTP 409. Nach Abschluss mit gültiger
+Quittung wird der Modulstatus aktualisiert. Bei HTTP 504 läuft der Installer
+weiter. Mit `POST /api/modules/refresh` kannst du den Modulstatus erneut prüfen,
+sobald der Vorgang abgeschlossen ist.
 
 ## Ausbaustufen & Bundles (`marker` empfohlen)
 
