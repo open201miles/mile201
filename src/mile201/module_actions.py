@@ -24,6 +24,8 @@ CONFIG_ENV = "MILE201_MODULE_INSTALLER_CONFIG"
 PREVIEW_TTL = 300
 INSTALLER_TIMEOUT = 120
 Action = Literal["install", "remove"]
+CATALOG_STATES = ("absent", "installed", "pending", "blocked", "modified", "unmanaged")
+CATALOG_ACTIONS = {"absent": ["install"], "installed": ["remove"]}
 RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
     *(f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)),
@@ -101,11 +103,16 @@ def _installer_command(workspace: Path | None) -> tuple[list[str] | None, str | 
 
 
 def _run_installer(
-    command: list[str], action: Action, catalog_id: str, *, expected_commit: str | None = None,
+    command: list[str], action: Action | Literal["list"], catalog_id: str | None = None,
+    *, expected_commit: str | None = None,
 ) -> dict[str, Any]:
-    args = [*command[:3], action, catalog_id, *command[3:]]
+    args = [*command[:3], action]
+    if catalog_id is not None:
+        args.append(catalog_id)
+    args.extend(command[3:])
     cwd = Path(command[1]).parent
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    stderr = ""
     try:
         if expected_commit is None:
             result = subprocess.run(
@@ -114,6 +121,7 @@ def _run_installer(
                 check=False, creationflags=creationflags,
             )
             stdout, returncode = result.stdout, result.returncode
+            stderr = result.stderr
         else:
             args.extend(["--apply", "--expect-commit", expected_commit])
             # The child retains its output handle after a timeout and can finish
@@ -133,16 +141,29 @@ def _run_installer(
                 "message": "The operation continues. Refresh module status to see the result.",
                 "refresh_endpoint": "/api/modules/refresh",
             }) from exc
-        raise HTTPException(500, "module_installer_timeout") from exc
-    except (OSError, UnicodeError) as exc:
+        raise HTTPException(504 if action == "list" else 500, "module_installer_timeout") from exc
+    except UnicodeError as exc:
+        code = "module_installer_response_invalid" if action == "list" else "module_installer_unavailable"
+        raise HTTPException(500, code) from exc
+    except OSError as exc:
         raise HTTPException(500, "module_installer_unavailable") from exc
     try:
         report = json.loads(stdout)
     except (ValueError, RecursionError):
         report = None
     if returncode:
+        if action == "list":
+            message = report.get("message") if isinstance(report, dict) else None
+            if not isinstance(message, str):
+                message = stderr.strip()
+            raise HTTPException(
+                422 if returncode in (2, 3) else 500,
+                message or "module_installer_failed",
+            )
         code = {2: 400, 3: 422, 6: 423, 10: 409}.get(returncode, 500)
         raise HTTPException(code, report if isinstance(report, dict) else "module_installer_failed")
+    if action == "list":
+        return _catalog_response(report)
     if not isinstance(report, dict) or report.get("module") != {"id": catalog_id} or report.get("action") != action:
         raise HTTPException(500, "module_installer_response_invalid")
     if expected_commit is not None:
@@ -155,6 +176,58 @@ def _run_installer(
         ):
             raise HTTPException(500, "module_installer_response_invalid")
     return report
+
+
+def _catalog_response(report: Any) -> dict[str, Any]:
+    invalid = HTTPException(500, "module_installer_response_invalid")
+    if (
+        not isinstance(report, dict)
+        or not isinstance(report.get("schema"), str)
+        or not report["schema"].endswith(".open-ocean.module-list.v1")
+        or not isinstance(report.get("workspace"), str)
+        or not isinstance(report.get("modules"), list)
+    ):
+        raise invalid
+
+    modules: list[dict[str, Any]] = []
+    response: dict[str, Any] = {"ok": True, "modules": modules}
+    if "blocked" in report:
+        blocked = report["blocked"]
+        if (
+            not isinstance(blocked, dict) or blocked.get("reason") != "workspace-locked"
+            or not isinstance(blocked.get("message"), str)
+        ):
+            raise invalid
+        response["blocked"] = {"reason": blocked["reason"], "message": blocked["message"]}
+
+    for row in report["modules"]:
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("id"), str)
+            or row.get("state") not in CATALOG_STATES
+            or not isinstance(row.get("target"), str)
+        ):
+            raise invalid
+        pin = row.get("pin")
+        if (
+            not isinstance(pin, dict) or pin.get("kind") != "git-commit"
+            or not isinstance(pin.get("value"), str)
+            or not re.fullmatch(r"[0-9a-fA-F]{40}", pin["value"])
+        ):
+            raise invalid
+        state = row["state"]
+        module = {
+            "catalog_id": row["id"], "state": state,
+            "pin": {"kind": pin["kind"], "value": pin["value"]},
+            "actions": [] if "blocked" in response else CATALOG_ACTIONS.get(state, []),
+        }
+        for field in ("name", "reason"):
+            if field in row:
+                if not isinstance(row[field], str):
+                    raise invalid
+                module[field] = row[field]
+        modules.append(module)
+    return response
 
 
 def _commit(report: dict[str, Any]) -> str:
@@ -174,10 +247,14 @@ def build_module_actions_router(
     previews: dict[str, Preview] = {}
     preview_lock = Lock()
 
-    def authorize(request: Request) -> str:
+    def authorize_device(request: Request) -> str:
         device_id = request_device_id(request)
         if device_id is None:
             raise HTTPException(401, "device_credential_required")
+        return device_id
+
+    def authorize(request: Request) -> str:
+        device_id = authorize_device(request)
         # The same local origin rule as device enrollment, after loopback middleware.
         origin = f"{request.url.scheme}://{request.headers['host']}"
         if request.headers.getlist("Origin") != [origin]:
@@ -217,6 +294,13 @@ def build_module_actions_router(
         report = _run_installer(command, action, body.catalog_id, expected_commit=entry.commit)
         refresh()
         return report
+
+    @router.get("/catalog")
+    def catalog(request: Request) -> dict[str, Any]:
+        authorize_device(request)
+        if command is None:
+            raise HTTPException(503, unavailable)
+        return _run_installer(command, "list")
 
     @router.post("/install/preview")
     def install_preview(body: ModuleRequest, request: Request) -> dict[str, Any]:

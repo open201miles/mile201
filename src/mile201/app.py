@@ -872,6 +872,8 @@ def create_app(
             {"method": "POST", "path": "/api/tasks", "kind": "write", "available": True, "auth": auth_mode},
             {"method": "PATCH", "path": "/api/tasks/{id}", "kind": "write", "available": True, "auth": auth_mode},
             {"method": "GET", "path": "/api/modules", "kind": "read", "available": True, "auth": "none"},
+            {"method": "GET", "path": "/api/modules/catalog", "kind": "read",
+             "available": device_auth and module_actions_configured, "auth": "device-bearer"},
             *(
                 {"method": "POST", "path": f"/api/modules/{action}/{step}", "kind": "action",
                  "available": device_auth and module_actions_configured, "auth": "device-bearer"}
