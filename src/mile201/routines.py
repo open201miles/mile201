@@ -1,4 +1,4 @@
-"""Lets a schedule start an agent: an appointment becomes one task for it, and the agent then works on that task.
+"""Poll schedules and opted-in agents. An appointment becomes one task for its agent.
 
 Each appointment creates its task once, also after a crash or a restart. Of several missed appointments only the last
 one is made up for, and none from before the schedule was last changed. While the task of an earlier appointment waits
@@ -51,9 +51,8 @@ class Routines:
         scheduler.routines = self
 
     def open(self) -> None:
-        if self.scheduler.module_reason is None:
-            self._thread = threading.Thread(target=self._loop, daemon=True)
-            self._thread.start()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
 
     def close(self) -> None:
         self._closed.set()
@@ -61,15 +60,24 @@ class Routines:
             self._thread.join(timeout=10)
 
     def _loop(self) -> None:
+        worker_failed = False
         while not self._closed.is_set():
             if self.runs.holds_workspace:
-                try:
-                    self.tick()
+                try:  # Schedules have their own status, even when both use the same polling loop.
+                    if self.scheduler.module_reason is None:
+                        self.tick()
                     self.failed = False
-                except Exception:  # A broken round must not end all later ones.
+                except Exception:
                     if not self.failed:
                         log.exception("Schedules could not be processed")
                     self.failed = True
+                try:
+                    self.runs.work_once(self._closed)
+                    worker_failed = False
+                except Exception:
+                    if not worker_failed:
+                        log.exception("Assigned tasks could not be processed")
+                    worker_failed = True
             self._closed.wait(POLL_SECONDS)
 
     def check_agent(self, device: str, agent_id: str) -> None:
@@ -179,6 +187,8 @@ class Routines:
                    AND NOT EXISTS (SELECT 1 FROM device_agent_runs r WHERE r.task_id=a.task_id)
                    ORDER BY a.created_at, a.rowid""").fetchall()
         for row in waiting:
+            if self._closed.is_set():
+                return
             if row["trigger_id"] not in enabled:
                 continue
             try:

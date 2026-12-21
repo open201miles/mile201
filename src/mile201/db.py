@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 TASK_DESCRIPTION_LIMIT = 20_000  # What the task API accepts.
 
 VALID_TASK_STATUSES = ("open", "in_progress", "blocked", "review", "done", "cancelled")
@@ -331,13 +331,16 @@ class Mile201DB:
             conn.execute(_SCHEMA_V2_SQL)
             for statement in (*_SCHEMA_V3_SQL, *_SCHEMA_V4_SQL, *_SCHEMA_V5_SQL, *_SCHEMA_V6_SQL, *_SCHEMA_V7_SQL):
                 conn.execute(statement)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(device_agent_profiles)")}
+            if "auto_work" not in columns:
+                conn.execute("ALTER TABLE device_agent_profiles ADD COLUMN auto_work INTEGER NOT NULL DEFAULT 0")
             now = _utc_now()
             conn.executemany(
                 "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
                 [(1, "initial_core_schema", now), (2, "isolated_gui_chat_turns", now),
                  (3, "local_device_auth", now), (4, "device_role_blueprints", now),
                  (5, "device_agent_profiles", now), (6, "device_agent_runs", now),
-                 (7, "device_agent_appointments", now)],
+                 (7, "device_agent_appointments", now), (8, "agent_auto_work", now)],
             )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             for key, value in DEFAULT_KV_STATE.items():

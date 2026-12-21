@@ -293,6 +293,14 @@ Trennzeile mit Agentenname und Zeit an die Beschreibung der Aufgabe angehängt, 
 danach auf `review`. Ein Mensch nimmt sie ab, der Agent setzt nie `done`. Nicht zugewiesene und
 anderen zugewiesene Aufgaben rührt er nie an.
 
+Die automatische Bearbeitung ist standardmäßig aus. Das gekoppelte Gerät schaltet sie je Agent mit
+`execution.auto_work: true` im bestehenden `/materialize`-Aufruf ein. Der Worker prüft alle zehn Sekunden
+auf zugewiesene offene Aufgaben. Die Reihenfolge ist kritisch, hoch, normal und niedrig, innerhalb jeder
+Priorität zuerst die älteste Aufgabe. Bei gleichen Namen im Arbeitsbereich ist eine eindeutige Zuweisung
+nötig, etwa über die Agenten-ID. Mit `execution.auto_work: false` übernimmt der Worker keine weiteren
+Aufgaben. Den laufenden Durchgang kannst du über die vorhandene Stoppfunktion beenden.
+Geplante Aufgaben bleiben bei ihren Routinen. Aufgaben mit Laufbeleg kannst du manuell neu starten.
+
 **Gedächtnis des Agenten:** Kurze Merksätze, an die sich ein Agent immer hält, zum Beispiel „Antworte in
 Stichpunkten“. Du legst sie mit `POST /api/agents/system-blueprint-<id>/memory` an (`content`, bis
 1.000 Zeichen, je Agent bis 8.000). Sie ergänzen bei jedem Lauf den Rollenprompt. Ein Agent sieht nur

@@ -75,8 +75,10 @@ class AgentRuns:
 
     def close(self) -> None:
         self._closed.set()
-        if self._host:
-            self._host.close()
+        with self._settling:
+            if self._host:
+                self._host.close()
+                self._host = None
 
     def _claim(self) -> bool:
         """Hold an open transaction as the sign of life: the system ends it with the process, however that ends."""
@@ -87,7 +89,11 @@ class AgentRuns:
         except sqlite3.OperationalError:
             host.close()
             return False
-        self._host = host
+        with self._settling:
+            if self._closed.is_set():
+                host.close()
+                return False
+            self._host = host
         return True
 
     def _wait_for_host(self) -> None:
@@ -105,9 +111,9 @@ class AgentRuns:
                 if self._closed.wait(1):
                     return
 
-    def reason(self, snapshot: dict) -> str | None:
+    def reason(self, snapshot: dict, *, active: ActiveChat | None = None) -> str | None:
         """Why this agent cannot run on this host, or None."""
-        active = self.chat.active
+        active = active or self.chat.active
         if active.unavailable:
             return active.unavailable
         if snapshot["persona_role"] not in ROLES:
@@ -147,28 +153,67 @@ class AgentRuns:
                 "SELECT id, version FROM tasks WHERE id=? AND status='open'", (task_id,)).fetchone()
             if task is None:
                 raise HTTPException(409, NO_TASK.format(names=f"system-blueprint-{blueprint_id}“ oder „{agent['name']}"))
-            run = {"generation": uuid.uuid4().hex, "service_instance": self.instance, "blueprint_id": blueprint_id,
-                   "start_request_id": request_id, "task_id": task["id"], "state": "running", "error_code": None,
-                   "result": None, "started_at": _utc_now(), "finished_at": None}
-            try:
-                conn.execute(f"INSERT INTO device_agent_runs VALUES ({','.join('?' * len(run))})", tuple(run.values()))
-            except sqlite3.IntegrityError as exc:
-                raise HTTPException(409, "agent_run_already_active: Auf diesem Host läuft schon ein Agent.") from exc
-            # Claim the task in the same transaction: nobody else can take it or have changed it in between.
-            claimed = conn.execute(
-                "UPDATE tasks SET status='in_progress', version=version+1, updated_at=? WHERE id=? AND version=? AND status='open'",
-                (_utc_now(), task["id"], task["version"]),
-            ).rowcount
-            if not claimed:
-                raise HTTPException(409, "agent_run_task_changed")
+            run = self._claim_run(conn, blueprint_id, request_id, task)
+        return self._launch(run, active, agent["blueprint_version"])
+
+    def work_once(self, closing: threading.Event) -> None:
+        """Claim one assigned task using the current profiles and the shared run slot."""
+        if closing.is_set() or not self.holds_workspace or self.chat.active.unavailable:
+            return
+        with self.store.transaction(write=True) as conn:
+            if closing.is_set() or not self.holds_workspace or conn.execute(
+                "SELECT 1 FROM device_agent_runs WHERE state='running'",
+            ).fetchone():
+                return
+            rows = conn.execute(
+                """SELECT p.blueprint_id, p.blueprint_version, p.auto_work
+                   FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
+                   JOIN device_credentials d ON d.id=b.device_id
+                   WHERE b.deleted=0 AND d.revoked_at IS NULL""",
+            ).fetchall()
+            enabled = {row["blueprint_id"]: row["blueprint_version"] for row in rows if row["auto_work"]}
+            if not enabled:
+                return
+            agents = [{**dict(row), "id": f"system-blueprint-{row['blueprint_id']}"} for row in rows]
+            active = self.chat.active
+            for blueprint_id, task in self.next_tasks(conn, agents, autonomous=True).items():
+                if blueprint_id not in enabled:
+                    continue
+                version = enabled[blueprint_id]
+                if self.reason(self.store.revision(conn, blueprint_id, version)["snapshot"], active=active):
+                    continue
+                if closing.is_set() or not self.holds_workspace:
+                    return
+                run = self._claim_run(conn, blueprint_id, uuid.uuid4().hex, task)
+                break
+            else:
+                return
+        self._launch(run, active, version)
+
+    def _claim_run(self, conn, blueprint_id: int, request_id: str, task) -> dict:
+        run = {"generation": uuid.uuid4().hex, "service_instance": self.instance, "blueprint_id": blueprint_id,
+               "start_request_id": request_id, "task_id": task["id"], "state": "running", "error_code": None,
+               "result": None, "started_at": _utc_now(), "finished_at": None}
         try:
-            threading.Thread(target=self._execute, args=(run["generation"], active, agent["blueprint_version"]),
-                             daemon=True).start()
+            conn.execute(f"INSERT INTO device_agent_runs VALUES ({','.join('?' * len(run))})", tuple(run.values()))
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(409, "agent_run_already_active: Auf diesem Host läuft schon ein Agent.") from exc
+        claimed = conn.execute(
+            "UPDATE tasks SET status='in_progress', version=version+1, updated_at=? WHERE id=? AND version=? AND status='open'",
+            (_utc_now(), task["id"], task["version"]),
+        ).rowcount
+        if not claimed:
+            raise HTTPException(409, "agent_run_task_changed")
+        return run
+
+    def _launch(self, run: dict, active: ActiveChat, version: int) -> dict:
+        try:
+            threading.Thread(target=self._execute, args=(run["generation"], active, version), daemon=True).start()
         except RuntimeError:
             self._finish(run["generation"], "blocked", "agent_run_not_started", "Der Lauf konnte nicht gestartet werden.")
         return self._response(run)
 
-    def next_tasks(self, conn, agents: list[dict]) -> dict[int, sqlite3.Row]:
+    def next_tasks(self, conn, agents: list[dict], *, autonomous: bool = False) -> dict[int, sqlite3.Row]:
         """Per agent the oldest open task of the highest priority that names it. A name two agents share names neither."""
         owners: dict[str, set[int]] = {}
         for item in agents:
@@ -177,7 +222,12 @@ class AgentRuns:
             names = [name for name in (_norm(snapshot["title"]), _norm(snapshot["name"])) if not AGENT_ID.fullmatch(name)]
             for alias in (item["id"], *names):
                 owners.setdefault(alias, set()).add(item["blueprint_id"])
-        rows = conn.execute("SELECT id, version, title, priority, created_at, assignee FROM tasks WHERE status='open'").fetchall()
+        query = "SELECT id, version, title, priority, created_at, assignee FROM tasks WHERE status='open'"
+        if autonomous:
+            # Schedules own their appointments. A receipt also rules out automatic retries after stop or recovery.
+            query += """ AND id NOT IN (SELECT task_id FROM device_agent_appointments)
+                         AND id NOT IN (SELECT task_id FROM device_agent_runs)"""
+        rows = conn.execute(query).fetchall()
         tasks: dict[int, sqlite3.Row] = {}
         for row in sorted(rows, key=lambda row: (PRIORITY_RANK[row["priority"]], row["created_at"], row["id"])):
             ids = owners.get(_norm(row["assignee"]), ())
@@ -223,7 +273,8 @@ class AgentRuns:
 
     def _finish(self, *result) -> None:
         with self._settling:
-            self._settle(*result)
+            if not self._closed.is_set():
+                self._settle(*result)
 
     def _settle(self, generation: str, state: str, code: str | None, text: str, name: str = "Agent") -> None:
         with self.db._connect() as conn:

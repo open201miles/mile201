@@ -39,6 +39,9 @@ def build_agent_profile_router(store: BlueprintStore, chat: ChatProvider) -> API
         execution = payload.get("execution")
         if not isinstance(execution, dict):
             raise HTTPException(422, "agent_profile_execution_required")
+        auto_work = execution.get("auto_work")
+        if "auto_work" in execution and type(auto_work) is not bool:
+            raise HTTPException(422, "agent_profile_invalid_auto_work")
         with store.transaction(write=True) as conn:
             blueprint = store.find(conn, device, blueprint_id=blueprint_id)
             current = _configuration_version(device, store.agents(conn, device))
@@ -54,16 +57,18 @@ def build_agent_profile_router(store: BlueprintStore, chat: ChatProvider) -> API
             if execution.get("mode") != "safe" or execution.get("model_fallbacks", []) != []:
                 raise HTTPException(422, "agent_profile_safe_local_only")
             conn.execute(
-                """INSERT INTO device_agent_profiles VALUES (?, 1, ?, ?, ?, ?)
+                """INSERT INTO device_agent_profiles
+                   (blueprint_id, profile_version, blueprint_version, backend, model, configured_at, auto_work)
+                   VALUES (?, 1, ?, ?, ?, ?, COALESCE(?, 0))
                    ON CONFLICT(blueprint_id) DO UPDATE SET profile_version=profile_version+1,
                    blueprint_version=excluded.blueprint_version, backend=excluded.backend, model=excluded.model,
-                   configured_at=excluded.configured_at""",
-                (blueprint_id, expected, config.backend, config.model, _utc_now()),
+                   configured_at=excluded.configured_at, auto_work=COALESCE(?, device_agent_profiles.auto_work)""",
+                (blueprint_id, expected, config.backend, config.model, _utc_now(), auto_work, auto_work),
             )
             agents = store.agents(conn, device)
         agent = next(item for item in agents if item["blueprint_id"] == blueprint_id)
         return {"slot_id": agent["id"], "configuration_version": _configuration_version(device, agents),
-                "profile_version": agent["profile_version"], "worker_started": False}
+                "profile_version": agent["profile_version"], "auto_work": agent["auto_work"], "worker_started": False}
 
     @router.get("/api/system/core-agents")
     def listing(device: DeviceID) -> dict:
