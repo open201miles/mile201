@@ -611,6 +611,20 @@ def create_app(
     if device_auth:
         app.include_router(build_device_auth_router(store))
         app.include_router(build_device_dashboard_router())
+
+        counts_device = os.environ.get("MILE201_COUNTS_DEVICE_ID")
+        if counts_device and installed is not None:
+            from mile201.personal_counts import personal_counts
+
+            @app.get("/api/personal/counts")
+            def read_personal_counts(request: Request) -> dict[str, int]:
+                if request_device_id(request) != counts_device:
+                    raise HTTPException(404, "not_available")
+                result = personal_counts(store.path.parent)
+                if result is None:
+                    raise HTTPException(503, "not_available")
+                return result
+
         notes = DeviceNotes(store.path, registry)
         app.include_router(build_notes_router(notes))
         scheduler = SchedulerConfiguration(store.path, registry)
@@ -855,7 +869,7 @@ def create_app(
         }
 
     @app.get("/api/gui/capabilities")
-    def gui_capabilities() -> dict[str, Any]:
+    def gui_capabilities(request: Request) -> dict[str, Any]:
         g_info = gui_info()
         db_modules, _ = registry.module_api_snapshot(store.list_modules())
         modules_map: dict[str, Any] = {}
@@ -908,6 +922,9 @@ def create_app(
             {"method": "GET", "path": "/api/gui/backend-origin", "kind": "read", "available": True, "auth": "none"},
             {"method": "GET", "path": "/api/gui/capabilities", "kind": "read", "available": True, "auth": "none"},
         ]
+        if device_auth and installed is not None and counts_device and request_device_id(request) == counts_device:
+            endpoints.append({"method": "GET", "path": "/api/personal/counts", "kind": "read",
+                              "available": True, "auth": auth_mode})
         for endpoint in endpoints:
             if endpoint["path"] != "/health":
                 endpoint["auth"] = auth_mode
