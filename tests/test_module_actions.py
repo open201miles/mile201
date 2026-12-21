@@ -74,7 +74,7 @@ def api(tmp_path, monkeypatch, installer_config):
         apply = "--apply" in args
         code = installer_state["exit"] if apply else installer_state.get("preview_exit", 0)
         report = {
-            "schema": "ellmos.open-ocean.module-command.v1",
+            "schema": "installer.open-ocean.module-command.v1",
             "action": args[3], "module": {"id": args[4]},
             "pin": {"kind": "git-commit", "value": installer_state["pin"]},
             "result": "failed" if code else installer_state.get("preview_result", "planned"),

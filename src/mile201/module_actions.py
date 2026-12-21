@@ -148,7 +148,7 @@ def _run_installer(
     if expected_commit is not None:
         completed = "installed" if action == "install" else "removed"
         if (
-            report.get("schema") != "ellmos.open-ocean.module-command.v1"
+            not str(report.get("schema", "")).endswith(".open-ocean.module-command.v1")
             or report.get("result") not in (completed, "noop")
             or report.get("pin") != {"kind": "git-commit", "value": expected_commit}
             or not all(isinstance(report.get(key), str) and report[key] for key in ("target", "receipt_path"))
