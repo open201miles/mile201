@@ -104,6 +104,29 @@ def test_close_drains_a_settlement_waiting_for_sqlite(claimed_run, monkeypatch, 
     assert runs.db.get_task(task_id)["status"] == ("review" if release_during_close else "in_progress")
 
 
+def test_stop_works_while_an_answer_cannot_be_stored(claimed_run, monkeypatch):
+    runs, generation, _ = claimed_run
+    monkeypatch.setattr(agent_runs, "SETTLEMENT_GRACE_SECONDS", 0.1)
+    failed = threading.Event()
+
+    def settle(*_):
+        failed.set()
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(runs, "_settle", settle)
+    worker = threading.Thread(target=runs._finish, args=(generation, "completed", None, "Result"), daemon=True)
+    worker.start()
+    assert failed.wait(5)
+    stopper = threading.Thread(target=runs.stop, args=("peer", 1, generation), daemon=True)
+    stopper.start()
+    stopper.join(5)
+    assert not stopper.is_alive()
+    assert runs.read("peer", 1, generation)["execution"]["state"] == "interrupted"
+    runs.close()
+    worker.join(5)
+    assert not worker.is_alive()
+
+
 def test_readmes_explain_shared_assignment_and_manual_restart():
     root = Path(__file__).resolve().parents[1]
     for name, phrases in {

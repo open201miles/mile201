@@ -67,6 +67,8 @@ class AgentRuns:
         self._closing = threading.Event()
         self._closed = threading.Event()
         self._settling = threading.Lock()  # A run ends once: by its own result or by a person who stops it.
+        self._settled = threading.Event()  # Clear while a finished answer waits to be stored.
+        self._settled.set()
 
     # -- one host per workspace ----------------------------------------------------------------------------
     def open(self) -> None:
@@ -85,8 +87,7 @@ class AgentRuns:
 
     def close(self) -> None:
         self._closing.set()
-        if self._settling.acquire(timeout=SETTLEMENT_GRACE_SECONDS):
-            self._settling.release()
+        self._settled.wait(SETTLEMENT_GRACE_SECONDS)
         self._closed.set()
         # Drain the final short SQLite attempt before releasing the workspace.
         with self._settling:
@@ -297,9 +298,16 @@ class AgentRuns:
         self._finish(generation, state, code, text, name)
 
     def _finish(self, *result) -> None:
-        with self._settling:
-            if not self._closing.is_set():
-                self._until_written(self._settle, *result, retry_seconds=SETTLEMENT_RETRY_SECONDS)
+        def attempt() -> None:  # The lock is free between two attempts: a person can stop the run meanwhile.
+            with self._settling:
+                if not self._closed.is_set():
+                    self._settle(*result)
+
+        self._settled.clear()
+        try:
+            self._until_written(attempt, retry_seconds=SETTLEMENT_RETRY_SECONDS)
+        finally:
+            self._settled.set()
 
     def _settle(self, generation: str, state: str, code: str | None, text: str, name: str = "Agent") -> None:
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
