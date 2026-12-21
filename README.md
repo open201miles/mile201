@@ -380,6 +380,17 @@ Start mile201 with `--workspace` or its workspace database at `state/mile201.db`
 The endpoints return HTTP 503 if the configuration is invalid, a required
 file is missing, or the workspace is unavailable.
 
+`GET /api/modules/catalog` requires a paired device bearer and works without
+an `Origin` header. It calls the configured installer's `ocean module list --json`
+once and returns `{ok, modules, blocked?}` with `Cache-Control: no-store`.
+Each module includes `catalog_id`, `state`, `pin` and `actions`, plus `name`
+and `reason` when supplied. An `absent` module offers `install`, an
+`installed` module offers `remove`, and all other states offer no actions.
+A workspace lock adds `blocked` and clears every action list. Use the catalog
+to display choices and the preview and apply endpoints to confirm changes.
+Installer input errors return HTTP 422, timeouts return 504, and malformed
+reports return 500.
+
 With a paired device bearer and the local host's exact `Origin`, POST
 `{"catalog_id":"…"}` to `/api/modules/install/preview` or
 `/api/modules/remove/preview`. To confirm, POST the same ID and the returned

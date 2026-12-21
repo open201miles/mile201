@@ -12,6 +12,7 @@ from mile201.app import create_app
 ORIGIN = "http://127.0.0.1:8000"
 CATALOG_ID = "lock-master"
 PIN = "a" * 40
+CATALOG_URL = "/api/modules/catalog"
 
 
 @pytest.fixture
@@ -58,9 +59,13 @@ def api(tmp_path, monkeypatch, installer_config):
     def report_for(args, options):
         calls.append(args)
         assert args[1:3] == [str(installer), "module"]
-        assert args[5:7] == ["--workspace", str(tmp_path)]
-        assert args[7:9] == ["--bundles-root", str(bundles)]
+        if args[3] == "list":
+            assert args[4] == "--workspace"
         for option, path in (
+            ("--workspace", tmp_path),
+            ("--bundles-root", bundles),
+            ("--system-manifest", bundles / "marker" / "system.v1.json"),
+            ("--modules-catalog", bundles / "marker" / "modules.catalog.json"),
             ("--component-bindings", bundles / "marker" / "component-bindings.json"),
             ("--source-pins", installer.parent / "architecture" / "marker.source-pins.v1.json"),
             ("--skills-registry", tmp_path / "skills" / "registry" / "components.json"),
@@ -71,6 +76,8 @@ def api(tmp_path, monkeypatch, installer_config):
         assert options["stdin"] == subprocess.DEVNULL
         assert options["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
         assert not options.get("shell")
+        if args[3] == "list":
+            return installer_state["catalog"], installer_state.get("catalog_exit", 0)
         apply = "--apply" in args
         code = installer_state["exit"] if apply else installer_state.get("preview_exit", 0)
         report = {
@@ -93,7 +100,9 @@ def api(tmp_path, monkeypatch, installer_config):
         assert "--apply" not in args and "--expect-commit" not in args
         assert options["timeout"] == module_actions.INSTALLER_TIMEOUT
         report, code = report_for(args, options)
-        return subprocess.CompletedProcess(args, code, json.dumps(report), "")
+        if args[3] == "list" and installer_state.get("catalog_timeout"):
+            raise subprocess.TimeoutExpired(args, options["timeout"])
+        return subprocess.CompletedProcess(args, code, json.dumps(report), installer_state.get("catalog_stderr", ""))
 
     def popen(args, **options):
         assert "--apply" in args
@@ -276,6 +285,11 @@ def test_missing_configuration(tmp_path, monkeypatch):
         response = client.post("/api/modules/install/preview", json={"catalog_id": CATALOG_ID}, headers=headers)
         assert response.status_code == 503
         assert module_actions.CONFIG_ENV in response.json()["detail"]
+        response = client.get(CATALOG_URL, headers=headers)
+        assert response.status_code == 503
+        assert module_actions.CONFIG_ENV in response.json()["detail"]
+        endpoints = client.get("/api/gui/capabilities", headers=headers).json()["endpoints"]
+        assert next(row for row in endpoints if row["path"] == CATALOG_URL)["available"] is False
 
 
 @pytest.mark.parametrize("missing", [
@@ -301,3 +315,95 @@ def test_missing_marker_input_returns_invalid_config(tmp_path, installer_config,
                 response = client.post(f"/api/modules/{action}/{step}", json=body, headers=headers)
                 assert response.status_code == 503
                 assert response.json()["detail"].startswith(f"Invalid {module_actions.CONFIG_ENV}:")
+        response = client.get(CATALOG_URL, headers=headers)
+        assert response.status_code == 503
+        assert response.json()["detail"].startswith(f"Invalid {module_actions.CONFIG_ENV}:")
+
+
+@pytest.fixture
+def catalog_report(api, tmp_path):
+    states = ("absent", "installed", "pending", "blocked", "modified", "unmanaged")
+    report = {
+        "schema": "installer.open-ocean.module-list.v1",
+        "workspace": str(tmp_path),
+        "modules": [
+            {"id": state, "state": state, "target": f"modules/{state}", "pin": {"kind": "git-commit", "value": PIN}}
+            for state in states
+        ],
+    }
+    report["modules"][0]["name"] = "Example"
+    report["modules"][2]["reason"] = "removal-pending"
+    api[3]["catalog"] = report
+    return report
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_catalog_states_and_actions(api, catalog_report, blocked):
+    client, headers, calls, _, refreshes = api
+    if blocked:
+        catalog_report["blocked"] = {"reason": "workspace-locked", "message": "Workspace is locked"}
+    response = client.get(CATALOG_URL, headers={"Authorization": headers["Authorization"]})
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    rows = []
+    actions = {} if blocked else {"absent": ["install"], "installed": ["remove"]}
+    for row in catalog_report["modules"]:
+        public = {key: value for key, value in row.items() if key not in {"id", "target"}}
+        rows.append({**public, "catalog_id": row["id"], "actions": actions.get(row["state"], [])})
+    expected = {"ok": True, "modules": rows}
+    if blocked:
+        expected["blocked"] = catalog_report["blocked"]
+    assert response.json() == expected
+    assert len(calls) == 1 and not refreshes
+    endpoints = client.get("/api/gui/capabilities", headers=headers).json()["endpoints"]
+    assert {
+        "method": "GET", "path": CATALOG_URL, "kind": "read", "available": True, "auth": "device-bearer",
+    } in endpoints
+
+
+def test_catalog_requires_device(api):
+    client, _, calls, _, _ = api
+    assert client.get(CATALOG_URL).status_code == 401
+    assert not calls
+
+
+@pytest.mark.parametrize("exit_code", [2, 3])
+def test_catalog_installer_input_errors(api, exit_code):
+    client, headers, calls, state, _ = api
+    message = "Could not read the catalog"
+    if exit_code == 2:
+        state.update(catalog_exit=exit_code, catalog=None, catalog_stderr=f"{message}\n")
+    else:
+        state.update(catalog_exit=exit_code, catalog={"message": message})
+    response = client.get(CATALOG_URL, headers=headers)
+    assert response.status_code == 422
+    assert response.json()["detail"] == message
+    assert len(calls) == 1
+
+
+def test_catalog_timeout(api, catalog_report):
+    client, headers, calls, state, _ = api
+    state["catalog_timeout"] = True
+    response = client.get(CATALOG_URL, headers=headers)
+    assert response.status_code == 504
+    assert response.json()["detail"] == "module_installer_timeout"
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("modules", {}),
+    ("schema", "installer.open-ocean.module-list.v2"),
+    ("blocked", None),
+    ("id", 1),
+    ("state", "unknown"),
+    ("state", []),
+    ("pin", {"kind": "git-commit", "value": "invalid"}),
+])
+def test_catalog_rejects_malformed_reports(api, catalog_report, field, value):
+    client, headers, calls, _, _ = api
+    target = catalog_report if field in {"modules", "schema", "blocked"} else catalog_report["modules"][0]
+    target[field] = value
+    response = client.get(CATALOG_URL, headers=headers)
+    assert response.status_code == 500
+    assert response.json()["detail"] == "module_installer_response_invalid"
+    assert len(calls) == 1

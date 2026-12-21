@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a device-authenticated module catalog endpoint that exposes installer states and available install or remove actions to the GUI.
+
 - Added local module install and remove APIs with device-bound preview confirmation and a module status refresh after success.
 
 - A host refuses a database that a newer version has already changed. Before, it opened it and set the schema version back.

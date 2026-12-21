@@ -376,6 +376,19 @@ Starte mile201 mit `--workspace` oder seiner Workspace-Datenbank unter
 `state/mile201.db`. Bei ungültiger Konfiguration, fehlenden Dateien oder
 fehlendem Workspace antworten die Endpunkte mit HTTP 503.
 
+`GET /api/modules/catalog` erfordert ein gekoppeltes Gerätetoken und
+funktioniert ohne `Origin`-Header. Der Endpunkt ruft einmal
+`ocean module list --json` des konfigurierten Installers auf und liefert
+`{ok, modules, blocked?}` mit `Cache-Control: no-store`. Jedes Modul enthält
+`catalog_id`, `state`, `pin` und `actions` sowie optional `name` und `reason`.
+Der Zustand `absent` bietet `install` an, `installed` bietet `remove` an.
+Bei allen übrigen Zuständen bleibt die Aktionsliste leer. Ist der Workspace
+gesperrt, enthält die Antwort `blocked` und alle Aktionslisten bleiben leer.
+Der Katalog liefert die Auswahl für die GUI. Vorschau und Bestätigung laufen
+über die folgenden Endpunkte. Bei ungültigen Installer-Eingaben antwortet
+die API mit HTTP 422, bei einer Zeitüberschreitung mit 504 und bei einem
+fehlerhaften Bericht mit 500.
+
 Sende mit einem gekoppelten Gerätetoken und dem exakten lokalen `Origin`
 `{"catalog_id":"…"}` per POST an `/api/modules/install/preview` oder
 `/api/modules/remove/preview`. Bestätige mit derselben ID und dem erhaltenen
