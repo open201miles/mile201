@@ -54,6 +54,7 @@ from mile201.gui_chat import (
     configured_gui_chat,
 )
 from mile201.gui_dist import MANIFEST, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
+from mile201.module_actions import build_module_actions_router
 from mile201.notes import DeviceNotes, build_notes_router
 from mile201.roles import RoleLibrary, build_role_router
 from mile201.routines import Routines
@@ -604,6 +605,7 @@ def create_app(
         )
     chat = ChatProvider(store, registry, chat_config, auth_token=token, device_auth=device_auth)
     blueprints = None
+    installed = store.path.parent.parent if store.path.parent.name == "state" else None
     if device_auth:
         app.include_router(build_device_auth_router(store))
         app.include_router(build_device_dashboard_router())
@@ -611,7 +613,6 @@ def create_app(
         app.include_router(build_notes_router(notes))
         scheduler = SchedulerConfiguration(store.path, registry)
         app.include_router(build_scheduler_router(scheduler))
-        installed = store.path.parent.parent if store.path.parent.name == "state" else None
         roles = RoleLibrary(workspace or installed, role_module_pins, exported_roles)
         app.include_router(build_role_router(roles))
         app.state.blueprints = blueprints = BlueprintStore(store, roles)
@@ -724,6 +725,11 @@ def create_app(
                 "unavailable": len(modules) - available,
             },
         }
+
+    module_actions, module_actions_configured = build_module_actions_router(
+        workspace or installed, require_auth, refresh_modules,
+    )
+    app.include_router(module_actions)
 
     # ---- Chat Sessions API --------------------------------------------
     @app.get("/api/chat/sessions")
@@ -866,6 +872,11 @@ def create_app(
             {"method": "POST", "path": "/api/tasks", "kind": "write", "available": True, "auth": auth_mode},
             {"method": "PATCH", "path": "/api/tasks/{id}", "kind": "write", "available": True, "auth": auth_mode},
             {"method": "GET", "path": "/api/modules", "kind": "read", "available": True, "auth": "none"},
+            *(
+                {"method": "POST", "path": f"/api/modules/{action}/{step}", "kind": "action",
+                 "available": device_auth and module_actions_configured, "auth": "device-bearer"}
+                for action in ("install", "remove") for step in ("preview", "apply")
+            ),
             {"method": "GET", "path": "/api/chat/sessions", "kind": "read", "available": True, "auth": "none"},
             {"method": "POST", "path": "/api/chat/sessions", "kind": "write", "available": True, "auth": auth_mode},
             {"method": "POST", "path": "/api/chat", "kind": "action", "available": True, "auth": auth_mode},

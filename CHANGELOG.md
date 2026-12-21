@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added local module install and remove APIs with device-bound preview confirmation and a module status refresh after success.
+
 - A host refuses a database that a newer version has already changed. Before, it opened it and set the schema version back.
 
 - Uses version 0.2.45 of the shared GUI, the first one with the pages for agents and schedules.
