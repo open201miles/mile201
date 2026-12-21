@@ -4,10 +4,10 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from test_app import device_headers, local_client
 
 from mile201 import module_actions
 from mile201.app import create_app
-from test_app import device_headers, local_client
 
 ORIGIN = "http://127.0.0.1:8000"
 CATALOG_ID = "lock-master"
