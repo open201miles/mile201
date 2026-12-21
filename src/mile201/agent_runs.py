@@ -8,6 +8,7 @@ task is open again.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import sqlite3
 import threading
@@ -21,22 +22,30 @@ from starlette.concurrency import run_in_threadpool
 from mile201.agent_memory import AgentMemory
 from mile201.agent_profiles import _configuration_version
 from mile201.blueprints import BlueprintStore, DeviceID, PathID, _body, _expected
-from mile201.db import TASK_DESCRIPTION_LIMIT, Mile201DB, TaskConflictError, _utc_now
+from mile201.db import TASK_DESCRIPTION_LIMIT, Mile201DB, _row_to_task, _utc_now
 from mile201.gui_chat import ActiveChat, ChatProvider, LoopbackModel, ask_model, model_reason
 
 RUN_SCHEMA = "bach.worker-execution.v1"
 ROLES = frozenset({"hintergrund_worker", "task_worker", "boss_routing", "expert_role"})  # What a safe agent may be.
 RUN_TIMEOUT_SECONDS = 300.0
+SETTLEMENT_GRACE_SECONDS = 2.0
+SETTLEMENT_RETRY_SECONDS = 0.1
 MAX_RESULT_CHARS = 100_000
 PRIORITY_RANK = {"critical": 0, "high": 1, "normal": 2, "low": 3}
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
 AGENT_ID = re.compile(r"system-blueprint-[0-9]+")
 NO_TASK = ("agent_run_no_task_assigned: Keine offene Aufgabe zugewiesen. Trage im Taskboard bei einer offenen "
            "Aufgabe als Zuständigen „{names}“ ein.")  # The shared GUI shows this text as it is.
+log = logging.getLogger(__name__)
 
 
 def _norm(value: str) -> str:
     return value.strip().casefold()
+
+
+def _metadata(task: dict) -> dict:
+    value = task["metadata"]
+    return value if isinstance(value, dict) else {}
 
 
 def _append(description: str, header: str, body: str) -> tuple[str, bool]:
@@ -55,6 +64,7 @@ class AgentRuns:
         self.db, self.store, self.chat, self.memory = db, store, chat, memory
         self.instance = uuid.uuid4().hex
         self._host: sqlite3.Connection | None = None
+        self._closing = threading.Event()
         self._closed = threading.Event()
         self._settling = threading.Lock()  # A run ends once: by its own result or by a person who stops it.
 
@@ -74,7 +84,11 @@ class AgentRuns:
         return self._host is not None
 
     def close(self) -> None:
+        self._closing.set()
+        if self._settling.acquire(timeout=SETTLEMENT_GRACE_SECONDS):
+            self._settling.release()
         self._closed.set()
+        # Drain the final short SQLite attempt before releasing the workspace.
         with self._settling:
             if self._host:
                 self._host.close()
@@ -90,7 +104,7 @@ class AgentRuns:
             host.close()
             return False
         with self._settling:
-            if self._closed.is_set():
+            if self._closing.is_set():
                 host.close()
                 return False
             self._host = host
@@ -102,13 +116,15 @@ class AgentRuns:
             if self._claim():
                 return self._until_written(self._recover)
 
-    def _until_written(self, write, *args) -> None:
+    def _until_written(self, write, *args, retry_seconds: float = 1) -> None:
         """Repeat a write while the database is busy. Giving up would leave the run marked running for good."""
         while True:
             try:
                 return write(*args)
             except sqlite3.OperationalError:
-                if self._closed.wait(1):
+                if self._closed.wait(retry_seconds):
+                    if self._closing.is_set():
+                        log.warning("An agent run write was still blocked at shutdown.")
                     return
 
     def reason(self, snapshot: dict, *, active: ActiveChat | None = None) -> str | None:
@@ -251,9 +267,18 @@ class AgentRuns:
             if len(prompt) > getattr(runtime, "MAX_MESSAGE_CHARS", 16_000) or len(persona) + len(prompt) + 2_000 > runtime.MAX_CONTEXT_CHARS:
                 code, text = "agent_run_task_too_long", "Die Aufgabe ist für das Modell zu lang. Kürze den Text oder teile die Aufgabe."
             else:
-                result = asyncio.run(asyncio.wait_for(
-                    ask_model(active.module, LoopbackModel(active.config, None), persona, prompt, generation),
-                    RUN_TIMEOUT_SECONDS))
+                async def ask_if_running():
+                    with self.store.transaction() as conn:
+                        running = conn.execute(
+                            "SELECT 1 FROM device_agent_runs WHERE generation=? AND state='running'", (generation,),
+                        ).fetchone()
+                    if running and not self._closing.is_set():
+                        return await ask_model(active.module, LoopbackModel(active.config, None), persona, prompt, generation)
+                    return None
+
+                result = asyncio.run(asyncio.wait_for(ask_if_running(), RUN_TIMEOUT_SECONDS))
+                if result is None:
+                    return
                 if result.ok:
                     state, code, text = "completed", None, result.answer[:MAX_RESULT_CHARS]
                 elif result.status == "input_limit":
@@ -269,53 +294,51 @@ class AgentRuns:
                 code, text = "agent_run_memory_unavailable", "Die Merksätze des Agenten waren nicht lesbar."
         except Exception:  # The run must end in a state a person can see, whatever went wrong.
             pass
-        self._until_written(self._finish, generation, state, code, text, name)
+        self._finish(generation, state, code, text, name)
 
     def _finish(self, *result) -> None:
         with self._settling:
-            if not self._closed.is_set():
-                self._settle(*result)
+            if not self._closing.is_set():
+                self._until_written(self._settle, *result, retry_seconds=SETTLEMENT_RETRY_SECONDS)
 
     def _settle(self, generation: str, state: str, code: str | None, text: str, name: str = "Agent") -> None:
-        with self.db._connect() as conn:
-            run = conn.execute("SELECT * FROM device_agent_runs WHERE generation=?", (generation,)).fetchone()
-        if run["state"] != "running":  # Marked interrupted meanwhile: the task belongs to whoever has it now.
-            return
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         header = f"\n\n--- {name} · {stamp} ---\n"
         body = text if state == "completed" else f"Blockiert: {text}"
 
         def settle(task: dict) -> dict | None:
-            if (task["metadata"].get("agent_run") or {}).get("run") == generation:  # Written before, only the run is left.
+            metadata = _metadata(task)
+            previous = metadata.get("agent_run")
+            if isinstance(previous, dict) and previous.get("run") == generation:  # A previous host wrote the task.
                 return None
             description, cut = _append(task["description"], header, body)
             note = {"run": generation, "state": state, "error_code": code, "reason": None if state == "completed" else text,
                     "result_cut": cut}
-            changes = {"description": description, "metadata": {**task["metadata"], "agent_run": note}}
+            changes = {"description": description, "metadata": {**metadata, "agent_run": note}}
             if task["status"] == "in_progress":  # A person who moved the task meanwhile keeps their status.
                 changes["status"] = "review" if state == "completed" else "blocked"
             return changes
 
-        self._revise(run["task_id"], settle)
-        self._close(generation, state, code, text)
+        with self.db._connect(timeout=SETTLEMENT_RETRY_SECONDS) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = conn.execute(
+                "SELECT task_id FROM device_agent_runs WHERE generation=? AND state='running'", (generation,),
+            ).fetchone()
+            if run:
+                self._revise(conn, run["task_id"], settle)
+                self._close(conn, generation, state, code, text)
+            if self._closed.is_set():
+                conn.rollback()
 
-    def _close(self, generation: str, state: str, code: str | None, result: str) -> None:
-        with self.db._connect() as conn:
-            conn.execute("UPDATE device_agent_runs SET state=?, error_code=?, result=?, finished_at=? "
-                         "WHERE generation=? AND state='running'", (state, code, result, _utc_now(), generation))
+    def _close(self, conn, generation: str, state: str, code: str | None, result: str) -> None:
+        conn.execute("UPDATE device_agent_runs SET state=?, error_code=?, result=?, finished_at=? "
+                     "WHERE generation=? AND state='running'", (state, code, result, _utc_now(), generation))
 
-    def _revise(self, task_id: int, change) -> None:
-        """Change a task from its current text. A concurrent edit makes the change start over from that edit."""
-        for _ in range(5):
-            task = self.db.get_task(task_id)
-            changes = change(task) if task else None
-            if changes is None:
-                return
-            try:
-                self.db.update_task(task_id, expected_version=task["version"], **changes)
-                return
-            except TaskConflictError:
-                continue
+    def _revise(self, conn, task_id: int, change) -> None:
+        row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        changes = change(_row_to_task(row)) if row else None
+        if changes is not None:
+            self.db.update_task(task_id, _connection=conn, **changes)
 
     def _recover(self) -> None:
         """A run still marked running belongs to a host that died: mark it and give its task back."""
@@ -323,24 +346,32 @@ class AgentRuns:
             stale = conn.execute("SELECT generation, task_id FROM device_agent_runs WHERE state='running' AND service_instance<>?",
                                  (self.instance,)).fetchall()
         for row in stale:
-            self._interrupt(row, "agent_run_interrupted", "Der Host wurde während des Laufs beendet.")
+            with self._settling:
+                if self._closing.is_set():
+                    return
+                self._interrupt(row, "agent_run_interrupted", "Der Host wurde während des Laufs beendet.",
+                                timeout=SETTLEMENT_RETRY_SECONDS)
 
-    def _interrupt(self, run, code: str, text: str) -> None:
+    def _interrupt(self, run, code: str, text: str, *, timeout: float = 5.0) -> None:
         """End a run without a result and give its task back, unless a person has moved the task meanwhile."""
         def reopen(task: dict) -> dict | None:
             if task["status"] != "in_progress":
                 return None
             note = {"run": run["generation"], "state": "interrupted", "error_code": code}
-            return {"status": "open", "metadata": {**task["metadata"], "agent_run": note}}
+            return {"status": "open", "metadata": {**_metadata(task), "agent_run": note}}
 
-        self._revise(run["task_id"], reopen)
-        self._close(run["generation"], "interrupted", code, text)
+        with self.db._connect(timeout=timeout) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM device_agent_runs WHERE generation=? AND state='running'",
+                            (run["generation"],)).fetchone():
+                self._revise(conn, run["task_id"], reopen)
+                self._close(conn, run["generation"], "interrupted", code, text)
 
     def stop(self, device: str, blueprint_id: int, generation: str) -> dict:
         """End a run now. The model may go on for a while, but its late answer is dropped."""
         with self._settling:
             run = self.read(device, blueprint_id, generation)["execution"]
-            if not run["terminal"]:
+            if not run["terminal"] and not self._closing.is_set():
                 self._interrupt(run, "agent_run_stopped", "Der Lauf wurde angehalten.")
         return self.read(device, blueprint_id, generation)
 

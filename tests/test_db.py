@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -9,10 +11,38 @@ import pytest
 from mile201.db import (
     SCHEMA_VERSION,
     Mile201DB,
+    NewerDatabaseError,
     TaskConflictError,
     ValidationError,
     default_db_path,
 )
+
+
+def test_init_rechecks_schema_after_acquiring_the_write_transaction(tmp_path, monkeypatch):
+    db = Mile201DB(tmp_path / "mile201.db")
+    db.init()
+    connect = db._connect
+    newer = SCHEMA_VERSION + 1
+
+    @contextmanager
+    def racing_connect(**kwargs):
+        with connect(**kwargs) as conn, sqlite3.connect(db.path, isolation_level=None) as other:
+            class BeforeWrite:
+                def execute(self, sql, *args):
+                    if sql.startswith("BEGIN"):
+                        other.execute(f"PRAGMA user_version = {newer}")
+                    return conn.execute(sql, *args)
+
+                def __getattr__(self, name):
+                    return getattr(conn, name)
+
+            yield BeforeWrite()
+
+    monkeypatch.setattr(db, "_connect", racing_connect)
+    with pytest.raises(NewerDatabaseError):
+        db.init()
+    with connect() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == newer
 
 
 def test_db_init_wal_schema_and_defaults(tmp_path: Path) -> None:

@@ -300,6 +300,7 @@ Priorität zuerst die älteste Aufgabe. Bei gleichen Namen im Arbeitsbereich ist
 nötig, etwa über die Agenten-ID. Mit `execution.auto_work: false` übernimmt der Worker keine weiteren
 Aufgaben. Den laufenden Durchgang kannst du über die vorhandene Stoppfunktion beenden.
 Geplante Aufgaben bleiben bei ihren Routinen. Aufgaben mit Laufbeleg kannst du manuell neu starten.
+Von jedem gekoppelten Gerät aus kannst du gemeinsame Aufgaben einem eingeschalteten Agenten zuweisen und unterbrochene, weiterhin offene Aufgaben von Hand neu starten.
 
 **Gedächtnis des Agenten:** Kurze Merksätze, an die sich ein Agent immer hält, zum Beispiel „Antworte in
 Stichpunkten“. Du legst sie mit `POST /api/agents/system-blueprint-<id>/memory` an (`content`, bis
