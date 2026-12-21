@@ -208,6 +208,7 @@ class BlueprintStore:
             running = last is not None and last["state"] == "running"
             agents.append({
                 **dict(row), **({"backend": config.backend, "model": config.model} if config else {}),
+                "auto_work": bool(row["auto_work"]),
                 "id": f"system-blueprint-{row['blueprint_id']}", "name": snapshot["title"],
                 "description": snapshot["description"], "persona_role": snapshot["persona_role"],
                 "chat_slot_id": chat_slot_id(snapshot), "model_fallbacks": [], "mode": "safe",

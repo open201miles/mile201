@@ -581,10 +581,12 @@ def create_app(
         if runs:
             runs.open()
             routines.open()
-        yield
-        if runs:
-            routines.close()
-            runs.close()
+        try:
+            yield
+        finally:
+            if runs:
+                routines.close()
+                runs.close()
 
     app = FastAPI(title=title, version=RUNTIME_VERSION, lifespan=lifespan)
     _configure_common_middleware(

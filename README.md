@@ -300,6 +300,14 @@ The model answers once with the saved role prompt. The answer is appended to the
 below a separator line with the agent name and time, and the task moves to `review`. A person accepts
 it, the agent never sets `done`. Unassigned tasks and tasks assigned to someone else are never touched.
 
+Automatic work is off by default. To enable it for an agent, its paired device sets
+`execution.auto_work: true` on the existing `/materialize` request. The worker checks for assigned open
+tasks every ten seconds. Priority is critical, high, normal, then low, with oldest first within each
+priority. Shared names across the workspace require an unambiguous assignee such as the agent ID.
+Setting `execution.auto_work: false` stops new claims. The existing stop action can end the current
+run. Scheduled tasks stay with their triggers, and tasks with a run receipt can be restarted manually.
+Tasks are shared across paired devices, so any paired device can assign one to an enabled agent, and interrupted tasks stay open for manual restart.
+
 **Agent memory:** Short notes an agent always follows, such as "Answer in bullet points". Add them with
 `POST /api/agents/system-blueprint-<id>/memory` (`content`, up to 1,000 characters, 8,000 per agent).
 They are added to the role prompt of every run. An agent sees only its own notes and cannot change them.

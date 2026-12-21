@@ -117,7 +117,7 @@ def test_published_schema_5_workspace_gets_the_run_table_and_keeps_its_agent(tmp
             health = client.app.state.db.health_check()
             assert health["ok"] and health["schema_version"] == SCHEMA_VERSION
     with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("SELECT blueprint_id, model FROM device_agent_profiles").fetchall() == [(7, "old-model")]
+        assert conn.execute("SELECT blueprint_id, model, auto_work FROM device_agent_profiles").fetchall() == [(7, "old-model", 0)]
         assert conn.execute("SELECT status FROM tasks").fetchall() == [("in_progress",)]  # No run owns it: left as it was.
         assert conn.execute("SELECT COUNT(*) FROM device_agent_runs").fetchone() == (0,)
 

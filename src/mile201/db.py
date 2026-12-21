@@ -7,12 +7,12 @@ import os
 import sqlite3
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 TASK_DESCRIPTION_LIMIT = 20_000  # What the task API accepts.
 
 VALID_TASK_STATUSES = ("open", "in_progress", "blocked", "review", "done", "cancelled")
@@ -299,13 +299,12 @@ class Mile201DB:
         self._lock = threading.RLock()
 
     @contextmanager
-    def _connect(self, *, wal: bool = False) -> Iterator[sqlite3.Connection]:
+    def _connect(self, *, wal: bool = False, timeout: float = 5.0) -> Iterator[sqlite3.Connection]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.path), timeout=5.0)
+        conn = sqlite3.connect(str(self.path), timeout=timeout)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 5000")
             if wal:
                 conn.execute("PRAGMA journal_mode = WAL")
                 conn.execute("PRAGMA synchronous = NORMAL")
@@ -320,24 +319,33 @@ class Mile201DB:
     def init(self) -> dict[str, Any]:
         """Create schema tables, enable WAL mode, record migration, and seed defaults."""
         with self._lock, self._connect(wal=True) as conn:
-            found = conn.execute("PRAGMA user_version").fetchone()[0]
-            if found > SCHEMA_VERSION:
-                raise NewerDatabaseError(
-                    f"{self.path} was last used by a newer mile201 (schema {found}, this version knows {SCHEMA_VERSION}). "
-                    "Start the newer version or restore a backup from before the update. Nothing was changed."
-                )
-            conn.executescript(_SCHEMA_V1_SQL)
-            conn.execute("BEGIN")
+            def check_version() -> None:
+                found = conn.execute("PRAGMA user_version").fetchone()[0]
+                if found > SCHEMA_VERSION:
+                    raise NewerDatabaseError(
+                        f"{self.path} was last used by a newer mile201 (schema {found}, this version knows {SCHEMA_VERSION}). "
+                        "Start the newer version or restore a backup from before the update. Nothing was changed."
+                    )
+
+            check_version()
+            conn.execute("BEGIN IMMEDIATE")
+            check_version()
+            # executescript would commit the open transaction before running the schema.
+            for statement in _SCHEMA_V1_SQL.strip().rstrip(";").split(";"):
+                conn.execute(statement)
             conn.execute(_SCHEMA_V2_SQL)
             for statement in (*_SCHEMA_V3_SQL, *_SCHEMA_V4_SQL, *_SCHEMA_V5_SQL, *_SCHEMA_V6_SQL, *_SCHEMA_V7_SQL):
                 conn.execute(statement)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(device_agent_profiles)")}
+            if "auto_work" not in columns:
+                conn.execute("ALTER TABLE device_agent_profiles ADD COLUMN auto_work INTEGER NOT NULL DEFAULT 0")
             now = _utc_now()
             conn.executemany(
                 "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
                 [(1, "initial_core_schema", now), (2, "isolated_gui_chat_turns", now),
                  (3, "local_device_auth", now), (4, "device_role_blueprints", now),
                  (5, "device_agent_profiles", now), (6, "device_agent_runs", now),
-                 (7, "device_agent_appointments", now)],
+                 (7, "device_agent_appointments", now), (8, "agent_auto_work", now)],
             )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             for key, value in DEFAULT_KV_STATE.items():
@@ -489,8 +497,12 @@ class Mile201DB:
         tags: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
         expected_version: int | None = None,
+        _connection: sqlite3.Connection | None = None,
     ) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        # A caller with a write transaction already holds SQLite's writer lock.
+        with (self._lock if _connection is None else nullcontext()), (
+            self._connect() if _connection is None else nullcontext(_connection)
+        ) as conn:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
             if row is None:
                 return None

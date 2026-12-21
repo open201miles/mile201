@@ -1,0 +1,221 @@
+import asyncio
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+import pytest
+from test_agent_profiles import AGENTS, CONFIG, _setup
+from test_app import device_headers, local_client
+from test_blueprints import BLUEPRINTS, _payload
+
+from mile201 import routines
+from mile201.adapters import AdapterRegistry
+from mile201.app import create_app
+
+
+@pytest.fixture
+def worker_host(tmp_path, monkeypatch):
+    monkeypatch.setattr(routines, "POLL_SECONDS", 3600)
+    calls = []
+    release = threading.Event()
+
+    class ChatStore:
+        def __init__(self, path):
+            assert path == ":memory:"
+
+        def replace(self, _chat_id, history):
+            assert not history
+
+        def close(self):
+            pass
+
+    class ChatRuntime:
+        MAX_CONTEXT_CHARS = 32_000
+        MAX_MESSAGE_CHARS = 16_000
+
+        def __init__(self, _provider, *, system_prompt, store, max_tool_rounds):
+            assert max_tool_rounds == 0
+            self.persona = system_prompt
+
+        async def process_result(self, prompt, _chat_id):
+            calls.append((self.persona, prompt))
+            if prompt == "Wait":
+                while not release.is_set():
+                    await asyncio.sleep(0.01)
+            return SimpleNamespace(ok=prompt != "Fail", status="failed", answer=f"Result for {prompt}")
+
+    def app():
+        adapters = AdapterRegistry(specs=())
+        chat = SimpleNamespace(ChatRuntime=ChatRuntime, SQLiteChatStore=ChatStore)
+        monkeypatch.setattr(adapters, "get_loaded_module", lambda name: chat if name == "201miles-chat" else None)
+        return create_app(workspace=tmp_path, adapters=adapters, gui_chat_config=CONFIG)
+
+    yield app, calls, release
+    release.set()
+
+
+def _agent(client, **execution):
+    payload = _payload(persona_role="task_worker", persona_prompt="Summarize the assigned task.")
+    payload.pop("module_role_origin")
+    saved = client.post(BLUEPRINTS, json=payload)
+    assert saved.status_code == 200
+    agent = saved.json()["id"]
+    assert _setup(client, None, agent, **execution).status_code == 200
+    return agent
+
+
+def _task(client, title, *, assignee="review-documentation", **fields):
+    response = client.post("/api/tasks", json={"title": title, "assignee": assignee, **fields})
+    assert response.status_code == 201
+    return response.json()["task"]["id"]
+
+
+def _read(client, task):
+    return client.get(f"/api/tasks/{task}").json()["task"]
+
+
+def _round(client):
+    background = client.app.state.routines
+    background.runs.work_once(background._closed)
+
+
+def _wait_for(check):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if result := check():
+            return result
+        time.sleep(0.02)
+    pytest.fail("Background run did not reach the expected state")
+
+
+def _run(client, agent, task, *, state):
+    def settled():
+        last = client.get(AGENTS).json()["agents"][0]["last_run"]
+        return last if last and last["task_id"] == task and last["state"] == state else None
+
+    generation = _wait_for(settled)["generation"]
+    return client.get(f"{BLUEPRINTS}/{agent}/runs/{generation}").json()
+
+
+def test_worker_opt_in_keeps_unassigned_and_wrong_assignee_idle(worker_host):
+    app, calls, _ = worker_host
+    with local_client(app()) as client:
+        client.headers.update(device_headers(client))
+        agent = _agent(client)
+        task = _task(client, "Assigned")
+        others = [_task(client, "Unassigned", assignee=""), _task(client, "Someone else's", assignee="other")]
+        before = [_read(client, task_id) for task_id in [task, *others]]
+        assert client.get(AGENTS).json()["agents"][0]["auto_work"] is False
+        _round(client)
+        assert [_read(client, task_id) for task_id in [task, *others]] == before and not calls
+
+        assert _setup(client, None, agent, auto_work="true").status_code == 422
+        peer = device_headers(client)
+        assert _setup(client, peer, agent, auto_work=True).status_code == 404
+        assert _setup(client, None, agent, auto_work=True).json()["auto_work"] is True
+        assert _setup(client, None, agent).json()["auto_work"] is True
+        _round(client)
+        run = _run(client, agent, task, state="completed")
+        assert _read(client, task)["status"] == "review"
+        assert _read(client, task)["description"].endswith(run["result"])
+        assert [_read(client, task_id) for task_id in others] == before[1:]
+        assert calls == [("Summarize the assigned task.", "Assigned")]
+
+
+@pytest.mark.parametrize("damaged_works", [False, True])
+def test_a_damaged_agent_does_not_stop_the_others(worker_host, damaged_works):
+    app, _, _ = worker_host
+    with local_client(app()) as client:
+        client.headers.update(device_headers(client))
+        agent = _agent(client, auto_work=True)
+        payload = _payload(name="damaged", title="Damaged", persona_role="task_worker", persona_prompt="Work.")
+        payload.pop("module_role_origin")
+        damaged = client.post(BLUEPRINTS, json=payload).json()["id"]
+        assert _setup(client, None, damaged, auto_work=damaged_works).status_code == 200
+        with client.app.state.routines.runs.db._connect() as conn:
+            conn.execute("UPDATE device_blueprint_revisions SET snapshot_sha256='wrong' WHERE blueprint_id=?", (damaged,))
+        broken = _task(client, "Never", assignee=f"system-blueprint-{damaged}", priority="critical")
+        task = _task(client, "Assigned", assignee=f"system-blueprint-{agent}")
+        _round(client)
+        _wait_for(lambda: _read(client, task)["status"] == "review")
+        assert _read(client, broken)["status"] == "open"
+
+
+def test_worker_claim_is_atomic_and_disable_stops_new_claims(worker_host):
+    app, calls, release = worker_host
+    with local_client(app()) as client:
+        client.headers.update(device_headers(client))
+        agent = _agent(client, auto_work=True)
+        first = _task(client, "Wait", priority="critical")
+        second = _task(client, "Next")
+        gate = threading.Barrier(2)
+
+        def compete():
+            gate.wait(timeout=5)
+            _round(client)
+
+        with ThreadPoolExecutor(max_workers=2) as competing:
+            claims = [competing.submit(compete) for _ in range(2)]
+            for claim in claims:
+                claim.result(timeout=10)
+        _wait_for(lambda: calls)
+        assert len(calls) == 1
+        assert (_read(client, first)["status"], _read(client, first)["version"]) == ("in_progress", 2)
+        assert _read(client, second)["status"] == "open"
+
+        assert _setup(client, None, agent, auto_work=False).json()["auto_work"] is False
+        release.set()
+        _run(client, agent, first, state="completed")
+        _round(client)
+        assert len(calls) == 1 and _read(client, second)["status"] == "open"
+
+
+def test_worker_obeys_priority_and_age_and_blocks_failures(worker_host, monkeypatch):
+    app, calls, _ = worker_host
+    monkeypatch.setattr(routines, "POLL_SECONDS", 0.05)
+    with local_client(app()) as client:
+        client.headers.update(device_headers(client))
+        agent = _agent(client)
+        low = _task(client, "Low", priority="low")
+        normal = _task(client, "Normal")
+        high_older = _task(client, "High older", priority="high")
+        high_newer = _task(client, "High newer", priority="high")
+        failed = _task(client, "Fail", assignee=f"system-blueprint-{agent}", priority="critical")
+        assert _setup(client, None, agent, auto_work=True).status_code == 200
+        _run(client, agent, low, state="completed")
+        assert [prompt for _, prompt in calls] == ["Fail", "High older", "High newer", "Normal", "Low"]
+        assert [_read(client, task)["status"] for task in (high_older, high_newer, normal, low)] == ["review"] * 4
+        task = _read(client, failed)
+        assert task["status"] == "blocked"
+        note = task["metadata"]["agent_run"]
+        assert note["error_code"] == "agent_run_model_failed" and note["reason"]
+        assert client.get(f"{BLUEPRINTS}/{agent}/runs/{note['run']}").json()["result"] == note["reason"]
+
+
+def test_worker_restart_recovers_dead_run_without_retry(worker_host):
+    app, calls, release = worker_host
+    with local_client(app()) as client:
+        owner = device_headers(client)
+        client.headers.update(owner)
+        agent = _agent(client, auto_work=True)
+        interrupted = _task(client, "Wait")
+        queued = _task(client, "Later")
+        _round(client)
+        _wait_for(lambda: calls)
+        previous = _run(client, agent, interrupted, state="running")["execution"]["generation"]
+        background = client.app.state.routines
+    background.runs.work_once(background._closed)
+
+    with local_client(app()) as restarted:
+        restarted.headers.update(owner)
+        assert restarted.get(AGENTS).json()["agents"][0]["auto_work"] is True
+        assert _read(restarted, interrupted)["status"] == "open"
+        run = restarted.get(f"{BLUEPRINTS}/{agent}/runs/{previous}").json()
+        assert run["execution"]["error_code"] == "agent_run_interrupted"
+        _round(restarted)
+        _run(restarted, agent, queued, state="completed")
+        release.set()
+        _round(restarted)
+        assert [prompt for _, prompt in calls] == ["Wait", "Later"]
+        assert _read(restarted, interrupted)["status"] == "open"
