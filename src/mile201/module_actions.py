@@ -189,6 +189,8 @@ def build_module_actions_router(
         if command is None:
             raise HTTPException(503, unavailable)
         report = _run_installer(command, action, body.catalog_id)
+        if report.get("result") == "noop":
+            return report
         commit = _commit(report)
         token = secrets.token_urlsafe(32)
         with preview_lock:

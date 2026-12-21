@@ -77,7 +77,7 @@ def api(tmp_path, monkeypatch, installer_config):
             "schema": "ellmos.open-ocean.module-command.v1",
             "action": args[3], "module": {"id": args[4]},
             "pin": {"kind": "git-commit", "value": installer_state["pin"]},
-            "result": "failed" if code else "planned",
+            "result": "failed" if code else installer_state.get("preview_result", "planned"),
             "target": str(tmp_path / "modules" / args[4]),
             "receipt_path": str(tmp_path / ".ocean-module-receipts" / f"{args[4]}.json"),
         }
@@ -142,6 +142,31 @@ def test_preview_apply_and_replay(api, action):
     assert refreshes == [client.app.state.db]
     assert client.post(path, headers=headers, json=payload).status_code == 409
     assert len(calls) == 2 and len(refreshes) == 1
+
+
+@pytest.mark.parametrize("action", ["remove", "install"], ids=["absent", "already-installed"])
+def test_noop_preview_does_not_store_token(api, monkeypatch, action):
+    client, headers, calls, state, refreshes = api
+    state["preview_result"] = "noop"
+    token_factory = Mock(return_value="a" * 43)
+    monkeypatch.setattr(module_actions.secrets, "token_urlsafe", token_factory)
+    body = {"catalog_id": CATALOG_ID}
+
+    response = client.post(f"/api/modules/{action}/preview", headers=headers, json=body)
+
+    assert response.status_code == 200
+    report = response.json()
+    assert report["result"] == "noop"
+    assert report["pin"] == {"kind": "git-commit", "value": PIN}
+    assert "preview_token" not in report
+    token_factory.assert_not_called()
+    response = client.post(
+        f"/api/modules/{action}/apply", headers=headers,
+        json={**body, "preview_token": token_factory.return_value},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == "module_preview_invalid_or_expired"
+    assert len(calls) == 1 and not refreshes
 
 
 @pytest.mark.parametrize("step", ["preview", "apply"])
