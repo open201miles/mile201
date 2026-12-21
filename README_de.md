@@ -363,6 +363,25 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 
 ---
 
+### Ein Katalogmodul lokal installieren oder entfernen
+
+Setze `MILE201_MODULE_INSTALLER_CONFIG` auf eine lokale UTF-8-JSON-Datei mit
+drei erforderlichen absoluten Pfaden. `installer` zeigt auf `ocean.py` des
+adaptiven Installers, `bundles_root` auf den passenden Bundles-Checkout und
+`skills_registry` auf `registry/components.json` im Skills-Checkout.
+Der Bundles-Checkout muss `marker/system.v1.json`, `marker/modules.catalog.json`
+und `marker/component-bindings.json` enthalten. Im Verzeichnis von `ocean.py`
+muss `architecture/marker.source-pins.v1.json` vorhanden sein.
+Starte mile201 mit `--workspace` oder seiner Workspace-Datenbank unter
+`state/mile201.db`. Bei ungültiger Konfiguration, fehlenden Dateien oder
+fehlendem Workspace antworten die Endpunkte mit HTTP 503.
+
+Sende mit einem gekoppelten Gerätetoken und dem exakten lokalen `Origin`
+`{"catalog_id":"…"}` per POST an `/api/modules/install/preview` oder
+`/api/modules/remove/preview`. Bestätige mit derselben ID und dem erhaltenen
+`preview_token` am zugehörigen `/apply`-Endpunkt. Das Token ist fünf Minuten
+und für eine Verwendung gültig. Nach Erfolg wird der Modulstatus aktualisiert.
+
 ## Ausbaustufen & Bundles (`marker` empfohlen)
 
 Im [`open201miles`](https://github.com/open201miles)-Ökosystem entsteht **mile201** aus deklarativen Bundle-Rezepten in [`201miles-bundles`](https://github.com/open201miles/201miles-bundles) und wird vom [`201miles-adaptive-installer`](https://github.com/open201miles/201miles-adaptive-installer) installiert:

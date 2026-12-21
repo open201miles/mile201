@@ -367,6 +367,25 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 
 ---
 
+### Install or remove a catalog module locally
+
+Set `MILE201_MODULE_INSTALLER_CONFIG` to a local UTF-8 JSON file with three
+required absolute paths. Set `installer` to the adaptive installer's `ocean.py`,
+`bundles_root` to the compatible bundles checkout, and `skills_registry` to
+`registry/components.json` in the skills checkout. The bundles checkout must
+contain `marker/system.v1.json`, `marker/modules.catalog.json` and
+`marker/component-bindings.json`. The directory containing `ocean.py` must
+contain `architecture/marker.source-pins.v1.json`.
+Start mile201 with `--workspace` or its workspace database at `state/mile201.db`.
+The endpoints return HTTP 503 if the configuration is invalid, a required
+file is missing, or the workspace is unavailable.
+
+With a paired device bearer and the local host's exact `Origin`, POST
+`{"catalog_id":"…"}` to `/api/modules/install/preview` or
+`/api/modules/remove/preview`. To confirm, POST the same ID and the returned
+`preview_token` to the corresponding `/apply` endpoint. The token is valid
+for five minutes and one use. A successful apply refreshes module status.
+
 ## Stages & Bundles (`marker` Recommended)
 
 In the [`open201miles`](https://github.com/open201miles) ecosystem, **mile201** is assembled from declarative recipe bundles in [`201miles-bundles`](https://github.com/open201miles/201miles-bundles) and installed via [`201miles-adaptive-installer`](https://github.com/open201miles/201miles-adaptive-installer):
