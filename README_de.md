@@ -236,10 +236,11 @@ Notizen des bisherigen Geräts bleiben auf der Festplatte und werden nicht angez
 
 **Zeitpläne** (`/routinen`, `201miles-scheduler` 0.3.7): Ein angemeldeter Browser kann
 einmalige, tägliche, Intervall- und Cron-Einträge anlegen, bearbeiten und löschen. Sie
-liegen in `mile201.scheduler.db`, die der Host beim Start anlegt. **Der Host verwaltet
-diese Einträge nur und führt sie nicht aus.** `GET /api/scheduler/status` meldet
-`execution_enabled: false`. Ereignis-Auslöser, andere Executor als `noop`, Payloads und
-Authorities lehnt er ab.
+liegen in `mile201.scheduler.db`. Bei `agent` legt der Host zum Termin eine Aufgabe mit
+Datum für einen Agenten desselben Geräts an. Die Liste offener Aufgaben erhält das Modell
+nur mit `include_tasks` am Zeitplan und `allow_task_context` am Agenten. Der Host prüft
+beide Freigaben beim Start und übergibt die Liste direkt an das Modell. Die gemeinsame Aufgabe enthält sie nicht.
+Einträge mit `noop` werden nur gespeichert. `GET /api/scheduler/status` zeigt den aktuellen Stand.
 
 Fehlt eine Bibliothek oder ist eine andere Version installiert, startet der Host
 trotzdem. `/api/gui/capabilities` führt die Seite dann mit Grund als nicht verfügbar auf.
@@ -288,9 +289,10 @@ ohne Werkzeuge. `Lokal starten` (`POST /api/agent-studio/blueprints/{id}/start`)
 offene Aufgabe der höchsten Priorität, bei der als Zuständiger die ID des Agenten
 (`system-blueprint-<id>`) oder Name bzw. Titel seiner Rolle steht (Groß-/Kleinschreibung und
 Randleerzeichen zählen nicht). Ein Name, den zwei Agenten des Geräts teilen, gilt für keinen.
-Das Modell antwortet einmal mit dem gespeicherten Rollenprompt. Die Antwort wird unter einer
-Trennzeile mit Agentenname und Zeit an die Beschreibung der Aufgabe angehängt, die Aufgabe steht
-danach auf `review`. Ein Mensch nimmt sie ab, der Agent setzt nie `done`. Nicht zugewiesene und
+Das Modell antwortet einmal mit dem gespeicherten Rollenprompt. Die Aufgabe steht danach auf `review`.
+Enthielt die Eingabe Merksätze oder die zusätzliche Aufgabenliste, bleibt die Antwort im Laufbeleg des
+Eigentümergeräts. Sonst ergänzt der Host die Aufgabe um die Antwort mit Agentenname und Zeit.
+Ein Mensch nimmt sie ab, der Agent setzt nie `done`. Nicht zugewiesene und
 anderen zugewiesene Aufgaben rührt er nie an.
 
 Die automatische Bearbeitung ist standardmäßig aus. Das gekoppelte Gerät schaltet sie je Agent mit
@@ -302,12 +304,39 @@ Aufgaben. Den laufenden Durchgang kannst du über die vorhandene Stoppfunktion b
 Geplante Aufgaben bleiben bei ihren Routinen. Aufgaben mit Laufbeleg kannst du manuell neu starten.
 Von jedem gekoppelten Gerät aus kannst du gemeinsame Aufgaben einem eingeschalteten Agenten zuweisen und unterbrochene, weiterhin offene Aufgaben von Hand neu starten.
 
-**Gedächtnis des Agenten:** Kurze Merksätze, an die sich ein Agent immer hält, zum Beispiel „Antworte in
-Stichpunkten“. Du legst sie mit `POST /api/agents/system-blueprint-<id>/memory` an (`content`, bis
-1.000 Zeichen, je Agent bis 8.000). Sie ergänzen bei jedem Lauf den Rollenprompt. Ein Agent sieht nur
-seine eigenen Merksätze und kann sie nicht ändern. Wird die Rolle gelöscht, verschwinden auch die
-Merksätze. Nötig ist das Modul `usmc` ab Commit `1eafc88`, ohne es laufen Agenten ohne Merksätze.
-Gespeichert wird in `mile201.db.memory.db` neben der Workspace-Datenbank. Sichere beide Dateien zusammen.
+**Agentenberechtigungen** verwaltest du mit dem gekoppelten Gerät, das den Agenten eingerichtet hat.
+Bei `/materialize` stehen `memory_mode` und `allow_task_context` neben `execution`. Bei der Anlage
+und beim Wechsel der Rollenversion gelten ohne ausdrückliche Freigabe `none` und `false`.
+Vorlagen, Aufgaben und das Modell vergeben keine Rechte.
+
+Beim Update auf Schema 9 prüft der Host, welches Schema dein Arbeitsbereich bisher verwendet hat.
+Bei Schema 7 oder 8 behalten bestehende Agenten den Zugriff auf eigene Merksätze (`private`).
+Nur bei diesen Agenten bleibt auch die Aufgabenliste freigegeben, wenn der Host einen aktiven
+Zeitplan mit dieser Anforderung bestätigt. Bei Schema 5, Schema 6 oder unklarer Herkunft sind beide
+Rechte zunächst ausgeschaltet. Deine Merksätze bleiben gespeichert. Du kannst sie wieder freigeben.
+
+Wird die Zeitplanprüfung unterbrochen, starte mile201 erneut. Der Host setzt die ausstehende Prüfung
+fort und speichert alle Entscheidungen gemeinsam. Spätere Neustarts erhalten deine Auswahl.
+Ein leerer Wert allein erteilt keine Freigabe. Bei widersprüchlichen Migrationsnamen oder unvollständigen
+Berechtigungsspalten öffnet der Host die Datenbank nicht. Prüfe die Version und stelle bei Bedarf
+eine passende Sicherung wieder her. Eine neuere Datenbank erfordert einen neueren Host.
+
+- `none` gibt keine Merksätze frei, `private` nur die eigenen und `shared` die gemeinsamen der Agenten
+  dieses Geräts im selben Arbeitsbereich. `both` übergibt beide Quellen getrennt. Nur du schreibst Merksätze.
+- `GET /api/system/core-agents` nennt `memory_modes`, `memory_unavailable_reason`, die aktuellen Rechte
+  und `configuration_version`. Ändere eine oder beide Freigaben mit dieser Version über
+  `POST /api/agents/system-blueprint-<id>/memory-mode`. Beende vorher einen aktiven Lauf.
+  Beim Entzug bleiben die Merksätze erhalten. Gemeinsame Merksätze erfordern USMC mit `read_agent_context`.
+- `GET` und `POST /api/agents/system-blueprint-<id>/memory` lesen oder ergänzen eigene Merksätze
+  (`content`, bis 1.000 Zeichen je Eintrag und 8.000 je Bereich). Für gemeinsame Merksätze ergänze
+  `?scope=shared`, auch bei `DELETE .../memory/<entry>`. Mit der Rolle werden nur eigene Merksätze
+  gelöscht. Sichere `mile201.db.memory.db` und `mile201.db` zusammen.
+- Rollenprompt und Text der aktuellen Aufgabe bleiben auch ohne Freigaben sichtbar. Prüfe ältere oder
+  manuell eingetragene gemeinsame Texte gesondert. Bei alten Terminen entfernt der Host die erzeugte
+  Aufgabenliste aus der Modelleingabe und bewahrt nachträgliche Anweisungen. Sind die Grenzen der Liste
+  unklar, blockiert er den Lauf und lässt den Aufgabentext unverändert. Der Rollenchat hat einen eigenen Verlauf.
+  Meldet `metadata.agent_run` den Wert `result_private`, erhält das Eigentümergerät zusätzlich
+  `result_available: true` und kann den unten beschriebenen Laufbeleg abrufen.
 
 - Die GUI zeigt den Startknopf nur, wenn `GET /api/system/core-agents` für den Agenten
   `runtime_verified: true` meldet. Das setzt das lokale Chatmodell, `201miles-chat` und eine
@@ -315,7 +344,8 @@ Gespeichert wird in `mile201.db.memory.db` neben der Workspace-Datenbank. Sicher
   Arten bleiben nur eingerichtet.
 - Pro Host läuft höchstens ein Lauf (ein zweiter Start ergibt 409). Dieselbe `start_request_id`
   liefert den vorhandenen Beleg. `GET /api/agent-studio/blueprints/{id}/runs/{generation}` liest einen
-  Lauf samt vollständigem Ergebnis, für das Gerät, das ihn gestartet hat.
+  Lauf samt vollständigem Ergebnis für das Gerät, das ihn gestartet hat. Frühere Belege bleiben auch
+  ohne eingerichtetes Modell lesbar.
 - Fehlt das Modell, antwortet es nicht innerhalb von fünf Minuten, will es Werkzeuge nutzen oder ist die
   Aufgabe zu lang für das Modell (über 16.000 Zeichen), wird die Aufgabe `blocked` mit einem kurzen
   Grund und behält ihren Text. Eine zwischenzeitlich bearbeitete Aufgabe behält die Änderung, ein
@@ -351,9 +381,10 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 | `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Eine Nachricht zur Sitzung hinzufügen |
 | `GET`, `POST` | `/api/notes` | `:8000` | Notizen des angemeldeten Geräts auflisten, durchsuchen oder anlegen |
 | `POST` | `/api/notes/{id}/archive`, `/api/notes/{id}/unarchive` | `:8000` | Notiz archivieren oder wiederherstellen |
-| `GET`, `POST` | `/api/agents/{id}/memory` | `:8000` | Merksätze eines Agenten lesen oder ergänzen |
+| `POST` | `/api/agents/{id}/memory-mode` | `:8000` | Merksätze und Aufgabenliste getrennt freigeben |
+| `GET`, `POST` | `/api/agents/{id}/memory` | `:8000` | Merksätze im erlaubten Bereich lesen oder ergänzen |
 | `DELETE` | `/api/agents/{id}/memory/{entry}` | `:8000` | Einen Merksatz löschen |
-| `GET`, `POST` | `/api/agent-triggers` | `:8000` | Zeitpläne auflisten oder anlegen (nur Verwaltung, keine Ausführung) |
+| `GET`, `POST` | `/api/agent-triggers` | `:8000` | Zeitpläne auflisten oder anlegen |
 | `GET`, `PUT`, `DELETE` | `/api/agent-triggers/{id}` | `:8000` | Zeitplan lesen, bearbeiten oder löschen, mit `expected_version`-CAS |
 | `GET` | `/api/scheduler/status` | `:8000` | Verfügbarkeit des Zeitplanspeichers und Ausführungszustand |
 | `GET` | `/api/agenten/library` | `:8000` | Rollen der installierten öffentlichen Module |

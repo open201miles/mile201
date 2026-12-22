@@ -4,13 +4,18 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from test_agent_profiles import AGENTS, _grants
 from test_agent_runs import TASKS, _agent, _app, _model_busy, _task, _task_now, model_server
 from test_app import device_headers, local_client
 from test_blueprints import BLUEPRINTS
 from test_roles import _module
 from test_scheduler import LIBRARY, STATUS, TRIGGERS, _draft
+from test_upgrade import _legacy_agent
 
 from mile201 import routines
+from mile201.adapters import AdapterRegistry
+from mile201.db import DatabaseSchemaError, Mile201DB
+from mile201.scheduler import SchedulerConfiguration
 
 pytest.importorskip("miles201_chat")
 pytest.importorskip(LIBRARY)
@@ -66,6 +71,7 @@ def _last(client, identifier=BRIEFING):
 def test_a_due_schedule_gives_its_agent_one_task_and_the_agent_works_on_it(workspace):
     with _host(workspace) as (client, owner, calls, _):
         agent = _agent(client, owner)
+        assert _grants(client, owner, agent, allow_task_context=True).json()["memory_mode"] == "none"
         _task(client, owner, "Rechnung\nschreiben", "", priority="high")
         _task(client, owner, "Erledigt", "", status="done")
         _schedule(client, owner, agent, payload={"title": "Morgenbriefing", "text": "Fasse zusammen.", "include_tasks": True})
@@ -81,6 +87,8 @@ def test_a_due_schedule_gives_its_agent_one_task_and_the_agent_works_on_it(works
         task, = _tasks(client)
         done = _ended(client, task["id"])
         assert done["status"] == "review" and done["assignee"] == f"system-blueprint-{agent}" and len(calls) == 1
+        assert "Offene Aufgaben" not in done["description"] and "Rechnung" not in done["description"]
+        assert done["metadata"]["agent_run"]["result_available"] is True
         prompt = calls[0]["messages"][-1]["content"]
         assert "Fasse zusammen." in prompt and "Heute ist " in prompt and "Erledigt" not in prompt
         assert "Offene Aufgaben (1):\n- Rechnung schreiben (Priorität hoch, offen, seit " in prompt
@@ -278,3 +286,160 @@ def test_a_second_host_on_the_workspace_leaves_the_schedules_alone(workspace, mo
         time.sleep(0.5)
         assert first.app.state.routines.runs.holds_workspace and not second.app.state.routines.runs.holds_workspace
         assert rounds == []
+
+
+@pytest.mark.parametrize("revoke", ["profile", "trigger", "ungranted"])
+def test_a_waiting_appointment_reads_no_list_after_revocation(workspace, monkeypatch, revoke):
+    with _host(workspace) as (client, owner, calls, _):
+        agent = _agent(client, owner)
+        _task(client, owner, "OTHER_TASK_TITLE", "")
+        if revoke != "ungranted":
+            assert _grants(client, owner, agent, allow_task_context=True).status_code == 200
+        payload = {"title": "Morgenbriefing", "text": "Zusammenfassen", "include_tasks": True}
+        _schedule(client, owner, agent, payload=payload)
+        service = client.app.state.routines
+        monkeypatch.setattr(service, "_open_tasks", lambda _conn: pytest.fail("No access to other tasks permitted"))
+        with monkeypatch.context() as pause:
+            pause.setattr(service, "_start_next", lambda _store: None)
+            _round(client, seconds=901)
+        task, = _tasks(client)
+        assert "OTHER_TASK_TITLE" not in task["description"] and not calls
+        if revoke == "profile":
+            assert _grants(client, owner, agent, allow_task_context=False).status_code == 200
+        elif revoke == "trigger":
+            change = {"expected_version": 1, "changes": {"payload": {**payload, "include_tasks": False}}}
+            assert client.put(f"{TRIGGERS}/{BRIEFING}", json=change).status_code == 200
+        _round(client, seconds=902)
+        assert _ended(client, task["id"])["status"] == "review"
+        assert "OTHER_TASK_TITLE" not in str(calls) and "Offene Aufgaben" not in str(calls)
+
+
+def _old_schedule(workspace, version, *, include_tasks=True, enabled=True):
+    path = workspace / "state" / "mile201.db"
+    path.parent.mkdir(exist_ok=True)
+    owner = _legacy_agent(path, version)
+    scheduler = SchedulerConfiguration(path, AdapterRegistry())
+    schedule = _draft(id=BRIEFING, agent_id="system-blueprint-7", executor="agent", enabled=enabled,
+                      payload={"title": "Morgenbriefing", "text": "Test", "include_tasks": include_tasks})
+    scheduler._project(scheduler.store(), "create", identifier=BRIEFING, body=schedule)
+    return owner, Mile201DB(path)
+
+
+@pytest.mark.parametrize("version, include, enabled, trusted, granted", [
+    (5, True, True, True, False), (6, True, True, True, False), (7, True, True, True, True),
+    (8, True, True, True, True), (8, True, False, True, False), (8, False, True, True, False),
+    (8, True, True, False, False),
+])
+def test_only_verified_legacy_schedules_receive_task_context(workspace, version, include, enabled, trusted, granted):
+    owner, db = _old_schedule(workspace, version, include_tasks=include, enabled=enabled)
+    if not trusted:
+        with db._connect() as conn:
+            conn.execute("PRAGMA user_version=0")
+    db.init()  # A separate CLI initialization can precede the first runtime startup.
+    with model_server() as (config, calls, _), local_client(_app(workspace, config)) as client:
+        client.headers.update(owner)
+        profile, = client.get(AGENTS).json()["agents"]
+        assert profile["allow_task_context"] is granted
+        assert profile["memory_mode"] == ("private" if trusted and version >= 7 else "none")
+        _task(client, owner, "SYNTHETIC_LIST_ENTRY", "")
+        _round(client, seconds=901)
+        if enabled:
+            task, = _tasks(client)
+            assert _ended(client, task["id"])["status"] == "review"
+            assert ("SYNTHETIC_LIST_ENTRY" in str(calls)) is granted
+        else:
+            assert not _tasks(client) and not calls
+
+
+def test_a_null_after_completion_never_reopens_a_schedule_grant(workspace, monkeypatch):
+    owner, db = _old_schedule(workspace, 8)
+    with model_server() as (config, calls, _):
+        with local_client(_app(workspace, config)) as client:
+            assert client.get(AGENTS, headers=owner).json()["agents"][0]["allow_task_context"] is True
+            with db._connect() as conn:
+                conn.execute("UPDATE device_agent_profiles SET allow_task_context=NULL, memory_mode='both'")
+            service = client.app.state.routines
+            with monkeypatch.context() as check:
+                check.setattr(service.scheduler, "store", lambda: pytest.fail("A NULL alone cannot authorize a lookup"))
+                service._migrate_task_context()
+        with local_client(_app(workspace, config)) as client:
+            client.headers.update(owner)
+            profile, = client.get(AGENTS).json()["agents"]
+            assert profile["allow_task_context"] is False and profile["memory_mode"] == "none"
+            _task(client, owner, "SYNTHETIC_LIST_ENTRY", "")
+            _round(client, seconds=901)
+            task, = _tasks(client)
+            assert _ended(client, task["id"])["status"] == "review"
+            assert calls and "SYNTHETIC_LIST_ENTRY" not in str(calls)
+
+
+def test_interrupted_task_context_check_retries_as_one_transaction(workspace):
+    owner, db = _old_schedule(workspace, 8)
+    db.init()
+    with db._connect() as conn:
+        conn.executescript("""
+            CREATE TABLE test_fault (active INTEGER);
+            INSERT INTO test_fault VALUES (1);
+            CREATE TRIGGER interrupt_completion BEFORE UPDATE ON schema_migrations
+            WHEN OLD.version=9 AND (SELECT active FROM test_fault)=1
+            BEGIN SELECT RAISE(ABORT, 'interrupted'); END;
+        """)
+    with model_server() as (config, calls, _):
+        with pytest.raises(DatabaseSchemaError, match="interrupted") as error:
+            _app(workspace, config)
+        assert isinstance(error.value.__cause__, sqlite3.IntegrityError)
+        assert not calls
+        with db._connect() as conn:
+            assert conn.execute("SELECT allow_task_context FROM device_agent_profiles").fetchone()[0] is None
+            conn.execute("UPDATE test_fault SET active=0")
+        with local_client(_app(workspace, config)) as client:
+            assert client.get(AGENTS, headers=owner).json()["agents"][0]["allow_task_context"] is True
+            assert _grants(client, owner, 7, allow_task_context=False).status_code == 200
+        with local_client(_app(workspace, config)) as client:
+            assert client.get(AGENTS, headers=owner).json()["agents"][0]["allow_task_context"] is False
+
+
+def test_legacy_task_list_grant_is_migrated_once_without_replaying_old_text(workspace, monkeypatch):
+    owner, _ = _old_schedule(workspace, 8)
+    with model_server() as (config, calls, _), local_client(_app(workspace, config)) as client:
+        client.headers.update(owner)
+        service = client.app.state.routines
+        agent = 7
+        other = _agent(client, owner, name="other", title="Other")
+        assert _grants(client, owner, agent, memory_mode="none").json()["allow_task_context"] is True
+        assert _grants(client, owner, other, memory_mode="none").json()["allow_task_context"] is False
+        assert _grants(client, owner, agent, allow_task_context=False).status_code == 200
+        service._migrate_task_context()
+        assert _grants(client, owner, agent, memory_mode="none").json()["allow_task_context"] is False
+        with monkeypatch.context() as pause:
+            pause.setattr(service, "_start_next", lambda _store: None)
+            _round(client, seconds=901)
+        task, = _tasks(client)
+        with service.db._connect() as conn:
+            conn.execute("UPDATE device_agent_appointments SET include_tasks=NULL")
+            conn.execute("UPDATE tasks SET description=description || ? WHERE id=?",
+                         ("\r\n\r\nOffene Aufgaben (1):\r\n- HISTORICAL_TITLE (Priorität hoch, offen, seit 01.01.2026)"
+                          "\r\n\r\nNachtrag nach der Liste", task["id"]))
+        _round(client, seconds=902)
+        assert _ended(client, task["id"])["status"] == "review"
+        assert "HISTORICAL_TITLE" not in str(calls) and "Test" in str(calls)
+        assert "Nachtrag nach der Liste" in calls[0]["messages"][-1]["content"]
+        assert "HISTORICAL_TITLE" in service.db.get_task(task["id"])["description"]  # Original kept on disk.
+
+
+def test_ambiguous_historical_list_keeps_the_original_and_never_reaches_the_model(workspace, monkeypatch):
+    with _host(workspace) as (client, owner, calls, _):
+        service = client.app.state.routines
+        _schedule(client, owner, _agent(client, owner))
+        with monkeypatch.context() as pause:
+            pause.setattr(service, "_start_next", lambda _store: None)
+            _round(client, seconds=901)
+        task, = _tasks(client)
+        original = "Text\r\n\r\nOffene Aufgaben (2):\r\n- HISTORICAL_TITLE\r\n\r\nNachtrag"
+        with service.db._connect() as conn:
+            conn.execute("UPDATE device_agent_appointments SET include_tasks=NULL")
+            conn.execute("UPDATE tasks SET description=? WHERE id=?", (original, task["id"]))
+        _round(client, seconds=902)
+        blocked = _ended(client, task["id"])
+        assert calls == [] and blocked["status"] == "blocked" and blocked["description"] == original
+        assert blocked["metadata"]["agent_run"]["error_code"] == "agent_run_legacy_task_list_ambiguous"

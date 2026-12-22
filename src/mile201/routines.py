@@ -18,9 +18,9 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
-from mile201.agent_runs import PRIORITY_RANK, AgentRuns
+from mile201.agent_runs import PRIORITY_RANK, AgentRuns, AmbiguousLegacyTaskList
 from mile201.db import _utc_now
-from mile201.scheduler import AGENT_EXECUTOR, SchedulerConfiguration
+from mile201.scheduler import AGENT_EXECUTOR, SchedulerConfiguration, SchedulerUnavailable
 
 POLL_SECONDS = 10.0
 CATCH_UP_STEPS = 500  # Missed appointments looked at per round. The rest follows in the next round.
@@ -38,6 +38,62 @@ def _moment(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+# Schema 7/8 embedded this exact, bounded section in an appointment's task description.
+# Keep the old format independent of changes to the current renderer.
+_LEGACY_HEADER = re.compile(r"Offene Aufgaben \((0|[1-9][0-9]{0,18})\):")
+_LEGACY_ITEM = re.compile(
+    r"- .{0,120} \(Priorität (?:kritisch|hoch|normal|niedrig), "
+    r"(?:offen|in Arbeit|blockiert|wartet auf Prüfung), seit [0-9]{2}\.[0-9]{2}\.[0-9]{4}\)"
+)
+_LEGACY_OVERFLOW = re.compile(r"- … und [0-9]+ weitere")
+_LEGACY_BREAKS = re.compile(r"(?:\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]){1,2}\Z")
+
+
+def _without_legacy_task_list(description: str) -> str:
+    """Remove only a verified historical list from model input. Never rewrite the saved task."""
+    raw = description.splitlines(keepends=True)
+    lines = [line.strip() for line in raw]
+    starts = [i for i, line in enumerate(lines) if line.startswith("Offene Aufgaben (") and line.endswith("):")]
+
+    def contains_rows(items: list[str]) -> bool:
+        return any(_LEGACY_ITEM.fullmatch(line) or _LEGACY_OVERFLOW.fullmatch(line) for line in items)
+
+    if not starts:
+        if contains_rows(lines):  # A damaged or missing header cannot make old list entries usable again.
+            raise AmbiguousLegacyTaskList
+        return description
+    header = _LEGACY_HEADER.fullmatch(lines[starts[0]])
+    if len(starts) != 1 or not header:
+        raise AmbiguousLegacyTaskList
+    start = starts[0]
+    count = int(header[1])
+    end = start + 1
+
+    def next_line() -> str:
+        nonlocal end
+        while end < len(lines) and not lines[end]:
+            end += 1
+        if end == len(lines):
+            raise AmbiguousLegacyTaskList
+        end += 1
+        return lines[end - 1]
+
+    if count == 0 and next_line() != "- keine":
+        raise AmbiguousLegacyTaskList
+    for _ in range(min(count, 40)):
+        if not _LEGACY_ITEM.fullmatch(next_line()):
+            raise AmbiguousLegacyTaskList
+    if count > 40 and next_line() != f"- … und {count - 40} weitere":
+        raise AmbiguousLegacyTaskList
+    if contains_rows(lines[:start]) or contains_rows(lines[end:]):
+        raise AmbiguousLegacyTaskList
+    # The historic renderer prefixed the header with two breaks and appended no final break.
+    # Preserve the user's line endings and all free text before and after the verified block.
+    before = _LEGACY_BREAKS.sub("", "".join(raw[:start]))
+    last = raw[end - 1]
+    return before + last[len(last.rstrip()):] + "".join(raw[end:])
+
+
 class Routines:
     def __init__(self, scheduler: SchedulerConfiguration, runs: AgentRuns) -> None:
         self.scheduler, self.runs, self.db = scheduler, runs, runs.db
@@ -49,6 +105,48 @@ class Routines:
             registry.register_contextual(AGENT_EXECUTOR, self._appoint)
             self._registry = registry
         scheduler.routines = self
+        self._migrate_task_context()
+        runs.scheduled_context = self._scheduled_context
+
+    def _migrate_task_context(self) -> None:
+        """Only legacy agents with a verified active task-list schedule keep that opt-in."""
+        def verified_opt_ins() -> set[str]:
+            if self.scheduler.module_reason is not None:
+                return set()
+            try:
+                triggers = self.scheduler._project(self.scheduler.store(), "list")["triggers"]
+                return {item["agent_id"] for item in triggers if item["executor"] == AGENT_EXECUTOR
+                        and item["enabled"] is True and not item.get("deleted")
+                        and item["payload"].get("include_tasks") is True}
+            except (SchedulerUnavailable, self.scheduler.module.TriggerProjectionError, sqlite3.Error):
+                return set()  # No verifiable opt-in. The device can grant it later.
+
+        self.db.migrate_task_context(verified_opt_ins)
+
+    def _scheduled_context(self, conn, run, profile, description: str) -> tuple[str, str]:
+        """Resolve both grants at execution. Task metadata is never evidence of a schedule."""
+        appointment = conn.execute(
+            "SELECT * FROM device_agent_appointments WHERE task_id=?", (run["task_id"],),
+        ).fetchone()
+        if not appointment:
+            return description, ""
+        if appointment["include_tasks"] is None:
+            return _without_legacy_task_list(description), ""
+        if (profile["allow_task_context"] != 1 or appointment["include_tasks"] != 1
+                or appointment["blueprint_id"] != run["blueprint_id"]
+                or self.scheduler.module_reason is not None):
+            return description, ""
+        try:
+            trigger = self.scheduler._project(
+                self.scheduler.store(), "get", identifier=appointment["trigger_id"],
+            )["trigger"]
+        except (SchedulerUnavailable, self.scheduler.module.TriggerProjectionError, sqlite3.Error):
+            return description, ""
+        if (trigger["executor"] == AGENT_EXECUTOR and trigger["enabled"] and not trigger.get("deleted")
+                and trigger["agent_id"] == f"system-blueprint-{run['blueprint_id']}"
+                and trigger["payload"].get("include_tasks") is True):
+            return description, self._open_tasks(conn)
+        return description, ""
 
     def open(self) -> None:
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -153,20 +251,20 @@ class Routines:
                 return {"skipped": "previous_task_unfinished"}
             text = (f"{payload['text'].strip()}\n\nHeute ist {WEEKDAYS[local.weekday()]}, {local:%d.%m.%Y}, "
                     f"{local:%H:%M} Uhr.")
-            if payload.get("include_tasks"):
-                text += self._open_tasks(conn)
             task_id = conn.execute(
                 """INSERT INTO tasks (title, description, status, priority, assignee, tags_json, metadata_json, version,
                                       created_at, updated_at) VALUES (?, ?, 'open', 'normal', ?, ?, ?, 1, ?, ?)""",
                 (f"{payload['title'].strip()} · {local:%d.%m.%Y}", text, payload["agent_id"],
                  json.dumps(["Zeitplan"]), json.dumps({"schedule": trigger}), _utc_now(), _utc_now())).lastrowid
-            conn.execute("INSERT INTO device_agent_appointments VALUES (?, ?, ?, ?, ?)",
-                         (context.occurrence_id, trigger, blueprint_id, task_id, _utc_now()))
+            conn.execute("""INSERT INTO device_agent_appointments
+                            (occurrence, trigger_id, blueprint_id, task_id, created_at, include_tasks)
+                            VALUES (?, ?, ?, ?, ?, ?)""",
+                         (context.occurrence_id, trigger, blueprint_id, task_id, _utc_now(), payload.get("include_tasks") is True))
         return {"task_id": task_id}
 
     @staticmethod
     def _open_tasks(conn) -> str:
-        """The agent has no tools, so what it should know travels with the task. Earlier scheduled tasks are left out."""
+        """Render a bounded list for the model only. Earlier scheduled tasks are left out."""
         rows = conn.execute("""SELECT title, status, priority, created_at FROM tasks WHERE status NOT IN ('done', 'cancelled')
                                AND id NOT IN (SELECT task_id FROM device_agent_appointments)""").fetchall()
         rows.sort(key=lambda row: (PRIORITY_RANK[row["priority"]], row["created_at"]))

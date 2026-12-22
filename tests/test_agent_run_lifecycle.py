@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 import mile201.agent_runs as agent_runs
+from mile201 import routines
 from mile201.agent_runs import AgentRuns
 from mile201.blueprints import BlueprintStore
 from mile201.db import Mile201DB
@@ -23,6 +24,10 @@ def claimed_run(tmp_path):
     with db._connect() as conn:
         conn.execute("INSERT INTO device_credentials VALUES ('peer', 'Peer', 'digest', '', NULL)")
         conn.execute("INSERT INTO device_blueprints (device_id, name, version) VALUES ('peer', 'agent', 1)")
+        store.record(conn, 1, 1, {"title": "Agent", "persona_prompt": "Role"})
+        conn.execute("""INSERT INTO device_agent_profiles
+                        (blueprint_id, profile_version, blueprint_version, backend, model, configured_at,
+                         memory_mode, allow_task_context) VALUES (1, 1, 1, 'ollama', 'model', '', 'private', 0)""")
         run = runs._claim_run(conn, 1, "request-id", task)
     runs.open()
     try:
@@ -37,7 +42,8 @@ def test_stop_during_prompt_preparation_skips_the_model(claimed_run, monkeypatch
     monkeypatch.setattr(runs.store, "revision", lambda *_: {"snapshot": snapshot})
     calls = []
 
-    def prompt(_):
+    def prompt(_, *, device, mode):
+        assert (device, mode) == ("peer", "private")
         runs.stop("peer", 1, generation)
         return ""
 
@@ -162,3 +168,30 @@ def test_readmes_explain_shared_assignment_and_manual_restart():
     }.items():
         lines = (root / name).read_text(encoding="utf-8").splitlines()
         assert any(all(phrase in line for phrase in phrases) for line in lines), name
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n", "\r", "\u2028"])
+@pytest.mark.parametrize("count", [0, 1, 3, 40, 42])
+def test_legacy_task_context_removes_only_the_serialized_section(eol, count):
+    # Frozen format produced by schema 7/8. Keep independent of the current renderer.
+    rows = [f"- Aufgabe {n} (Priorität normal, wartet auf Prüfung, seit 01.04.2025)" for n in range(min(count, 40))]
+    if count > 40:
+        rows.append(f"- … und {count - 40} weitere")
+    block = eol * 2 + f"Offene Aufgaben ({count}):" + eol + eol.join(rows or ["- keine"])
+    prefix = f"Arbeite gründlich.{eol}- Erste Anweisung."
+    suffix = f"{eol}- Ergänzung des Nutzers.{eol}{eol}Zweite Anweisung."
+    assert routines._without_legacy_task_list(prefix + block + suffix) == prefix + suffix
+    assert routines._without_legacy_task_list(prefix + block) == prefix
+    assert routines._without_legacy_task_list(prefix + suffix) == prefix + suffix
+
+
+def test_legacy_task_context_mixed_line_endings_and_ambiguous_boundaries():
+    row = "- Beispiel (Priorität kritisch, in Arbeit, seit 02.03.2026)"
+    block = "\nOffene Aufgaben (1):\r\n" + row
+    assert routines._without_legacy_task_list("Vorher" + block + "\rDanach") == "Vorher\rDanach"
+    for broken in ("\n" + row, "\n" + row + block, block.replace("Offene", "Andere"),
+                   block + block, block + "\n" + row, block.replace("(1)", "(2)"),
+                   block.replace("(1)", "(0)"), block + "\n- … und 2 weitere",
+                   block.replace("(1)", "(41)"), block.replace("seit", "ab")):
+        with pytest.raises(agent_runs.AmbiguousLegacyTaskList):
+            routines._without_legacy_task_list("Vorher" + broken + "\nDanach")
