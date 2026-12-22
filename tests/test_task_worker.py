@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -140,6 +141,118 @@ def test_a_damaged_agent_does_not_stop_the_others(worker_host, damaged_works):
         _round(client)
         _wait_for(lambda: _read(client, task)["status"] == "review")
         assert _read(client, broken)["status"] == "open"
+
+
+def test_only_the_workspace_owner_can_start_manually(worker_host):
+    app, calls, _ = worker_host
+    with local_client(app()) as first:
+        owner = device_headers(first)
+        first.headers.update(owner)
+        agent = _agent(first)
+        task = _task(first, "Next")
+        payload = {"expected_version": 1, "configuration_version": first.get(AGENTS).json()["configuration_version"],
+                   "start_request_id": "r" * 32}
+        with local_client(app()) as second:
+            refused = second.post(f"{BLUEPRINTS}/{agent}/start", headers=owner, json=payload)
+            assert refused.status_code == 409
+            assert refused.json()["detail"].startswith("agent_run_workspace_busy")
+            assert _read(first, task)["status"] == "open"
+            assert not calls
+            assert first.post(f"{BLUEPRINTS}/{agent}/start", json=payload).status_code == 200
+            _run(first, agent, task, state="completed")
+            # A replay is an existing receipt, not another claim.
+            assert second.post(f"{BLUEPRINTS}/{agent}/start", headers=owner, json=payload).status_code == 200
+            assert len(calls) == 1
+            first.app.state.routines.runs.close()
+            _wait_for(lambda: second.app.state.routines.runs.holds_workspace)
+            later = _task(first, "Later")
+            second.headers.update(owner)
+            payload["start_request_id"] = "t" * 32
+            assert second.post(f"{BLUEPRINTS}/{agent}/start", json=payload).status_code == 200
+            _run(second, agent, later, state="completed")
+            assert [prompt for _, prompt in calls] == ["Next", "Later"]
+
+
+@pytest.mark.parametrize("changed", ["profile", "task"])
+def test_worker_discards_stale_selection_after_large_scan(worker_host, monkeypatch, changed):
+    app, calls, _ = worker_host
+    with local_client(app()) as client:
+        client.headers.update(device_headers(client))
+        agent = _agent(client, auto_work=True)
+        task = _task(client, "Next")
+        runs = client.app.state.routines.runs
+        with runs.db._connect() as seed:
+            seed.executemany(
+                """INSERT INTO tasks(title, assignee, created_at, updated_at) VALUES (?, 'elsewhere', '2026', '2026')""",
+                ((str(i),) for i in range(5000)),
+            )
+        select = runs.next_tasks
+
+        def change_during_scan(conn, agents, **options):
+            selected = select(conn, agents, **options)
+            assert selected[agent]["id"] == task
+            with runs.db._connect(timeout=0) as writer:
+                if changed == "profile":
+                    writer.execute("UPDATE device_agent_profiles SET auto_work=0 WHERE blueprint_id=?", (agent,))
+                else:
+                    writer.execute("UPDATE tasks SET title='Edited', version=version+1 WHERE id=?", (task,))
+            return selected
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runs, "next_tasks", change_during_scan)
+            _round(client)
+        assert _read(client, task)["status"] == "open"
+        with runs.store.transaction() as conn:
+            assert not conn.execute("SELECT 1 FROM device_agent_runs").fetchone()
+        assert not calls
+        _round(client)
+        if changed == "profile":
+            assert not calls and _read(client, task)["status"] == "open"
+        else:
+            _run(client, agent, task, state="completed")
+            assert [prompt for _, prompt in calls] == ["Edited"]
+
+
+@pytest.mark.parametrize("outcome", [
+    "manual_close", "manual_release", "worker_close", "worker_disconnect", "worker_cancel", "worker_busy",
+])
+def test_claim_rollback_before_commit(worker_host, monkeypatch, outcome):
+    app, calls, _ = worker_host
+    with local_client(app()) as client:
+        client.headers.update(device_headers(client))
+        agent = _agent(client, auto_work=True)
+        task = _task(client, "Next")
+        runs = client.app.state.routines.runs
+        claim = runs._claim_run
+
+        def interrupt(conn, *args):
+            run = claim(conn, *args)
+            if outcome == "worker_busy":
+                raise sqlite3.OperationalError("database is locked")
+            if outcome == "manual_release":
+                runs._host.rollback()  # The connection still exists, but its exclusive transaction ended.
+            elif outcome == "worker_disconnect":
+                runs._host.close()
+            elif outcome == "worker_cancel":
+                client.app.state.routines._closed.set()
+            else:
+                runs.close()
+            return run
+
+        monkeypatch.setattr(runs, "_claim_run", interrupt)
+        if outcome.startswith("manual_"):
+            response = client.post(f"{BLUEPRINTS}/{agent}/start", json={
+                "expected_version": 1, "configuration_version": client.get(AGENTS).json()["configuration_version"],
+                "start_request_id": "s" * 32,
+            })
+            assert response.status_code == 409
+            assert response.json()["detail"].startswith("agent_run_workspace_busy")
+        else:
+            _round(client)
+        assert _read(client, task)["status"] == "open"
+        with runs.store.transaction() as conn:
+            assert not conn.execute("SELECT 1 FROM device_agent_runs").fetchone()
+        assert not calls
 
 
 def test_worker_claim_is_atomic_and_disable_stops_new_claims(worker_host):

@@ -34,6 +34,7 @@ MAX_RESULT_CHARS = 100_000
 PRIORITY_RANK = {"critical": 0, "high": 1, "normal": 2, "low": 3}
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
 AGENT_ID = re.compile(r"system-blueprint-[0-9]+")
+WORKSPACE_BUSY = "agent_run_workspace_busy: Dieser Host hält die Arbeitsbereichssperre nicht."
 NO_TASK = ("agent_run_no_task_assigned: Keine offene Aufgabe zugewiesen. Trage im Taskboard bei einer offenen "
            "Aufgabe als Zuständigen „{names}“ ein.")  # The shared GUI shows this text as it is.
 log = logging.getLogger(__name__)
@@ -73,6 +74,7 @@ class AgentRuns:
         self._host: sqlite3.Connection | None = None
         self._closing = threading.Event()
         self._closed = threading.Event()
+        self._handoff = threading.RLock()  # Never take _settling while holding a database write lock.
         self._settling = threading.Lock()  # A run ends once: by its own result or by a person who stops it.
         self._storing = threading.Condition()
         self._unstored = 0  # Finished answers that wait to be stored. A stopped run may still have one.
@@ -90,7 +92,11 @@ class AgentRuns:
 
     @property
     def holds_workspace(self) -> bool:
-        return self._host is not None
+        with self._handoff:
+            try:
+                return self._host is not None and self._host.in_transaction
+            except sqlite3.ProgrammingError:  # The lock connection was closed.
+                return False
 
     def close(self) -> None:
         self._closing.set()
@@ -98,7 +104,7 @@ class AgentRuns:
             self._storing.wait_for(lambda: not self._unstored, SETTLEMENT_GRACE_SECONDS)
         self._closed.set()
         # Drain the final short SQLite attempt before releasing the workspace.
-        with self._settling:
+        with self._settling, self._handoff:
             if self._host:
                 self._host.close()
                 self._host = None
@@ -112,7 +118,7 @@ class AgentRuns:
         except sqlite3.OperationalError:
             host.close()
             return False
-        with self._settling:
+        with self._handoff:
             if self._closing.is_set():
                 host.close()
                 return False
@@ -120,7 +126,6 @@ class AgentRuns:
         return True
 
     def _wait_for_host(self) -> None:
-        # ponytail: if this second host dies during a run of its own, that run waits for the next host start.
         while not self._closed.wait(1):
             if self._claim():
                 return self._until_written(self._recover)
@@ -166,6 +171,8 @@ class AgentRuns:
                                  (blueprint_id, request_id)).fetchone()
             if prior:
                 return self._response(prior)
+            if self._closing.is_set() or not self.holds_workspace:
+                raise HTTPException(409, WORKSPACE_BUSY)
             agents = self.store.agents(conn, device)
             agent = next((item for item in agents if item["blueprint_id"] == blueprint_id), None)
             if agent is None:
@@ -182,13 +189,17 @@ class AgentRuns:
             if task is None:
                 raise HTTPException(409, NO_TASK.format(names=f"system-blueprint-{blueprint_id}“ oder „{agent['name']}"))
             run = self._claim_run(conn, blueprint_id, request_id, task)
+            if not self._commit_if_owner(conn):
+                raise HTTPException(409, WORKSPACE_BUSY)
         return self._launch(run, active, agent["blueprint_version"])
 
     def work_once(self, closing: threading.Event) -> None:
         """Claim one assigned task using the current profiles and the shared run slot."""
         if closing.is_set() or not self.holds_workspace or self.chat.active.unavailable:
             return
-        with self.store.transaction(write=True) as conn:
+        # WAL keeps the profile and task scan on a single read snapshot. SQLite only
+        # upgrades it at the INSERT, and only if no other writer changed the snapshot.
+        with self.store.transaction() as conn:
             if closing.is_set() or not self.holds_workspace or conn.execute(
                 "SELECT 1 FROM device_agent_runs WHERE state='running'",
             ).fetchone():
@@ -213,7 +224,18 @@ class AgentRuns:
                     continue
                 if closing.is_set() or not self.holds_workspace:
                     return
-                run = self._claim_run(conn, blueprint_id, uuid.uuid4().hex, task)
+                try:
+                    run = self._claim_run(conn, blueprint_id, uuid.uuid4().hex, task)
+                    if not self._commit_if_owner(conn, closing):
+                        return
+                except sqlite3.OperationalError as exc:
+                    # SQLITE_BUSY or BUSY_SNAPSHOT: select afresh on the next poll.
+                    # Python 3.10 does not expose sqlite_errorcode yet.
+                    code = getattr(exc, "sqlite_errorcode", None)
+                    if (code is not None and code & 255 == 5) or (code is None and str(exc) == "database is locked"):
+                        conn.rollback()
+                        return
+                    raise
                 break
             else:
                 return
@@ -226,6 +248,15 @@ class AgentRuns:
         except (HTTPException, ValueError):
             return False
         return True
+
+    def _commit_if_owner(self, conn: sqlite3.Connection, closing: threading.Event | None = None) -> bool:
+        """The next host must see the claim during recovery, or there must be no claim."""
+        with self._handoff:
+            if self._closing.is_set() or (closing is not None and closing.is_set()) or not self.holds_workspace:
+                conn.rollback()
+                return False
+            conn.commit()
+            return True
 
     def _claim_run(self, conn, blueprint_id: int, request_id: str, task) -> dict:
         run = {"generation": uuid.uuid4().hex, "service_instance": self.instance, "blueprint_id": blueprint_id,
