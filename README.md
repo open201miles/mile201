@@ -233,8 +233,9 @@ edit and delete one-time, daily, interval and cron definitions. They are stored 
 `mile201.scheduler.db`, which the host creates at startup. A definition with the executor
 `agent` names an agent of the same device and an order (`title`, `text`, optional
 `include_tasks`). At each appointment the host creates one task for this agent and starts
-it. The task text carries the date and, with `include_tasks`, the list of open tasks,
-because agents have no tools. The result waits in the task for review.
+it. The task text includes the date. To add the current list of open tasks to the model input,
+enable both `include_tasks` on the schedule and `allow_task_context` on the agent. The host checks
+both at execution time. It keeps the list out of the shared task description.
 
 - An appointment creates its task once, also after a crash or a restart.
 - Of several missed appointments only the last one is made up for, and none from before
@@ -296,8 +297,9 @@ leaves the agent on its old version until you update it. Deleting the role remov
 `Lokal starten` (`POST /api/agent-studio/blueprints/{id}/start`) takes the oldest open task of the
 highest priority whose assignee is the agent's ID (`system-blueprint-<id>`) or the name or title of its
 role (case and surrounding spaces ignored). A name that two agents of the device share names neither.
-The model answers once with the saved role prompt. The answer is appended to the task description
-below a separator line with the agent name and time, and the task moves to `review`. A person accepts
+The model answers once with the saved role prompt. The task moves to `review`.
+If the prompt included notes or the scheduled task list, the answer stays in the owner's run receipt.
+Otherwise the host appends it below the agent name and time on the task. A person accepts
 it, the agent never sets `done`. Unassigned tasks and tasks assigned to someone else are never touched.
 
 Automatic work is off by default. To enable it for an agent, its paired device sets
@@ -308,12 +310,25 @@ Setting `execution.auto_work: false` stops new claims. The existing stop action 
 run. Scheduled tasks stay with their triggers, and tasks with a run receipt can be restarted manually.
 Tasks are shared across paired devices, so any paired device can assign one to an enabled agent, and interrupted tasks stay open for manual restart.
 
-**Agent memory:** Short notes an agent always follows, such as "Answer in bullet points". Add them with
-`POST /api/agents/system-blueprint-<id>/memory` (`content`, up to 1,000 characters, 8,000 per agent).
-They are added to the role prompt of every run. An agent sees only its own notes and cannot change them.
-Deleting the role deletes its notes. This needs the module `usmc` from commit `1eafc88` or later; without it,
-agents run without notes. The notes are stored in `mile201.db.memory.db` next to the workspace database.
-Back up both files together.
+**Agent permissions** belong to the paired device that configured the agent. On `/materialize`,
+set `memory_mode` and `allow_task_context` alongside `execution`. New agents and changed role
+bindings start with `none` and `false` unless the owner explicitly grants access. Existing agents keep
+private access on upgrade. Only a verified active schedule that already requested the list preserves that
+separate opt-in. Templates, tasks and the model cannot grant access.
+
+- `none` reads no notes. `private` reads this agent's notes. `shared` reads notes shared by agents of
+  this device in this workspace. `both` supplies the two sources separately. Only the owner writes notes.
+- `GET /api/system/core-agents` lists `memory_modes`, `memory_unavailable_reason`, the current grants
+  and `configuration_version`. Change one or both permissions using this version and
+  `POST /api/agents/system-blueprint-<id>/memory-mode`. Stop an active run before changing permissions.
+  Revoking access keeps the notes. Shared access requires USMC with `read_agent_context`.
+- Use `GET` or `POST /api/agents/system-blueprint-<id>/memory` (`content`, up to 1,000 characters
+  per note and 8,000 per scope). For a shared note add `?scope=shared`, also for `DELETE .../memory/<entry>`.
+  Otherwise the scope is private. Deleting a role removes only its private notes. Back up
+  `mile201.db.memory.db` together with `mile201.db`.
+- Current task text and the bound role remain inputs even with both permissions off. Check old and
+  manually entered shared text separately. The role chat keeps its own history. When `metadata.agent_run`
+  reports `result_private`, the owning device gets `result_available: true` and can read the run below.
 
 - The GUI shows the start button only when `GET /api/system/core-agents` reports `runtime_verified: true`
   for the agent. That needs the local chat model, `201miles-chat` and a role kind `hintergrund_worker`,
@@ -354,7 +369,8 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Append a session message |
 | `GET`, `POST` | `/api/notes` | `:8000` | List, search or create notes of the paired device |
 | `POST` | `/api/notes/{id}/archive`, `/api/notes/{id}/unarchive` | `:8000` | Archive or restore a note |
-| `GET`, `POST` | `/api/agents/{id}/memory` | `:8000` | Read or add the notes an agent always follows |
+| `POST` | `/api/agents/{id}/memory-mode` | `:8000` | Set the agent's memory and task-list grants |
+| `GET`, `POST` | `/api/agents/{id}/memory` | `:8000` | Read or add notes in one permitted scope |
 | `DELETE` | `/api/agents/{id}/memory/{entry}` | `:8000` | Delete one of these notes |
 | `GET`, `POST` | `/api/agent-triggers` | `:8000` | List or create schedule definitions (managed, not run) |
 | `GET`, `PUT`, `DELETE` | `/api/agent-triggers/{id}` | `:8000` | Read, edit or delete a definition with `expected_version` CAS |

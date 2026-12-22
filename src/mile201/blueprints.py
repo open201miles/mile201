@@ -173,6 +173,18 @@ class BlueprintStore:
         return row
 
     @staticmethod
+    def active_profile(conn, blueprint_id: int, *, device: str | None = None):
+        """Resolve the current bound role and its grants under a live device credential."""
+        row = conn.execute(
+            """SELECT p.*, b.device_id FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
+               JOIN device_credentials d ON d.id=b.device_id
+               WHERE b.id=? AND b.deleted=0 AND d.revoked_at IS NULL""", (blueprint_id,),
+        ).fetchone()
+        if row is None or (device is not None and row["device_id"] != device):
+            raise HTTPException(404, "blueprint_not_found")
+        return row
+
+    @staticmethod
     def revision(conn, blueprint_id: int, version: int) -> dict:
         row = conn.execute("SELECT * FROM device_blueprint_revisions WHERE blueprint_id=? AND version=?",
                            (blueprint_id, version)).fetchone()
@@ -204,11 +216,13 @@ class BlueprintStore:
         for row in rows:
             snapshot = self.revision(conn, row["blueprint_id"], row["blueprint_version"])["snapshot"]
             reason = self.runner.reason(snapshot) if self.runner else RUNTIME_UNAVAILABLE
+            if self.runner and not reason:
+                reason = self.runner.memory.run_reason(row["memory_mode"])
             last = runs.get(row["blueprint_id"])
             running = last is not None and last["state"] == "running"
             agents.append({
                 **dict(row), **({"backend": config.backend, "model": config.model} if config else {}),
-                "auto_work": bool(row["auto_work"]),
+                "auto_work": bool(row["auto_work"]), "allow_task_context": row["allow_task_context"] == 1,
                 "id": f"system-blueprint-{row['blueprint_id']}", "name": snapshot["title"],
                 "description": snapshot["description"], "persona_role": snapshot["persona_role"],
                 "chat_slot_id": chat_slot_id(snapshot), "model_fallbacks": [], "mode": "safe",

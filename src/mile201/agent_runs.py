@@ -1,7 +1,7 @@
 """Runs an agent a paired device set up: it works on one task assigned to it with the local chat model.
 
-The agent gets no tools. It answers once with its saved role prompt, and the answer is appended to the task, which
-then waits for a person in review. A run that dies with the host is marked interrupted on the next start and its
+The agent gets no tools. It answers once with its saved role prompt. Answers based on protected context stay in
+the owner's run receipt. The task then waits for a person in review. A run that dies with the host is marked interrupted on the next start and its
 task is open again.
 """
 
@@ -62,6 +62,7 @@ def _append(description: str, header: str, body: str) -> tuple[str, bool]:
 class AgentRuns:
     def __init__(self, db: Mile201DB, store: BlueprintStore, chat: ChatProvider, memory: AgentMemory) -> None:
         self.db, self.store, self.chat, self.memory = db, store, chat, memory
+        self.scheduled_context = None  # Routines supplies a checked renderer for actual appointments.
         self.instance = uuid.uuid4().hex
         self._host: sqlite3.Connection | None = None
         self._closing = threading.Event()
@@ -168,7 +169,10 @@ class AgentRuns:
             if agent["runtime_reason_code"]:
                 raise HTTPException(409, agent["runtime_reason_code"])
             task = self.next_tasks(conn, agents).get(blueprint_id) if task_id is None else conn.execute(
-                "SELECT id, version FROM tasks WHERE id=? AND status='open'", (task_id,)).fetchone()
+                """SELECT t.id, t.version FROM tasks t JOIN device_agent_appointments a ON a.task_id=t.id
+                   WHERE t.id=? AND t.status='open' AND a.blueprint_id=? AND a.occurrence=?
+                   AND t.assignee='system-blueprint-' || a.blueprint_id""", (task_id, blueprint_id, request_id),
+            ).fetchone()
             if task is None:
                 raise HTTPException(409, NO_TASK.format(names=f"system-blueprint-{blueprint_id}“ oder „{agent['name']}"))
             run = self._claim_run(conn, blueprint_id, request_id, task)
@@ -184,12 +188,13 @@ class AgentRuns:
             ).fetchone():
                 return
             rows = conn.execute(
-                """SELECT p.blueprint_id, p.blueprint_version, p.auto_work
+                """SELECT p.blueprint_id, p.blueprint_version, p.auto_work, p.memory_mode
                    FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
                    JOIN device_credentials d ON d.id=b.device_id
                    WHERE b.deleted=0 AND d.revoked_at IS NULL""",
             ).fetchall()
-            enabled = {row["blueprint_id"]: row["blueprint_version"] for row in rows if row["auto_work"]}
+            enabled = {row["blueprint_id"]: row["blueprint_version"] for row in rows
+                       if row["auto_work"] and not self.memory.run_reason(row["memory_mode"])}
             if not enabled:
                 return
             agents = [{**dict(row), "id": f"system-blueprint-{row['blueprint_id']}"} for row in rows if self._readable(conn, row)]
@@ -264,15 +269,28 @@ class AgentRuns:
     # -- the run -------------------------------------------------------------------------------------------
     def _execute(self, generation: str, active: ActiveChat, version: int) -> None:
         state, code, text = "blocked", "agent_run_failed", "Der Lauf ist an einem internen Fehler gescheitert."
-        name = "Agent"
+        name, protected = "Agent", False
         try:
             with self.store.transaction() as conn:
-                run = conn.execute("SELECT * FROM device_agent_runs WHERE generation=?", (generation,)).fetchone()
-                snapshot = self.store.revision(conn, run["blueprint_id"], version)["snapshot"]  # As checked at the start.
-            name = snapshot["title"]
-            task = self.db.get_task(run["task_id"])
-            prompt = f"{task['title']}\n\n{task['description']}".strip()
-            persona = snapshot["persona_prompt"] + self.memory.prompt(run["blueprint_id"])
+                run = conn.execute("SELECT * FROM device_agent_runs WHERE generation=? AND state='running'",
+                                   (generation,)).fetchone()
+                if not run:
+                    return
+                profile = self.store.active_profile(conn, run["blueprint_id"])
+                if profile["blueprint_version"] != version:
+                    raise HTTPException(409, "agent_profile_configuration_conflict")
+                snapshot = self.store.revision(conn, run["blueprint_id"], version)["snapshot"]
+                name = snapshot["title"]
+                task = self.db.get_task(run["task_id"])
+                description, extra = task["description"], ""
+                if self.scheduled_context:
+                    description, extra = self.scheduled_context(conn, run, profile, description)
+                notes = ""
+                if profile["memory_mode"] != "none":
+                    notes = self.memory.prompt(run["blueprint_id"], device=profile["device_id"], mode=profile["memory_mode"])
+                protected = bool(notes or extra)
+            prompt = f"{task['title']}\n\n{description}{extra}".strip()
+            persona = snapshot["persona_prompt"] + notes
             runtime = active.module.ChatRuntime  # The task text is never cut to fit: too long is a reason to block.
             if len(prompt) > getattr(runtime, "MAX_MESSAGE_CHARS", 16_000) or len(persona) + len(prompt) + 2_000 > runtime.MAX_CONTEXT_CHARS:
                 code, text = "agent_run_task_too_long", "Die Aufgabe ist für das Modell zu lang. Kürze den Text oder teile die Aufgabe."
@@ -282,6 +300,11 @@ class AgentRuns:
                         running = conn.execute(
                             "SELECT 1 FROM device_agent_runs WHERE generation=? AND state='running'", (generation,),
                         ).fetchone()
+                        if running:
+                            current = self.store.active_profile(conn, run["blueprint_id"])
+                            for key in ("device_id", "blueprint_version", "memory_mode", "allow_task_context"):
+                                if current[key] != profile[key]:
+                                    raise HTTPException(409, "agent_profile_configuration_conflict")
                     if running and not self._closing.is_set():
                         return await ask_model(active.module, LoopbackModel(active.config, None), persona, prompt, generation)
                     return None
@@ -304,7 +327,7 @@ class AgentRuns:
                 code, text = "agent_run_memory_unavailable", "Die Merksätze des Agenten waren nicht lesbar."
         except Exception:  # The run must end in a state a person can see, whatever went wrong.
             pass
-        self._finish(generation, state, code, text, name)
+        self._finish(generation, state, code, text, name, protected)
 
     def _finish(self, *result) -> None:
         def attempt() -> None:  # The lock is free between two attempts: a person can stop the run meanwhile.
@@ -321,19 +344,23 @@ class AgentRuns:
                 self._unstored -= 1
                 self._storing.notify_all()
 
-    def _settle(self, generation: str, state: str, code: str | None, text: str, name: str = "Agent") -> None:
+    def _settle(self, generation: str, state: str, code: str | None, text: str, name: str = "Agent",
+                protected: bool = False) -> None:
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         header = f"\n\n--- {name} · {stamp} ---\n"
+        private = protected and state == "completed"
         body = text if state == "completed" else f"Blockiert: {text}"
+        if private:  # The model can quote any part of its input. Never publish that answer on the shared board.
+            body = "Die Antwort ist im Laufbeleg des Geräts verfügbar, das diesen Agenten eingerichtet hat."
 
-        def settle(task: dict) -> dict | None:
+        def settle(task: dict) -> dict:
+            # Only the running DB record below can settle a run. Shared metadata is not a receipt.
             metadata = _metadata(task)
-            previous = metadata.get("agent_run")
-            if isinstance(previous, dict) and previous.get("run") == generation:  # A previous host wrote the task.
-                return None
             description, cut = _append(task["description"], header, body)
             note = {"run": generation, "state": state, "error_code": code, "reason": None if state == "completed" else text,
                     "result_cut": cut}
+            if private:
+                note.update(result_private=True, worker_id=f"system-blueprint-{run['blueprint_id']}")
             changes = {"description": description, "metadata": {**metadata, "agent_run": note}}
             if task["status"] == "in_progress":  # A person who moved the task meanwhile keeps their status.
                 changes["status"] = "review" if state == "completed" else "blocked"
@@ -342,7 +369,7 @@ class AgentRuns:
         with self.db._connect(timeout=SETTLEMENT_RETRY_SECONDS) as conn:
             conn.execute("BEGIN IMMEDIATE")
             run = conn.execute(
-                "SELECT task_id FROM device_agent_runs WHERE generation=? AND state='running'", (generation,),
+                "SELECT task_id, blueprint_id FROM device_agent_runs WHERE generation=? AND state='running'", (generation,),
             ).fetchone()
             if run:
                 self._revise(conn, run["task_id"], settle)
@@ -396,6 +423,30 @@ class AgentRuns:
         return self.read(device, blueprint_id, generation)
 
     # -- what the GUI reads --------------------------------------------------------------------------------
+    def mark_available_results(self, device: str | None, tasks: list[dict]) -> None:
+        """Only show a receipt link for a completed run bound to this task and authenticated owner."""
+        candidates = {}
+        for task in tasks:
+            note = _metadata(task).get("agent_run")
+            if isinstance(note, dict):
+                note.pop("result_available", None)  # Metadata can be supplied by any paired device.
+                if note.get("result_private") is True and note.get("state") == "completed":
+                    candidates[task["id"]] = note
+        if not candidates or not device:
+            return
+        marks = ",".join("?" for _ in candidates)
+        with self.store.transaction() as conn:
+            rows = conn.execute(
+                f"""SELECT r.task_id, r.generation, r.blueprint_id FROM device_agent_runs r
+                    JOIN device_blueprints b ON b.id=r.blueprint_id
+                    WHERE b.device_id=? AND r.task_id IN ({marks}) AND r.state='completed' AND r.result IS NOT NULL""",
+                (device, *candidates),
+            )
+            for row in rows:
+                note = candidates[row["task_id"]]
+                if note.get("run") == row["generation"] and note.get("worker_id") == f"system-blueprint-{row['blueprint_id']}":
+                    note["result_available"] = True
+
     @staticmethod
     def _response(run) -> dict:
         terminal = run["state"] != "running"

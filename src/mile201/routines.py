@@ -20,7 +20,7 @@ from fastapi import HTTPException
 
 from mile201.agent_runs import PRIORITY_RANK, AgentRuns
 from mile201.db import _utc_now
-from mile201.scheduler import AGENT_EXECUTOR, SchedulerConfiguration
+from mile201.scheduler import AGENT_EXECUTOR, SchedulerConfiguration, SchedulerUnavailable
 
 POLL_SECONDS = 10.0
 CATCH_UP_STEPS = 500  # Missed appointments looked at per round. The rest follows in the next round.
@@ -49,6 +49,53 @@ class Routines:
             registry.register_contextual(AGENT_EXECUTOR, self._appoint)
             self._registry = registry
         scheduler.routines = self
+        self._migrate_task_context()
+        runs.scheduled_context = self._scheduled_context
+
+    def _migrate_task_context(self) -> None:
+        """Only legacy agents with a verified active task-list schedule keep that opt-in."""
+        with self.runs.store.transaction() as conn:
+            if not conn.execute("SELECT 1 FROM device_agent_profiles WHERE allow_task_context IS NULL").fetchone():
+                return
+        allowed = set()
+        if self.scheduler.module_reason is None:
+            try:
+                triggers = self.scheduler._project(self.scheduler.store(), "list")["triggers"]
+                allowed = {item["agent_id"] for item in triggers if item["executor"] == AGENT_EXECUTOR
+                           and item["enabled"] and item["payload"].get("include_tasks") is True}
+            except (SchedulerUnavailable, self.scheduler.module.TriggerProjectionError, sqlite3.Error):
+                pass  # No verifiable opt-in. The device can grant it later.
+        with self.runs.store.transaction(write=True) as conn:
+            rows = conn.execute("SELECT blueprint_id FROM device_agent_profiles WHERE allow_task_context IS NULL").fetchall()
+            conn.executemany("UPDATE device_agent_profiles SET allow_task_context=? WHERE blueprint_id=?",
+                             [(f"system-blueprint-{row[0]}" in allowed, row[0]) for row in rows])
+
+    def _scheduled_context(self, conn, run, profile, description: str) -> tuple[str, str]:
+        """Resolve both grants at execution. Task metadata is never evidence of a schedule."""
+        appointment = conn.execute(
+            "SELECT * FROM device_agent_appointments WHERE task_id=?", (run["task_id"],),
+        ).fetchone()
+        if not appointment:
+            return description, ""
+        if appointment["include_tasks"] is None:
+            # Earlier hosts copied the system-generated list into the shared task. Do not feed it back.
+            description = re.split(r"\n\nOffene Aufgaben \([0-9]+\):\n- ", description, maxsplit=1)[0]
+            return description, ""
+        if (profile["allow_task_context"] != 1 or appointment["include_tasks"] != 1
+                or appointment["blueprint_id"] != run["blueprint_id"]
+                or self.scheduler.module_reason is not None):
+            return description, ""
+        try:
+            trigger = self.scheduler._project(
+                self.scheduler.store(), "get", identifier=appointment["trigger_id"],
+            )["trigger"]
+        except (SchedulerUnavailable, self.scheduler.module.TriggerProjectionError, sqlite3.Error):
+            return description, ""
+        if (trigger["executor"] == AGENT_EXECUTOR and trigger["enabled"] and not trigger.get("deleted")
+                and trigger["agent_id"] == f"system-blueprint-{run['blueprint_id']}"
+                and trigger["payload"].get("include_tasks") is True):
+            return description, self._open_tasks(conn)
+        return description, ""
 
     def open(self) -> None:
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -153,20 +200,20 @@ class Routines:
                 return {"skipped": "previous_task_unfinished"}
             text = (f"{payload['text'].strip()}\n\nHeute ist {WEEKDAYS[local.weekday()]}, {local:%d.%m.%Y}, "
                     f"{local:%H:%M} Uhr.")
-            if payload.get("include_tasks"):
-                text += self._open_tasks(conn)
             task_id = conn.execute(
                 """INSERT INTO tasks (title, description, status, priority, assignee, tags_json, metadata_json, version,
                                       created_at, updated_at) VALUES (?, ?, 'open', 'normal', ?, ?, ?, 1, ?, ?)""",
                 (f"{payload['title'].strip()} · {local:%d.%m.%Y}", text, payload["agent_id"],
                  json.dumps(["Zeitplan"]), json.dumps({"schedule": trigger}), _utc_now(), _utc_now())).lastrowid
-            conn.execute("INSERT INTO device_agent_appointments VALUES (?, ?, ?, ?, ?)",
-                         (context.occurrence_id, trigger, blueprint_id, task_id, _utc_now()))
+            conn.execute("""INSERT INTO device_agent_appointments
+                            (occurrence, trigger_id, blueprint_id, task_id, created_at, include_tasks)
+                            VALUES (?, ?, ?, ?, ?, ?)""",
+                         (context.occurrence_id, trigger, blueprint_id, task_id, _utc_now(), payload.get("include_tasks") is True))
         return {"task_id": task_id}
 
     @staticmethod
     def _open_tasks(conn) -> str:
-        """The agent has no tools, so what it should know travels with the task. Earlier scheduled tasks are left out."""
+        """Render a bounded list for the model only. Earlier scheduled tasks are left out."""
         rows = conn.execute("""SELECT title, status, priority, created_at FROM tasks WHERE status NOT IN ('done', 'cancelled')
                                AND id NOT IN (SELECT task_id FROM device_agent_appointments)""").fetchall()
         rows.sort(key=lambda row: (PRIORITY_RANK[row["priority"]], row["created_at"]))

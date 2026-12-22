@@ -635,6 +635,7 @@ def create_app(
     # ---- Tasks API ----------------------------------------------------
     @app.get("/api/tasks")
     def list_tasks(
+        request: Request,
         task_status: str | None = Query(default=None, alias="status"),
         priority: str | None = Query(default=None),
         limit: int = Query(default=100, ge=1, le=500),
@@ -644,10 +645,12 @@ def create_app(
             items = store.list_tasks(status=task_status, priority=priority, limit=limit, offset=offset)
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if runs:
+            runs.mark_available_results(request_device_id(request), items)
         return {"ok": True, "tasks": items, "total": len(items)}
 
     @app.post("/api/tasks", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_auth)])
-    def create_task(body: TaskCreateRequest) -> dict[str, Any]:
+    def create_task(body: TaskCreateRequest, request: Request) -> dict[str, Any]:
         if body.status not in VALID_TASK_STATUSES:
             raise HTTPException(status_code=422, detail=f"Unsupported task status: {body.status}")
         if body.priority not in VALID_TASK_PRIORITIES:
@@ -664,18 +667,22 @@ def create_app(
             )
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if runs:
+            runs.mark_available_results(request_device_id(request), [task])
         return {"ok": True, "task": task}
 
     @app.get("/api/tasks/{task_id}")
-    def get_task(task_id: int) -> dict[str, Any]:
+    def get_task(task_id: int, request: Request) -> dict[str, Any]:
         task = store.get_task(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail="task_not_found")
+        if runs:
+            runs.mark_available_results(request_device_id(request), [task])
         return {"ok": True, "task": task}
 
     @app.patch("/api/tasks/{task_id}", dependencies=[Depends(require_auth)])
     @app.put("/api/tasks/{task_id}", dependencies=[Depends(require_auth)])
-    def update_task(task_id: int, body: TaskUpdateRequest) -> dict[str, Any]:
+    def update_task(task_id: int, body: TaskUpdateRequest, request: Request) -> dict[str, Any]:
         try:
             updated = store.update_task(
                 task_id,
@@ -694,6 +701,8 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if updated is None:
             raise HTTPException(status_code=404, detail="task_not_found")
+        if runs:
+            runs.mark_available_results(request_device_id(request), [updated])
         return {"ok": True, "task": updated}
 
     # ---- Modules API --------------------------------------------------
@@ -938,6 +947,7 @@ def create_app(
                     ("GET", "/api/scheduler/status", "read"),
                     ("GET", "/api/system/workers/models", "read"),
                     ("GET", "/api/system/core-agents", "read"),
+                    ("POST", "/api/agents/{id}/memory-mode", "write"),
                     ("GET", "/api/chat-provider", "read"),
                     ("POST", "/api/agent-studio/synthesize-prompt", "read"),
                     ("GET", "/api/agent-studio/blueprints", "read"),

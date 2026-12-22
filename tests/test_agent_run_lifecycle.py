@@ -23,6 +23,10 @@ def claimed_run(tmp_path):
     with db._connect() as conn:
         conn.execute("INSERT INTO device_credentials VALUES ('peer', 'Peer', 'digest', '', NULL)")
         conn.execute("INSERT INTO device_blueprints (device_id, name, version) VALUES ('peer', 'agent', 1)")
+        store.record(conn, 1, 1, {"title": "Agent", "persona_prompt": "Role"})
+        conn.execute("""INSERT INTO device_agent_profiles
+                        (blueprint_id, profile_version, blueprint_version, backend, model, configured_at,
+                         memory_mode, allow_task_context) VALUES (1, 1, 1, 'ollama', 'model', '', 'private', 0)""")
         run = runs._claim_run(conn, 1, "request-id", task)
     runs.open()
     try:
@@ -37,7 +41,8 @@ def test_stop_during_prompt_preparation_skips_the_model(claimed_run, monkeypatch
     monkeypatch.setattr(runs.store, "revision", lambda *_: {"snapshot": snapshot})
     calls = []
 
-    def prompt(_):
+    def prompt(_, *, device, mode):
+        assert (device, mode) == ("peer", "private")
         runs.stop("peer", 1, generation)
         return ""
 

@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 TASK_DESCRIPTION_LIMIT = 20_000  # What the task API accepts.
 
 VALID_TASK_STATUSES = ("open", "in_progress", "blocked", "review", "done", "cancelled")
@@ -339,13 +339,28 @@ class Mile201DB:
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(device_agent_profiles)")}
             if "auto_work" not in columns:
                 conn.execute("ALTER TABLE device_agent_profiles ADD COLUMN auto_work INTEGER NOT NULL DEFAULT 0")
+            if "memory_mode" not in columns:
+                conn.execute("""ALTER TABLE device_agent_profiles ADD COLUMN memory_mode TEXT NOT NULL DEFAULT 'none'
+                                CHECK (memory_mode IN ('none','private','shared','both'))""")
+                # Only pre-existing profiles used private notes before grants were introduced.
+                conn.execute("UPDATE device_agent_profiles SET memory_mode='private'")
+            if "allow_task_context" not in columns:
+                # NULL marks a legacy profile until its current schedules have been checked once.
+                conn.execute("""ALTER TABLE device_agent_profiles ADD COLUMN allow_task_context INTEGER
+                                CHECK (allow_task_context IN (0,1))""")
+            appointments = {row["name"] for row in conn.execute("PRAGMA table_info(device_agent_appointments)")}
+            if "include_tasks" not in appointments:
+                # NULL identifies old appointments whose descriptions may contain a generated task list.
+                conn.execute("""ALTER TABLE device_agent_appointments ADD COLUMN include_tasks INTEGER
+                                CHECK (include_tasks IN (0,1))""")
             now = _utc_now()
             conn.executemany(
                 "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
                 [(1, "initial_core_schema", now), (2, "isolated_gui_chat_turns", now),
                  (3, "local_device_auth", now), (4, "device_role_blueprints", now),
                  (5, "device_agent_profiles", now), (6, "device_agent_runs", now),
-                 (7, "device_agent_appointments", now), (8, "agent_auto_work", now)],
+                 (7, "device_agent_appointments", now), (8, "agent_auto_work", now),
+                 (9, "device_agent_permissions", now)],
             )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             for key, value in DEFAULT_KV_STATE.items():

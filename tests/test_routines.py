@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from test_agent_profiles import _grants
 from test_agent_runs import TASKS, _agent, _app, _model_busy, _task, _task_now, model_server
 from test_app import device_headers, local_client
 from test_blueprints import BLUEPRINTS
@@ -66,6 +67,7 @@ def _last(client, identifier=BRIEFING):
 def test_a_due_schedule_gives_its_agent_one_task_and_the_agent_works_on_it(workspace):
     with _host(workspace) as (client, owner, calls, _):
         agent = _agent(client, owner)
+        assert _grants(client, owner, agent, allow_task_context=True).json()["memory_mode"] == "none"
         _task(client, owner, "Rechnung\nschreiben", "", priority="high")
         _task(client, owner, "Erledigt", "", status="done")
         _schedule(client, owner, agent, payload={"title": "Morgenbriefing", "text": "Fasse zusammen.", "include_tasks": True})
@@ -81,6 +83,8 @@ def test_a_due_schedule_gives_its_agent_one_task_and_the_agent_works_on_it(works
         task, = _tasks(client)
         done = _ended(client, task["id"])
         assert done["status"] == "review" and done["assignee"] == f"system-blueprint-{agent}" and len(calls) == 1
+        assert "Offene Aufgaben" not in done["description"] and "Rechnung" not in done["description"]
+        assert done["metadata"]["agent_run"]["result_available"] is True
         prompt = calls[0]["messages"][-1]["content"]
         assert "Fasse zusammen." in prompt and "Heute ist " in prompt and "Erledigt" not in prompt
         assert "Offene Aufgaben (1):\n- Rechnung schreiben (Priorität hoch, offen, seit " in prompt
@@ -278,3 +282,56 @@ def test_a_second_host_on_the_workspace_leaves_the_schedules_alone(workspace, mo
         time.sleep(0.5)
         assert first.app.state.routines.runs.holds_workspace and not second.app.state.routines.runs.holds_workspace
         assert rounds == []
+
+
+@pytest.mark.parametrize("revoke", ["profile", "trigger", "ungranted"])
+def test_a_waiting_appointment_reads_no_list_after_revocation(workspace, monkeypatch, revoke):
+    with _host(workspace) as (client, owner, calls, _):
+        agent = _agent(client, owner)
+        _task(client, owner, "OTHER_TASK_TITLE", "")
+        if revoke != "ungranted":
+            assert _grants(client, owner, agent, allow_task_context=True).status_code == 200
+        payload = {"title": "Morgenbriefing", "text": "Zusammenfassen", "include_tasks": True}
+        _schedule(client, owner, agent, payload=payload)
+        service = client.app.state.routines
+        monkeypatch.setattr(service, "_open_tasks", lambda _conn: pytest.fail("No access to other tasks permitted"))
+        with monkeypatch.context() as pause:
+            pause.setattr(service, "_start_next", lambda _store: None)
+            _round(client, seconds=901)
+        task, = _tasks(client)
+        assert "OTHER_TASK_TITLE" not in task["description"] and not calls
+        if revoke == "profile":
+            assert _grants(client, owner, agent, allow_task_context=False).status_code == 200
+        elif revoke == "trigger":
+            change = {"expected_version": 1, "changes": {"payload": {**payload, "include_tasks": False}}}
+            assert client.put(f"{TRIGGERS}/{BRIEFING}", json=change).status_code == 200
+        _round(client, seconds=902)
+        assert _ended(client, task["id"])["status"] == "review"
+        assert "OTHER_TASK_TITLE" not in str(calls) and "Offene Aufgaben" not in str(calls)
+
+
+def test_legacy_task_list_grant_is_migrated_once_without_replaying_old_text(workspace, monkeypatch):
+    with _host(workspace) as (client, owner, calls, _):
+        service = client.app.state.routines
+        agent = _agent(client, owner)
+        other = _agent(client, owner, name="other", title="Other")
+        _schedule(client, owner, agent, payload={"title": "Morgenbriefing", "text": "Test", "include_tasks": True})
+        with service.db._connect() as conn:
+            conn.execute("UPDATE device_agent_profiles SET allow_task_context=NULL")  # Pre-upgrade profiles.
+        service._migrate_task_context()
+        assert _grants(client, owner, agent, memory_mode="none").json()["allow_task_context"] is True
+        assert _grants(client, owner, other, memory_mode="none").json()["allow_task_context"] is False
+        assert _grants(client, owner, agent, allow_task_context=False).status_code == 200
+        service._migrate_task_context()
+        assert _grants(client, owner, agent, memory_mode="none").json()["allow_task_context"] is False
+        with monkeypatch.context() as pause:
+            pause.setattr(service, "_start_next", lambda _store: None)
+            _round(client, seconds=901)
+        task, = _tasks(client)
+        with service.db._connect() as conn:
+            conn.execute("UPDATE device_agent_appointments SET include_tasks=NULL")
+            conn.execute("UPDATE tasks SET description=description || ? WHERE id=?",
+                         ("\n\nOffene Aufgaben (1):\n- HISTORICAL_TITLE", task["id"]))
+        _round(client, seconds=902)
+        assert _ended(client, task["id"])["status"] == "review"
+        assert "HISTORICAL_TITLE" not in str(calls) and "Test" in str(calls)
