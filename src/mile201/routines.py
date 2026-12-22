@@ -110,21 +110,18 @@ class Routines:
 
     def _migrate_task_context(self) -> None:
         """Only legacy agents with a verified active task-list schedule keep that opt-in."""
-        with self.runs.store.transaction() as conn:
-            if not conn.execute("SELECT 1 FROM device_agent_profiles WHERE allow_task_context IS NULL").fetchone():
-                return
-        allowed = set()
-        if self.scheduler.module_reason is None:
+        def verified_opt_ins() -> set[str]:
+            if self.scheduler.module_reason is not None:
+                return set()
             try:
                 triggers = self.scheduler._project(self.scheduler.store(), "list")["triggers"]
-                allowed = {item["agent_id"] for item in triggers if item["executor"] == AGENT_EXECUTOR
-                           and item["enabled"] and item["payload"].get("include_tasks") is True}
+                return {item["agent_id"] for item in triggers if item["executor"] == AGENT_EXECUTOR
+                        and item["enabled"] is True and not item.get("deleted")
+                        and item["payload"].get("include_tasks") is True}
             except (SchedulerUnavailable, self.scheduler.module.TriggerProjectionError, sqlite3.Error):
-                pass  # No verifiable opt-in. The device can grant it later.
-        with self.runs.store.transaction(write=True) as conn:
-            rows = conn.execute("SELECT blueprint_id FROM device_agent_profiles WHERE allow_task_context IS NULL").fetchall()
-            conn.executemany("UPDATE device_agent_profiles SET allow_task_context=? WHERE blueprint_id=?",
-                             [(f"system-blueprint-{row[0]}" in allowed, row[0]) for row in rows])
+                return set()  # No verifiable opt-in. The device can grant it later.
+
+        self.db.migrate_task_context(verified_opt_ins)
 
     def _scheduled_context(self, conn, run, profile, description: str) -> tuple[str, str]:
         """Resolve both grants at execution. Task metadata is never evidence of a schedule."""

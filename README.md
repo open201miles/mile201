@@ -315,11 +315,16 @@ set `memory_mode` and `allow_task_context` alongside `execution`. New agents and
 bindings start with `none` and `false` unless the owner explicitly grants access. Templates, tasks and the
 model cannot grant access.
 
-When upgrading to schema 9, existing agents in verified schema 7 or 8 workspaces keep `private` access.
-Agents from schemas 5 and 6 or with uncertain upgrade history start with `none`. Their notes remain
-stored. The owner can grant `private` access to use them again. Restarting schema 9 preserves the
-chosen permissions. Only a verified active schedule that already requested the task list preserves
-that separate opt-in. A newer database requires a newer host.
+When upgrading to schema 9, agents from verified schema 7 or 8 workspaces keep `private` access.
+Only these agents can also keep access to the task list if the host verifies an active schedule
+that already requested it. Agents from schemas 5 and 6 or with no verifiable origin start with both
+permissions off. Notes remain stored and can be used again after the owner grants access.
+
+If the schedule check is interrupted, restart mile201. The host resumes the pending check and saves
+all decisions together. Later restarts preserve your choices. A blank permission alone never restores
+access. If migration names conflict or permission columns are incomplete, the host refuses to open
+the database. Check the version and restore a consistent backup if needed. A newer database requires
+a newer host.
 
 - `none` reads no notes. `private` reads this agent's notes. `shared` reads notes shared by agents of
   this device in this workspace. `both` supplies the two sources separately. Only the owner writes notes.

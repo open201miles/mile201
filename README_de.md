@@ -311,10 +311,15 @@ Vorlagen, Aufgaben und das Modell vergeben keine Rechte.
 
 Beim Update auf Schema 9 prüft der Host, welches Schema dein Arbeitsbereich bisher verwendet hat.
 Bei Schema 7 oder 8 behalten bestehende Agenten den Zugriff auf eigene Merksätze (`private`).
-Bei Schema 5, Schema 6 oder unklarer Herkunft gilt zunächst `none`. Die Merksätze bleiben gespeichert.
-Du kannst sie mit `private` wieder freigeben. Ein Neustart mit Schema 9 erhält die gewählten Rechte.
-Die Aufgabenliste bleibt separat freigegeben, wenn ein aktiver Zeitplan sie bereits angefordert hat
-und der Host das beim Update prüfen kann. Eine neuere Datenbank erfordert einen neueren Host.
+Nur bei diesen Agenten bleibt auch die Aufgabenliste freigegeben, wenn der Host einen aktiven
+Zeitplan mit dieser Anforderung bestätigt. Bei Schema 5, Schema 6 oder unklarer Herkunft sind beide
+Rechte zunächst ausgeschaltet. Deine Merksätze bleiben gespeichert. Du kannst sie wieder freigeben.
+
+Wird die Zeitplanprüfung unterbrochen, starte mile201 erneut. Der Host setzt die ausstehende Prüfung
+fort und speichert alle Entscheidungen gemeinsam. Spätere Neustarts erhalten deine Auswahl.
+Ein leerer Wert allein erteilt keine Freigabe. Bei widersprüchlichen Migrationsnamen oder unvollständigen
+Berechtigungsspalten öffnet der Host die Datenbank nicht. Prüfe die Version und stelle bei Bedarf
+eine passende Sicherung wieder her. Eine neuere Datenbank erfordert einen neueren Host.
 
 - `none` gibt keine Merksätze frei, `private` nur die eigenen und `shared` die gemeinsamen der Agenten
   dieses Geräts im selben Arbeitsbereich. `both` übergibt beide Quellen getrennt. Nur du schreibst Merksätze.

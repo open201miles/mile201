@@ -3,14 +3,14 @@
 import hashlib
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 import pytest
 from test_app import local_client
 
 from mile201.app import create_app
 from mile201.cli import main
-from mile201.db import SCHEMA_VERSION, Mile201DB, NewerDatabaseError
+from mile201.db import SCHEMA_VERSION, DatabaseSchemaError, Mile201DB, NewerDatabaseError
 
 # Frozen copy of the schema 3 that published hosts wrote. Do not regenerate it from the current code.
 SCHEMA_3 = """
@@ -172,11 +172,6 @@ def test_published_workspace_keeps_its_agent_and_only_verified_private_access(tm
     "PRAGMA user_version=-1",
     "PRAGMA user_version=0",
     "PRAGMA user_version=7",  # Contradicts the applied migrations.
-    "PRAGMA user_version=9",  # Missing permission columns.
-    "UPDATE schema_migrations SET name='unknown' WHERE version=8",
-    "ALTER TABLE device_agent_appointments ADD COLUMN include_tasks INTEGER",
-    "ALTER TABLE device_agent_profiles ADD COLUMN memory_mode TEXT NOT NULL DEFAULT 'both'",
-    "ALTER TABLE device_agent_profiles ADD COLUMN memory_mode TEXT NOT NULL DEFAULT 'both'; PRAGMA user_version=9",
 ])
 def test_uncertain_profile_history_does_not_grant_notes(tmp_path, change):
     path = tmp_path / "mile201.db"
@@ -186,7 +181,162 @@ def test_uncertain_profile_history_does_not_grant_notes(tmp_path, change):
     db = Mile201DB(path)
     db.init()
     with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("SELECT memory_mode FROM device_agent_profiles").fetchall() == [("none",)]
+        assert conn.execute("SELECT memory_mode, allow_task_context FROM device_agent_profiles").fetchall() == [("none", 0)]
+
+
+@pytest.mark.parametrize("change", [
+    "PRAGMA user_version=9",
+    "UPDATE schema_migrations SET name='unknown' WHERE version=8",
+    "ALTER TABLE schema_migrations RENAME COLUMN name TO old_name",
+    "ALTER TABLE device_agent_appointments ADD COLUMN include_tasks INTEGER",
+    "ALTER TABLE device_agent_profiles ADD COLUMN allow_task_context INTEGER DEFAULT 1",
+    "ALTER TABLE device_agent_profiles ADD COLUMN memory_mode TEXT NOT NULL DEFAULT 'both'",
+    "ALTER TABLE device_agent_profiles ADD COLUMN memory_mode TEXT NOT NULL DEFAULT 'both'; PRAGMA user_version=9",
+    "ALTER TABLE device_agent_profiles ADD COLUMN allow_task_context INTEGER DEFAULT 1; "
+    "ALTER TABLE device_agent_profiles ADD COLUMN memory_mode TEXT NOT NULL DEFAULT 'both'; "
+    "INSERT INTO schema_migrations VALUES (9, 'device_agent_permissions', 'before'); PRAGMA user_version=9",
+])
+def test_conflicting_upgrade_is_refused_before_any_changes(tmp_path, change, capsys):
+    path = tmp_path / "mile201.db"
+    _legacy_agent(path, 8)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executescript(change)
+    before = path.read_bytes()
+    assert main(["init", "--db", str(path)]) == 1
+    assert "inconsistent" in capsys.readouterr().err
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE schema_migrations SET name='unknown' WHERE version=9",
+    "UPDATE schema_migrations SET name='unknown' WHERE version=7",
+    "UPDATE schema_migrations SET version=-8 WHERE version=8",
+    "ALTER TABLE device_agent_profiles RENAME COLUMN allow_task_context TO unverified",
+    "ALTER TABLE device_agent_profiles RENAME COLUMN memory_mode TO unverified",
+    "ALTER TABLE device_agent_appointments RENAME COLUMN include_tasks TO unverified",
+    "ALTER TABLE device_agent_profiles ADD COLUMN unexpected INTEGER",
+    "ALTER TABLE device_agent_profiles RENAME COLUMN allow_task_context TO unverified; "
+    "ALTER TABLE device_agent_profiles ADD COLUMN allow_task_context INTEGER DEFAULT 1",
+    "PRAGMA user_version=8",
+])
+def test_runtime_refuses_unverified_existing_grants(tmp_path, change):
+    path = tmp_path / "mile201.db"
+    _legacy_agent(path, 8)
+    with local_client(create_app(db_path=path)):
+        pass
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("UPDATE device_agent_profiles SET memory_mode='both', allow_task_context=1")
+        conn.executescript(change)
+    before = path.read_bytes()
+    with pytest.raises(DatabaseSchemaError, match="inconsistent"):
+        create_app(db_path=path)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE device_agent_profiles SET allow_task_context=1",
+    "UPDATE device_agent_profiles SET memory_mode='both'",
+    "UPDATE device_agent_appointments SET include_tasks=1",
+])
+def test_partial_pending_decisions_are_not_authority(tmp_path, change):
+    path = tmp_path / "mile201.db"
+    _legacy_agent(path, 8)
+    db = Mile201DB(path)
+    db.init()
+    with db._connect() as conn:
+        conn.execute(change)
+    before = path.read_bytes()
+    with pytest.raises(DatabaseSchemaError, match="inconsistent"):
+        create_app(db_path=path)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE device_credentials SET revoked_at='revoked'",
+    "UPDATE device_blueprints SET deleted=1",
+])
+def test_pending_task_list_requires_an_active_owner_and_role(tmp_path, change):
+    path = tmp_path / "mile201.db"
+    _legacy_agent(path, 8)
+    db = Mile201DB(path)
+    db.init()
+    with db._connect() as conn:
+        conn.execute(change)
+    db.migrate_task_context(lambda: {"system-blueprint-7"})
+    with db._connect() as conn:
+        assert conn.execute("SELECT allow_task_context FROM device_agent_profiles").fetchone()[0] == 0
+
+
+def test_another_host_finishing_the_check_prevents_a_stale_grant(tmp_path):
+    path = tmp_path / "mile201.db"
+    _legacy_agent(path, 7)
+    db = Mile201DB(path)
+    db.init()
+
+    def competing_check():
+        Mile201DB(path).migrate_task_context(lambda: set())
+        return {"system-blueprint-7"}
+
+    db.migrate_task_context(competing_check)
+    with db._connect() as conn:
+        assert conn.execute("SELECT allow_task_context FROM device_agent_profiles").fetchone()[0] == 0
+
+
+def test_history_is_rechecked_under_the_schema_write_lock(tmp_path, monkeypatch):
+    path = tmp_path / "mile201.db"
+    _legacy_agent(path, 7)
+    db = Mile201DB(path)
+    connect = db._connect
+
+    @contextmanager
+    def racing_connect():
+        with connect() as conn:
+            class BeforeWrite:
+                def execute(self, sql, *args):
+                    if sql == "BEGIN IMMEDIATE":
+                        with connect() as other:
+                            other.execute("UPDATE schema_migrations SET name='unknown' WHERE version=7")
+                    return conn.execute(sql, *args)
+
+                def __getattr__(self, name):
+                    return getattr(conn, name)
+
+            yield BeforeWrite()
+
+    monkeypatch.setattr(db, "_connect", racing_connect)
+    with pytest.raises(DatabaseSchemaError, match="inconsistent"):
+        db.init()
+    with connect() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert "memory_mode" not in {row["name"] for row in conn.execute("PRAGMA table_info(device_agent_profiles)")}
+
+
+def test_interrupted_schema_upgrade_rolls_back_all_columns_and_retries(tmp_path, monkeypatch):
+    path = tmp_path / "mile201.db"
+    _legacy_agent(path, 8)
+    db = Mile201DB(path)
+    connect = db._connect
+    with connect() as conn:
+        before = list(conn.iterdump())
+
+    @contextmanager
+    def interrupt():
+        with connect() as conn:
+            conn.set_authorizer(lambda op, table, *_: sqlite3.SQLITE_DENY
+                                if op == sqlite3.SQLITE_INSERT and table == "schema_migrations" else sqlite3.SQLITE_OK)
+            yield conn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_connect", interrupt)
+        with pytest.raises(sqlite3.DatabaseError):
+            db.init()
+    with connect() as conn:
+        assert list(conn.iterdump()) == before
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+    with local_client(create_app(db=db)):
+        with connect() as conn:
+            assert tuple(conn.execute("SELECT memory_mode, allow_task_context FROM device_agent_profiles").fetchone()) == (
+                "private", 0)
 
 
 @pytest.mark.parametrize("mode", ["none", "private", "shared", "both"])
@@ -194,7 +344,8 @@ def test_restart_respects_explicit_permissions_after_upgrade(tmp_path, mode):
     path = tmp_path / "mile201.db"
     _legacy_agent(path, 8)
     db = Mile201DB(path)
-    db.init()
+    with local_client(create_app(db=db)):
+        pass
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("UPDATE device_agent_profiles SET memory_mode=?, allow_task_context=1", (mode,))
     db.init()
