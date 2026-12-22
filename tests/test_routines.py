@@ -331,7 +331,28 @@ def test_legacy_task_list_grant_is_migrated_once_without_replaying_old_text(work
         with service.db._connect() as conn:
             conn.execute("UPDATE device_agent_appointments SET include_tasks=NULL")
             conn.execute("UPDATE tasks SET description=description || ? WHERE id=?",
-                         ("\n\nOffene Aufgaben (1):\n- HISTORICAL_TITLE", task["id"]))
+                         ("\r\n\r\nOffene Aufgaben (1):\r\n- HISTORICAL_TITLE (Priorität hoch, offen, seit 01.01.2026)"
+                          "\r\n\r\nNachtrag nach der Liste", task["id"]))
         _round(client, seconds=902)
         assert _ended(client, task["id"])["status"] == "review"
         assert "HISTORICAL_TITLE" not in str(calls) and "Test" in str(calls)
+        assert "Nachtrag nach der Liste" in calls[0]["messages"][-1]["content"]
+        assert "HISTORICAL_TITLE" in service.db.get_task(task["id"])["description"]  # Original kept on disk.
+
+
+def test_ambiguous_historical_list_keeps_the_original_and_never_reaches_the_model(workspace, monkeypatch):
+    with _host(workspace) as (client, owner, calls, _):
+        service = client.app.state.routines
+        _schedule(client, owner, _agent(client, owner))
+        with monkeypatch.context() as pause:
+            pause.setattr(service, "_start_next", lambda _store: None)
+            _round(client, seconds=901)
+        task, = _tasks(client)
+        original = "Text\r\n\r\nOffene Aufgaben (2):\r\n- HISTORICAL_TITLE\r\n\r\nNachtrag"
+        with service.db._connect() as conn:
+            conn.execute("UPDATE device_agent_appointments SET include_tasks=NULL")
+            conn.execute("UPDATE tasks SET description=? WHERE id=?", (original, task["id"]))
+        _round(client, seconds=902)
+        blocked = _ended(client, task["id"])
+        assert calls == [] and blocked["status"] == "blocked" and blocked["description"] == original
+        assert blocked["metadata"]["agent_run"]["error_code"] == "agent_run_legacy_task_list_ambiguous"

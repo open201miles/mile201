@@ -281,4 +281,42 @@ def test_existing_shared_grant_blocks_on_older_module_but_remains_revocable(tmp_
         listing = client.get(AGENTS, headers=owner).json()
         assert listing["agents"][0]["runtime_reason_code"] == "agent_memory_context_unavailable"
         assert _start(client, owner, agent).json()["detail"] == "agent_memory_context_unavailable"
+        changed = _grants(client, owner, agent, allow_task_context=True).json()
+        assert changed["memory_mode"] == "both" and changed["allow_task_context"] is True
+        current = client.get(AGENTS, headers=owner).json()["agents"][0]
+        assert current["memory_mode"] == "both" and current["allow_task_context"] is True
         assert _grants(client, owner, agent, memory_mode="none").json()["memory_mode"] == "none"
+
+
+@with_context
+def test_receipt_is_readable_only_by_its_owner_after_model_and_memory_are_removed(tmp_path, monkeypatch):
+    async def echo(_module, _provider, persona, _prompt, _generation):
+        return SimpleNamespace(ok=True, answer=persona)
+
+    monkeypatch.setattr(agent_runs, "ask_model", echo)
+    with local_client(_isolated_app(tmp_path, monkeypatch)) as client:
+        owner, peer = device_headers(client), device_headers(client)
+        agent = _own(client, owner, "archived", "both")
+        assert client.post(_url(agent), headers=owner, json={"content": "PROTECTED"}).status_code == 201
+        task = _task(client, owner, "Task", f"system-blueprint-{agent}")
+        run = _finished(client, owner, agent, _start(client, owner, agent))
+        assert run["execution"]["state"] == "completed" and "PROTECTED" in run["result"]
+
+    with local_client(create_app(workspace=tmp_path, adapters=AdapterRegistry(specs=()))) as client:
+        capabilities = client.get("/api/gui/capabilities", headers=owner).json()
+        endpoints = {item["path"]: item for item in capabilities["endpoints"]}
+        base = BLUEPRINTS + "/{id}"
+        assert endpoints[base + "/runs/{run}"]["available"] is True
+        assert endpoints[base + "/start"]["available"] is False
+        url = f"{BLUEPRINTS}/{agent}/runs/{run['execution']['generation']}"
+        assert client.get(url, headers=owner).json() == run
+        assert client.get(url, headers=peer).status_code == 404
+        assert client.get(url).status_code == 401
+        assert client.get(f"/api/tasks/{task}", headers=owner).json()["task"]["metadata"]["agent_run"]["result_available"]
+        assert "PROTECTED" not in client.get(f"/api/tasks/{task}", headers=peer).text
+        assert _start(client, owner, agent, "new-request").status_code == 409
+        changed = _grants(client, owner, agent, allow_task_context=True).json()
+        assert changed["memory_mode"] == "both" and changed["allow_task_context"] is True
+        current = client.get(AGENTS, headers=owner).json()["agents"][0]
+        assert current["memory_mode"] == "both" and current["allow_task_context"] is True
+        assert _grants(client, owner, agent, memory_mode="none").json()["allow_task_context"] is True

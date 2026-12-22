@@ -322,7 +322,9 @@ beim Update prüfen kann. Vorlagen, Aufgaben und das Modell vergeben keine Recht
   `?scope=shared`, auch bei `DELETE .../memory/<entry>`. Mit der Rolle werden nur eigene Merksätze
   gelöscht. Sichere `mile201.db.memory.db` und `mile201.db` zusammen.
 - Rollenprompt und Text der aktuellen Aufgabe bleiben auch ohne Freigaben sichtbar. Prüfe ältere oder
-  manuell eingetragene gemeinsame Texte gesondert. Der Rollenchat hat einen eigenen Verlauf.
+  manuell eingetragene gemeinsame Texte gesondert. Bei alten Terminen entfernt der Host die erzeugte
+  Aufgabenliste aus der Modelleingabe und bewahrt nachträgliche Anweisungen. Sind die Grenzen der Liste
+  unklar, blockiert er den Lauf und lässt den Aufgabentext unverändert. Der Rollenchat hat einen eigenen Verlauf.
   Meldet `metadata.agent_run` den Wert `result_private`, erhält das Eigentümergerät zusätzlich
   `result_available: true` und kann den unten beschriebenen Laufbeleg abrufen.
 
@@ -332,7 +334,8 @@ beim Update prüfen kann. Vorlagen, Aufgaben und das Modell vergeben keine Recht
   Arten bleiben nur eingerichtet.
 - Pro Host läuft höchstens ein Lauf (ein zweiter Start ergibt 409). Dieselbe `start_request_id`
   liefert den vorhandenen Beleg. `GET /api/agent-studio/blueprints/{id}/runs/{generation}` liest einen
-  Lauf samt vollständigem Ergebnis, für das Gerät, das ihn gestartet hat.
+  Lauf samt vollständigem Ergebnis für das Gerät, das ihn gestartet hat. Frühere Belege bleiben auch
+  ohne eingerichtetes Modell lesbar.
 - Fehlt das Modell, antwortet es nicht innerhalb von fünf Minuten, will es Werkzeuge nutzen oder ist die
   Aufgabe zu lang für das Modell (über 16.000 Zeichen), wird die Aufgabe `blocked` mit einem kurzen
   Grund und behält ihren Text. Eine zwischenzeitlich bearbeitete Aufgabe behält die Änderung, ein

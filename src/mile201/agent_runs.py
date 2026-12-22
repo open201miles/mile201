@@ -59,6 +59,12 @@ def _append(description: str, header: str, body: str) -> tuple[str, bool]:
     return description, True
 
 
+class AmbiguousLegacyTaskList(ValueError):
+    """The host cannot safely separate a historical task list from the user's instructions."""
+
+    code = "agent_run_legacy_task_list_ambiguous"
+
+
 class AgentRuns:
     def __init__(self, db: Mile201DB, store: BlueprintStore, chat: ChatProvider, memory: AgentMemory) -> None:
         self.db, self.store, self.chat, self.memory = db, store, chat, memory
@@ -320,6 +326,9 @@ class AgentRuns:
                     code, text = "agent_run_model_requested_tools", "Das Modell wollte Werkzeuge nutzen. Agenten laufen ohne Werkzeuge."
                 else:
                     code, text = "agent_run_model_failed", "Das lokale Modell hat nicht geantwortet."
+        except AmbiguousLegacyTaskList:
+            code = AmbiguousLegacyTaskList.code
+            text = "Die frühere Aufgabenliste ist nicht eindeutig abgegrenzt. Prüfe den Auftrag vor dem Neustart."
         except asyncio.TimeoutError:
             code, text = "agent_run_timeout", "Das lokale Modell hat nicht rechtzeitig geantwortet."
         except HTTPException as exc:
@@ -356,12 +365,15 @@ class AgentRuns:
         def settle(task: dict) -> dict:
             # Only the running DB record below can settle a run. Shared metadata is not a receipt.
             metadata = _metadata(task)
-            description, cut = _append(task["description"], header, body)
+            changes = {}
+            cut = False
+            if code != AmbiguousLegacyTaskList.code:  # Keep ambiguous text intact for the owner's inspection.
+                changes["description"], cut = _append(task["description"], header, body)
             note = {"run": generation, "state": state, "error_code": code, "reason": None if state == "completed" else text,
                     "result_cut": cut}
             if private:
                 note.update(result_private=True, worker_id=f"system-blueprint-{run['blueprint_id']}")
-            changes = {"description": description, "metadata": {**metadata, "agent_run": note}}
+            changes["metadata"] = {**metadata, "agent_run": note}
             if task["status"] == "in_progress":  # A person who moved the task meanwhile keeps their status.
                 changes["status"] = "review" if state == "completed" else "blocked"
             return changes

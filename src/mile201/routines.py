@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
-from mile201.agent_runs import PRIORITY_RANK, AgentRuns
+from mile201.agent_runs import PRIORITY_RANK, AgentRuns, AmbiguousLegacyTaskList
 from mile201.db import _utc_now
 from mile201.scheduler import AGENT_EXECUTOR, SchedulerConfiguration, SchedulerUnavailable
 
@@ -36,6 +36,62 @@ log = logging.getLogger(__name__)
 
 def _moment(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+# Schema 7/8 embedded this exact, bounded section in an appointment's task description.
+# Keep the old format independent of changes to the current renderer.
+_LEGACY_HEADER = re.compile(r"Offene Aufgaben \((0|[1-9][0-9]{0,18})\):")
+_LEGACY_ITEM = re.compile(
+    r"- .{0,120} \(Priorität (?:kritisch|hoch|normal|niedrig), "
+    r"(?:offen|in Arbeit|blockiert|wartet auf Prüfung), seit [0-9]{2}\.[0-9]{2}\.[0-9]{4}\)"
+)
+_LEGACY_OVERFLOW = re.compile(r"- … und [0-9]+ weitere")
+_LEGACY_BREAKS = re.compile(r"(?:\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]){1,2}\Z")
+
+
+def _without_legacy_task_list(description: str) -> str:
+    """Remove only a verified historical list from model input. Never rewrite the saved task."""
+    raw = description.splitlines(keepends=True)
+    lines = [line.strip() for line in raw]
+    starts = [i for i, line in enumerate(lines) if line.startswith("Offene Aufgaben (") and line.endswith("):")]
+
+    def contains_rows(items: list[str]) -> bool:
+        return any(_LEGACY_ITEM.fullmatch(line) or _LEGACY_OVERFLOW.fullmatch(line) for line in items)
+
+    if not starts:
+        if contains_rows(lines):  # A damaged or missing header cannot make old list entries usable again.
+            raise AmbiguousLegacyTaskList
+        return description
+    header = _LEGACY_HEADER.fullmatch(lines[starts[0]])
+    if len(starts) != 1 or not header:
+        raise AmbiguousLegacyTaskList
+    start = starts[0]
+    count = int(header[1])
+    end = start + 1
+
+    def next_line() -> str:
+        nonlocal end
+        while end < len(lines) and not lines[end]:
+            end += 1
+        if end == len(lines):
+            raise AmbiguousLegacyTaskList
+        end += 1
+        return lines[end - 1]
+
+    if count == 0 and next_line() != "- keine":
+        raise AmbiguousLegacyTaskList
+    for _ in range(min(count, 40)):
+        if not _LEGACY_ITEM.fullmatch(next_line()):
+            raise AmbiguousLegacyTaskList
+    if count > 40 and next_line() != f"- … und {count - 40} weitere":
+        raise AmbiguousLegacyTaskList
+    if contains_rows(lines[:start]) or contains_rows(lines[end:]):
+        raise AmbiguousLegacyTaskList
+    # The historic renderer prefixed the header with two breaks and appended no final break.
+    # Preserve the user's line endings and all free text before and after the verified block.
+    before = _LEGACY_BREAKS.sub("", "".join(raw[:start]))
+    last = raw[end - 1]
+    return before + last[len(last.rstrip()):] + "".join(raw[end:])
 
 
 class Routines:
@@ -78,9 +134,7 @@ class Routines:
         if not appointment:
             return description, ""
         if appointment["include_tasks"] is None:
-            # Earlier hosts copied the system-generated list into the shared task. Do not feed it back.
-            description = re.split(r"\n\nOffene Aufgaben \([0-9]+\):\n- ", description, maxsplit=1)[0]
-            return description, ""
+            return _without_legacy_task_list(description), ""
         if (profile["allow_task_context"] != 1 or appointment["include_tasks"] != 1
                 or appointment["blueprint_id"] != run["blueprint_id"]
                 or self.scheduler.module_reason is not None):

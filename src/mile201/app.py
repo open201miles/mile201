@@ -953,6 +953,7 @@ def create_app(
                     ("GET", "/api/agent-studio/blueprints", "read"),
                     ("POST", "/api/agent-studio/blueprints", "write"),
                     ("GET", "/api/agent-studio/blueprints/{id}", "read"),
+                    ("GET", "/api/agent-studio/blueprints/{id}/runs/{run}", "read"),
                     ("DELETE", "/api/agent-studio/blueprints/{id}", "write"),
                     ("GET", "/api/agent-studio/blueprints/{id}/revisions", "read"),
                     ("GET", "/api/agent-studio/blueprints/{id}/revisions/diff", "read"),
@@ -973,7 +974,6 @@ def create_app(
                  "reason_code": chat_unavailable}
                 for method, path, kind in (
                     ("POST", "/api/agent-studio/blueprints/{id}/start", "action"),
-                    ("GET", "/api/agent-studio/blueprints/{id}/runs/{run}", "read"),
                     ("POST", "/api/agent-studio/blueprints/{id}/runs/{run}/stop", "action"),
                 )
             )

@@ -327,7 +327,10 @@ separate opt-in. Templates, tasks and the model cannot grant access.
   Otherwise the scope is private. Deleting a role removes only its private notes. Back up
   `mile201.db.memory.db` together with `mile201.db`.
 - Current task text and the bound role remain inputs even with both permissions off. Check old and
-  manually entered shared text separately. The role chat keeps its own history. When `metadata.agent_run`
+  manually entered shared text separately. For older appointments the host filters the generated list
+  from model input while retaining later instructions. If it cannot identify the list boundaries safely,
+  it blocks the run for inspection and leaves the original text intact. The role chat keeps its own history.
+  When `metadata.agent_run`
   reports `result_private`, the owning device gets `result_available: true` and can read the run below.
 
 - The GUI shows the start button only when `GET /api/system/core-agents` reports `runtime_verified: true`
@@ -335,7 +338,7 @@ separate opt-in. Templates, tasks and the model cannot grant access.
   `task_worker`, `boss_routing` or `expert_role`; other kinds stay configured only.
 - One run at a time per host (a second start gives 409). The same `start_request_id` returns the
   existing receipt. `GET /api/agent-studio/blueprints/{id}/runs/{generation}` reads a run, including the
-  full result, for the device that started it.
+  full result, for the device that started it. Earlier receipts remain readable without a configured model.
 - If the model is missing, does not answer within five minutes, wants tools or the task is too long
   for it (over 16,000 characters), the task becomes `blocked` with a short reason and keeps its text.
   A task edited meanwhile keeps the edit, and a status a person set meanwhile stays. The task text is
