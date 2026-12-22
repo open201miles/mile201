@@ -1,14 +1,16 @@
-"""A workspace written by the published schema-3 host keeps its data after an update."""
+"""Published workspaces keep their data and only verified permissions after an update."""
 
 import hashlib
+import json
 import sqlite3
 from contextlib import closing
 
+import pytest
 from test_app import local_client
 
 from mile201.app import create_app
 from mile201.cli import main
-from mile201.db import SCHEMA_VERSION, Mile201DB
+from mile201.db import SCHEMA_VERSION, Mile201DB, NewerDatabaseError
 
 # Frozen copy of the schema 3 that published hosts wrote. Do not regenerate it from the current code.
 SCHEMA_3 = """
@@ -100,27 +102,117 @@ PRAGMA user_version = 5;
 """)
 
 
-def test_published_schema_5_workspace_gets_the_run_table_and_keeps_its_agent(tmp_path):
-    path = tmp_path / "mile201.db"
+# Published migrations, kept independent of the current schema. Schema 6 spans releases with and without USMC.
+SCHEMA_6 = SCHEMA_5 + """
+CREATE TABLE device_agent_runs (
+    generation TEXT PRIMARY KEY, service_instance TEXT NOT NULL,
+    blueprint_id INTEGER NOT NULL REFERENCES device_blueprints(id), start_request_id TEXT NOT NULL,
+    task_id INTEGER NOT NULL, state TEXT NOT NULL, error_code TEXT, result TEXT,
+    started_at TEXT NOT NULL, finished_at TEXT, UNIQUE (blueprint_id, start_request_id)
+);
+CREATE UNIQUE INDEX idx_device_agent_runs_active ON device_agent_runs((1)) WHERE state = 'running';
+INSERT INTO schema_migrations VALUES (6, 'device_agent_runs', '2026-12-10');
+PRAGMA user_version = 6;
+"""
+SCHEMA_7 = SCHEMA_6 + """
+CREATE TABLE device_agent_appointments (
+    occurrence TEXT PRIMARY KEY, trigger_id TEXT NOT NULL,
+    blueprint_id INTEGER NOT NULL REFERENCES device_blueprints(id), task_id INTEGER NOT NULL, created_at TEXT NOT NULL
+);
+INSERT INTO schema_migrations VALUES (7, 'device_agent_appointments', '2026-12-11');
+PRAGMA user_version = 7;
+"""
+SCHEMA_8 = SCHEMA_7 + """
+ALTER TABLE device_agent_profiles ADD COLUMN auto_work INTEGER NOT NULL DEFAULT 0;
+INSERT INTO schema_migrations VALUES (8, 'agent_auto_work', '2026-12-12');
+PRAGMA user_version = 8;
+"""
+
+
+def _legacy_agent(path, version):
     token = "m201d_" + "y" * 43
+    snapshot = json.dumps({"id": 7, "version": 1, "name": "old-role", "title": "Alt", "description": "",
+                           "persona_role": "task_worker", "persona_prompt": "Role", "kind": "role"})
     with closing(sqlite3.connect(path)) as conn, conn:
-        conn.executescript(SCHEMA_5)
+        conn.executescript({5: SCHEMA_5, 6: SCHEMA_6, 7: SCHEMA_7, 8: SCHEMA_8}[version])
         conn.execute("INSERT INTO device_credentials VALUES (?, 'Altgerät', ?, ?, NULL)",
                      (DEVICE, hashlib.sha256(token.encode()).hexdigest(), STAMP))
         conn.execute("INSERT INTO device_blueprints VALUES (7, ?, 'old-role', 1, 0)", (DEVICE,))
-        conn.execute("INSERT INTO device_blueprint_revisions VALUES (7, 1, '{}', 'digest', ?, NULL)", (STAMP,))
-        conn.execute("INSERT INTO device_agent_profiles VALUES (7, 1, 1, 'ollama', 'old-model', ?)", (STAMP,))
+        conn.execute("INSERT INTO device_blueprint_revisions VALUES (7, 1, ?, ?, ?, NULL)",
+                     (snapshot, hashlib.sha256(snapshot.encode()).hexdigest(), STAMP))
+        conn.execute("""INSERT INTO device_agent_profiles
+                        (blueprint_id, profile_version, blueprint_version, backend, model, configured_at)
+                        VALUES (7, 1, 1, 'ollama', 'old-model', ?)""", (STAMP,))
         conn.execute("INSERT INTO tasks (title, status, assignee, created_at, updated_at) VALUES ('Offen', 'in_progress', 'x', ?, ?)",
                      (STAMP, STAMP))
+        if version in (7, 8):
+            conn.execute("INSERT INTO device_agent_appointments VALUES ('once', 'plan', 7, 1, ?)", (STAMP,))
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.mark.parametrize("version, expected", [(5, "none"), (6, "none"), (7, "private"), (8, "private")])
+def test_published_workspace_keeps_its_agent_and_only_verified_private_access(tmp_path, version, expected):
+    path = tmp_path / "mile201.db"
+    _legacy_agent(path, version)
     for _start in range(2):
         with local_client(create_app(db_path=path)) as client:
             health = client.app.state.db.health_check()
             assert health["ok"] and health["schema_version"] == SCHEMA_VERSION
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute("SELECT blueprint_id, model, auto_work FROM device_agent_profiles").fetchall() == [(7, "old-model", 0)]
-        assert conn.execute("SELECT memory_mode, allow_task_context FROM device_agent_profiles").fetchall() == [("private", 0)]
+        assert conn.execute("SELECT memory_mode, allow_task_context FROM device_agent_profiles").fetchall() == [(expected, 0)]
+        appointments = conn.execute("SELECT occurrence, trigger_id, blueprint_id, task_id, include_tasks "
+                                    "FROM device_agent_appointments").fetchall()
+        assert appointments == ([("once", "plan", 7, 1, None)] if version in (7, 8) else [])
         assert conn.execute("SELECT status FROM tasks").fetchall() == [("in_progress",)]  # No run owns it: left as it was.
         assert conn.execute("SELECT COUNT(*) FROM device_agent_runs").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("change", [
+    "PRAGMA user_version=-1",
+    "PRAGMA user_version=0",
+    "PRAGMA user_version=7",  # Contradicts the applied migrations.
+    "PRAGMA user_version=9",  # Missing permission columns.
+    "UPDATE schema_migrations SET name='unknown' WHERE version=8",
+    "ALTER TABLE device_agent_appointments ADD COLUMN include_tasks INTEGER",
+    "ALTER TABLE device_agent_profiles ADD COLUMN memory_mode TEXT NOT NULL DEFAULT 'both'",
+    "ALTER TABLE device_agent_profiles ADD COLUMN memory_mode TEXT NOT NULL DEFAULT 'both'; PRAGMA user_version=9",
+])
+def test_uncertain_profile_history_does_not_grant_notes(tmp_path, change):
+    path = tmp_path / "mile201.db"
+    _legacy_agent(path, 8)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executescript(change)
+    db = Mile201DB(path)
+    db.init()
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT memory_mode FROM device_agent_profiles").fetchall() == [("none",)]
+
+
+@pytest.mark.parametrize("mode", ["none", "private", "shared", "both"])
+def test_restart_respects_explicit_permissions_after_upgrade(tmp_path, mode):
+    path = tmp_path / "mile201.db"
+    _legacy_agent(path, 8)
+    db = Mile201DB(path)
+    db.init()
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("UPDATE device_agent_profiles SET memory_mode=?, allow_task_context=1", (mode,))
+    db.init()
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT memory_mode, allow_task_context FROM device_agent_profiles").fetchall() == [(mode, 1)]
+
+
+@pytest.mark.parametrize("version", [f"PRAGMA user_version={SCHEMA_VERSION + 1}",
+                                     f"INSERT INTO schema_migrations VALUES ({SCHEMA_VERSION + 1}, 'future', 'later')"])
+def test_newer_workspace_is_refused_before_changing_journal_mode_or_grants(tmp_path, version):
+    path = tmp_path / "mile201.db"
+    _legacy_agent(path, 8)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(version)
+    before = path.read_bytes()
+    with pytest.raises(NewerDatabaseError):
+        Mile201DB(path).init()
+    assert path.read_bytes() == before
 
 
 def test_an_older_host_leaves_a_newer_database_alone(tmp_path, capsys):

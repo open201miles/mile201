@@ -312,9 +312,14 @@ Tasks are shared across paired devices, so any paired device can assign one to a
 
 **Agent permissions** belong to the paired device that configured the agent. On `/materialize`,
 set `memory_mode` and `allow_task_context` alongside `execution`. New agents and changed role
-bindings start with `none` and `false` unless the owner explicitly grants access. Existing agents keep
-private access on upgrade. Only a verified active schedule that already requested the list preserves that
-separate opt-in. Templates, tasks and the model cannot grant access.
+bindings start with `none` and `false` unless the owner explicitly grants access. Templates, tasks and the
+model cannot grant access.
+
+When upgrading to schema 9, existing agents in verified schema 7 or 8 workspaces keep `private` access.
+Agents from schemas 5 and 6 or with uncertain upgrade history start with `none`. Their notes remain
+stored. The owner can grant `private` access to use them again. Restarting schema 9 preserves the
+chosen permissions. Only a verified active schedule that already requested the task list preserves
+that separate opt-in. A newer database requires a newer host.
 
 - `none` reads no notes. `private` reads this agent's notes. `shared` reads notes shared by agents of
   this device in this workspace. `both` supplies the two sources separately. Only the owner writes notes.

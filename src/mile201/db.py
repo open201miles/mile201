@@ -13,6 +13,11 @@ from pathlib import Path
 from typing import Any, Iterator
 
 SCHEMA_VERSION = 9
+_MIGRATIONS = {
+    1: "initial_core_schema", 2: "isolated_gui_chat_turns", 3: "local_device_auth",
+    4: "device_role_blueprints", 5: "device_agent_profiles", 6: "device_agent_runs",
+    7: "device_agent_appointments", 8: "agent_auto_work", 9: "device_agent_permissions",
+}
 TASK_DESCRIPTION_LIMIT = 20_000  # What the task API accepts.
 
 VALID_TASK_STATUSES = ("open", "in_progress", "blocked", "review", "done", "cancelled")
@@ -299,15 +304,12 @@ class Mile201DB:
         self._lock = threading.RLock()
 
     @contextmanager
-    def _connect(self, *, wal: bool = False, timeout: float = 5.0) -> Iterator[sqlite3.Connection]:
+    def _connect(self, *, timeout: float = 5.0) -> Iterator[sqlite3.Connection]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.path), timeout=timeout)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys = ON")
-            if wal:
-                conn.execute("PRAGMA journal_mode = WAL")
-                conn.execute("PRAGMA synchronous = NORMAL")
             yield conn
             conn.commit()
         except Exception:
@@ -318,18 +320,35 @@ class Mile201DB:
 
     def init(self) -> dict[str, Any]:
         """Create schema tables, enable WAL mode, record migration, and seed defaults."""
-        with self._lock, self._connect(wal=True) as conn:
-            def check_version() -> None:
-                found = conn.execute("PRAGMA user_version").fetchone()[0]
+        with self._lock, self._connect() as conn:
+            def check_version() -> tuple[int, dict[int, str]]:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                history = {}
+                if version <= SCHEMA_VERSION and conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+                ).fetchone():
+                    history = dict(conn.execute("SELECT version, name FROM schema_migrations"))
+                found = max(version, max(history, default=0))
                 if found > SCHEMA_VERSION:
                     raise NewerDatabaseError(
                         f"{self.path} was last used by a newer mile201 (schema {found}, this version knows {SCHEMA_VERSION}). "
                         "Start the newer version or restore a backup from before the update. Nothing was changed."
                     )
+                return version, history
 
-            check_version()
+            check_version()  # Even switching to WAL would change the header of a newer database.
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute("BEGIN IMMEDIATE")
-            check_version()
+            previous, history = check_version()
+            # Schema 5 predates notes. Schema 6 spans releases with and without them.
+            # Only a consistent published 7/8 workspace can carry private access across the upgrade.
+            known_private = (
+                previous in (7, 8)
+                and history == {v: name for v, name in _MIGRATIONS.items() if v <= previous}
+                and {row["name"] for row in conn.execute("PRAGMA table_info(device_agent_appointments)")}
+                == {"occurrence", "trigger_id", "blueprint_id", "task_id", "created_at"}
+            )
             # executescript would commit the open transaction before running the schema.
             for statement in _SCHEMA_V1_SQL.strip().rstrip(";").split(";"):
                 conn.execute(statement)
@@ -342,8 +361,11 @@ class Mile201DB:
             if "memory_mode" not in columns:
                 conn.execute("""ALTER TABLE device_agent_profiles ADD COLUMN memory_mode TEXT NOT NULL DEFAULT 'none'
                                 CHECK (memory_mode IN ('none','private','shared','both'))""")
-                # Only pre-existing profiles used private notes before grants were introduced.
-                conn.execute("UPDATE device_agent_profiles SET memory_mode='private'")
+                if known_private and ("auto_work" in columns) == (previous == 8) and "allow_task_context" not in columns:
+                    conn.execute("UPDATE device_agent_profiles SET memory_mode='private'")
+            elif previous < 9 or 9 not in history:
+                # Without a recorded grants migration, an unexpected column cannot prove an owner decision.
+                conn.execute("UPDATE device_agent_profiles SET memory_mode='none'")
             if "allow_task_context" not in columns:
                 # NULL marks a legacy profile until its current schedules have been checked once.
                 conn.execute("""ALTER TABLE device_agent_profiles ADD COLUMN allow_task_context INTEGER
@@ -356,11 +378,7 @@ class Mile201DB:
             now = _utc_now()
             conn.executemany(
                 "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-                [(1, "initial_core_schema", now), (2, "isolated_gui_chat_turns", now),
-                 (3, "local_device_auth", now), (4, "device_role_blueprints", now),
-                 (5, "device_agent_profiles", now), (6, "device_agent_runs", now),
-                 (7, "device_agent_appointments", now), (8, "agent_auto_work", now),
-                 (9, "device_agent_permissions", now)],
+                [(version, name, now) for version, name in _MIGRATIONS.items()],
             )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             for key, value in DEFAULT_KV_STATE.items():

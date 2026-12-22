@@ -7,6 +7,7 @@ from test_agent_profiles import AGENTS, CONFIG, _grants, _setup
 from test_agent_runs import _agent, _app, _finished, _start, _task, model_server, workspace  # noqa: F401
 from test_app import device_headers, local_client
 from test_blueprints import BLUEPRINTS
+from test_upgrade import _legacy_agent
 
 from mile201 import agent_runs
 from mile201.adapters import AdapterRegistry
@@ -116,6 +117,33 @@ def _isolated_app(tmp_path, monkeypatch):
     modules = {"usmc": usmc, "201miles-chat": chat}
     monkeypatch.setattr(registry, "get_loaded_module", modules.get)
     return create_app(workspace=tmp_path, gui_chat_config=CONFIG, adapters=registry)
+
+
+def test_schema_6_notes_survive_upgrade_but_require_an_explicit_grant(tmp_path, monkeypatch):
+    async def echo(_module, _provider, persona, _prompt, _generation):
+        return SimpleNamespace(ok=True, answer=persona)
+
+    monkeypatch.setattr(agent_runs, "ask_model", echo)
+    path = tmp_path / "state" / "mile201.db"
+    path.parent.mkdir()
+    owner = _legacy_agent(path, 6)
+    registry = AdapterRegistry(specs=())
+    monkeypatch.setattr(registry, "get_loaded_module", {"usmc": usmc}.get)
+    AgentMemory(path, registry).add(7, "LEGACY_PRIVATE")
+    with local_client(_isolated_app(tmp_path, monkeypatch)) as client:
+        assert client.get(AGENTS, headers=owner).json()["agents"][0]["memory_mode"] == "none"
+        assert client.get(_url(7), headers=owner).status_code == 403
+        _task(client, owner, "Vorher", "system-blueprint-7")
+        before = _finished(client, owner, 7, _start(client, owner, 7, "before-upgrade-grant"))
+        assert before["execution"]["state"] == "completed" and "LEGACY_PRIVATE" not in before["result"]
+        assert _grants(client, owner, 7, memory_mode="private").json()["memory_mode"] == "private"
+    with local_client(_isolated_app(tmp_path, monkeypatch)) as client:
+        saved = client.get(_url(7), headers=owner).json()["entries"]
+        assert [entry["content"] for entry in saved] == ["LEGACY_PRIVATE"]
+        assert client.get(_url(7), headers=device_headers(client)).status_code == 404
+        _task(client, owner, "Nachher", "system-blueprint-7")
+        after = _finished(client, owner, 7, _start(client, owner, 7, "after-upgrade-grant"))
+        assert after["execution"]["state"] == "completed" and "LEGACY_PRIVATE" in after["result"]
 
 
 def _own(client, headers, name, mode):

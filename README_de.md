@@ -307,9 +307,14 @@ Von jedem gekoppelten Gerät aus kannst du gemeinsame Aufgaben einem eingeschalt
 **Agentenberechtigungen** verwaltest du mit dem gekoppelten Gerät, das den Agenten eingerichtet hat.
 Bei `/materialize` stehen `memory_mode` und `allow_task_context` neben `execution`. Bei der Anlage
 und beim Wechsel der Rollenversion gelten ohne ausdrückliche Freigabe `none` und `false`.
-Bisherige Agenten behalten beim Update den Zugriff auf ihre eigenen Merksätze. Die Aufgabenliste
-bleibt für sie freigegeben, wenn ein aktiver Zeitplan sie bereits angefordert hat und der Host das
-beim Update prüfen kann. Vorlagen, Aufgaben und das Modell vergeben keine Rechte.
+Vorlagen, Aufgaben und das Modell vergeben keine Rechte.
+
+Beim Update auf Schema 9 prüft der Host, welches Schema dein Arbeitsbereich bisher verwendet hat.
+Bei Schema 7 oder 8 behalten bestehende Agenten den Zugriff auf eigene Merksätze (`private`).
+Bei Schema 5, Schema 6 oder unklarer Herkunft gilt zunächst `none`. Die Merksätze bleiben gespeichert.
+Du kannst sie mit `private` wieder freigeben. Ein Neustart mit Schema 9 erhält die gewählten Rechte.
+Die Aufgabenliste bleibt separat freigegeben, wenn ein aktiver Zeitplan sie bereits angefordert hat
+und der Host das beim Update prüfen kann. Eine neuere Datenbank erfordert einen neueren Host.
 
 - `none` gibt keine Merksätze frei, `private` nur die eigenen und `shared` die gemeinsamen der Agenten
   dieses Geräts im selben Arbeitsbereich. `both` übergibt beide Quellen getrennt. Nur du schreibst Merksätze.
