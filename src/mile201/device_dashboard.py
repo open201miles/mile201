@@ -1,7 +1,11 @@
 """Host-owned enrollment page for the shared GUI."""
 
+import json
+
 from fastapi import APIRouter
 from fastapi.responses import HTMLResponse, Response
+
+from .device_dashboard_texts import TEXTS
 
 _CSP = (
     "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; "
@@ -80,26 +84,26 @@ code { color:var(--ink); user-select:all; }
   </svg>
   mile201
 </div>
-<h1 id="heading">Gerätezugang</h1>
+<h1 id="heading" data-text="title">Gerätezugang</h1>
 <p id="status" role="status" aria-atomic="true">Gerätezugang wird geprüft …</p>
 <form id="pairing" autocomplete="off" hidden>
-  <label for="label">Gerätename</label>
+  <label for="label" data-text="device_name">Gerätename</label>
   <input id="label" placeholder="z. B. Laptop" maxlength="80" required>
-  <label for="code">Einmalcode</label>
+  <label for="code" data-text="code">Einmalcode</label>
   <input id="code" type="password" maxlength="49" required autocapitalize="off" spellcheck="false"
          aria-describedby="code-hint">
-  <p id="code-hint">Der Code gilt zehn Minuten und kann nur einmal verwendet werden.</p>
-  <button id="enroll" type="submit">Gerät anmelden</button>
+  <p id="code-hint" data-text="code_hint">Der Code gilt zehn Minuten und kann nur einmal verwendet werden.</p>
+  <button id="enroll" type="submit" data-text="enroll">Gerät anmelden</button>
   <details>
-    <summary>Wo finde ich den Code?</summary>
-    <p>Zeigt dein Startfenster einen Code an, kopiere ihn von dort. Sonst kannst du im Terminal
+    <summary data-text="where">Wo finde ich den Code?</summary>
+    <p id="where-text">Zeigt dein Startfenster einen Code an, kopiere ihn von dort. Sonst kannst du im Terminal
     mit <code>mile201 devices pair</code> einen Code für denselben Arbeitsbereich erzeugen.</p>
   </details>
 </form>
-<a id="home" href="/" hidden>Zur Startseite</a>
-<button id="logout" type="button" hidden>Gerät abmelden</button>
-<button id="retry" type="button" hidden>Erneut prüfen</button>
-<noscript>Für die Geräteanmeldung muss JavaScript aktiviert sein.</noscript>
+<a id="home" href="/" data-text="home" hidden>Zur Startseite</a>
+<button id="logout" type="button" data-text="logout" hidden>Gerät abmelden</button>
+<button id="retry" type="button" data-text="retry" hidden>Erneut prüfen</button>
+<noscript>Für die Geräteanmeldung muss JavaScript aktiviert sein. / Device sign-in needs JavaScript.</noscript>
 </main></body></html>"""
 
 _SCRIPT = """'use strict';
@@ -114,21 +118,41 @@ const code = element('code');
 const enroll = element('enroll');
 const logout = element('logout');
 const retry = element('retry');
+
+// The language chosen in the GUI, else the first language of the browser that exists here, else English.
+const language = (() => {
+    let chosen = null;
+    try { chosen = localStorage.getItem('bach-lang'); } catch { /* Storage is blocked; showDevice reports it. */ }
+    return [chosen, ...(navigator.languages || [])].map(code => String(code).toLowerCase().split('-')[0])
+        .find(code => Object.hasOwn(texts, code)) || 'en';
+})();
+const text = (id, values = {}) => texts[language][id].replace(/{(\\w+)}/g, (_, name) => values[name]);
+
+document.documentElement.lang = language;
+document.documentElement.dir = language === 'ar' ? 'rtl' : 'ltr';
+document.title = text('title') + ' · mile201';
+for (const node of document.querySelectorAll('[data-text]')) node.textContent = text(node.dataset.text);
+label.placeholder = text('device_example');
+const where = element('where-text');
+const command = where.querySelector('code');
+const [before, after] = texts[language].where_text.split('{command}');
+where.replaceChildren(before, command, after);
+
 let version = 0;
 let shown = null;
 
-function message(text, error = false) {
-    status.textContent = text;
+function message(content, error = false) {
+    status.textContent = content;
     if (error) status.setAttribute('data-error', '');
     else status.removeAttribute('data-error');
 }
 
-function unavailable(focus, text) {
+function unavailable(focus, hint) {
     shown = null;
     form.hidden = home.hidden = logout.hidden = true;
     retry.hidden = false;
-    heading.textContent = 'Gerätezugang';
-    message(text || 'Prüfe die Verbindung und erlaube dem Browser, lokale Daten zu speichern.', true);
+    heading.textContent = text('title');
+    message(hint || text('unavailable'), true);
     if (focus) retry.focus();
 }
 
@@ -164,11 +188,11 @@ async function showDevice(focus = false, hint = '') {
     enroll.disabled = logout.disabled = label.disabled = code.disabled = false;
     label.removeAttribute('aria-invalid');
     code.removeAttribute('aria-invalid');
-    heading.textContent = 'Gerätezugang';
-    message('Gerätezugang wird geprüft …');
+    heading.textContent = text('title');
+    message(text('checking'));
     try {
         if (typeof navigator.locks?.request !== 'function') {
-            unavailable(focus, 'Verwende einen aktuellen Browser und öffne die lokale Adresse über 127.0.0.1.');
+            unavailable(focus, text('browser'));
             return;
         }
         const token = localStorage.getItem(key);
@@ -178,8 +202,8 @@ async function showDevice(focus = false, hint = '') {
             if (!current(view, token)) return;
             if (response.ok && typeof device?.label === 'string') {
                 shown = token;
-                heading.textContent = 'Gerät verbunden';
-                message('Angemeldet als „' + device.label + '“.');
+                heading.textContent = text('connected');
+                message(text('signed_in', {name: device.label}));
                 home.hidden = logout.hidden = false;
                 if (focus) home.focus();
                 return;
@@ -190,9 +214,9 @@ async function showDevice(focus = false, hint = '') {
                 return;
             }
             if (!current(view, null)) return;
-            hint = 'Die Anmeldung ist abgelaufen. Melde das Gerät mit einem neuen Code an.';
+            hint = text('expired');
         }
-        message(hint || 'Gib diesem Browser einen Namen und füge den Code aus dem Startfenster oder Terminal ein.');
+        message(hint || text('intro'));
         form.hidden = false;
         if (focus) label.focus();
     } catch {
@@ -214,14 +238,14 @@ form.addEventListener('submit', async event => {
     if (!name || !code.value.trim()) {
         const field = name ? code : label;
         field.setAttribute('aria-invalid', 'true');
-        message(name ? 'Füge den Einmalcode ein.' : 'Gib einen Gerätenamen ein.', true);
+        message(name ? text('need_code') : text('need_name'), true);
         field.focus();
         return;
     }
     try {
         if (!current(view, null)) return;
         enroll.disabled = label.disabled = code.disabled = true;
-        message('Gerät wird angemeldet …');
+        message(text('enrolling'));
         const body = JSON.stringify({code:code.value.trim(), label:name});
         code.value = '';
         const response = await fetch('/api/device-auth/enroll', {
@@ -232,11 +256,11 @@ form.addEventListener('submit', async event => {
             label.disabled = code.disabled = false;
             if (response.status === 403) {
                 code.setAttribute('aria-invalid', 'true');
-                message('Der Code ist ungültig, abgelaufen oder bereits verwendet. Verwende einen neuen Code.', true);
+                message(text('bad_code'), true);
             } else if (response.status >= 500) {
-                message('Die Anmeldung ist gerade nicht verfügbar. Versuche es in Kürze erneut.', true);
+                message(text('server_down'), true);
             } else {
-                message('Prüfe den Gerätenamen und den Einmalcode und versuche es erneut.', true);
+                message(text('check_fields'), true);
             }
             code.focus();
             return;
@@ -274,9 +298,9 @@ logout.addEventListener('click', async () => {
         if (!current(view, token)) return;
         if (!response.ok && response.status !== 401) throw new Error('logout');
         const removed = await updateDevice(view, token);
-        if (view === version) await showDevice(true, removed ? 'Dieses Gerät wurde abgemeldet.' : '');
+        if (view === version) await showDevice(true, removed ? text('logged_out') : '');
     } catch {
-        if (view === version) message('Die Abmeldung konnte nicht bestätigt werden. Versuche es erneut.', true);
+        if (view === version) message(text('logout_failed'), true);
     } finally {
         if (view === version) logout.disabled = false;
     }
@@ -294,6 +318,7 @@ void showDevice();"""
 
 def build_device_dashboard_router() -> APIRouter:
     router = APIRouter(include_in_schema=False)
+    script = _SCRIPT.replace("'use strict';", "'use strict';\nconst texts = " + json.dumps(TEXTS, ensure_ascii=False) + ";", 1)
 
     @router.get("/token-dashboard", response_class=HTMLResponse)
     def dashboard() -> HTMLResponse:
@@ -301,6 +326,6 @@ def build_device_dashboard_router() -> APIRouter:
 
     @router.get("/token-dashboard.js")
     def dashboard_script() -> Response:
-        return Response(_SCRIPT, media_type="text/javascript", headers=_HEADERS)
+        return Response(script, media_type="text/javascript", headers=_HEADERS)
 
     return router

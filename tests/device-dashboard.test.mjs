@@ -9,26 +9,27 @@ const source = readFileSync(0, 'utf8');
 const key = 'bach_device_token';
 const ok = value => ({ok:true, status:200, json:async () => value});
 
-function dashboard(initial, request, locks = {request: async (_, options, update) => update()}) {
+function dashboard(initial, request, locks = {request: async (_, options, update) => update()}, languages = ['de'], chosen = null) {
   let token = initial;
   const elements = {};
   const events = {};
   const localStorage = {
-    getItem: () => token,
+    getItem: name => name === key ? token : chosen,
     setItem: (_, value) => { token = value; },
     removeItem: () => { token = null; },
   };
   const window = {addEventListener: (name, handler) => { events[name] = handler; }};
-  const document = {getElementById(id) {
+  const document = {documentElement:{}, querySelectorAll: () => [], getElementById(id) {
     return elements[id] ??= {
       hidden:false, disabled:false, value:'', dataset:{},
       addEventListener(name, handler) { this[name] = handler; },
       reset() { elements.label.value = elements.code.value = ''; },
       setAttribute() {}, removeAttribute() {}, focus() { document.activeElement = id; },
+      querySelector: () => 'COMMAND', replaceChildren(...parts) { this.textContent = parts.join(''); },
     };
   }};
   document.getElementById('label');
-  runInNewContext(source, {localStorage, window, document, navigator:{locks}, fetch:request});
+  runInNewContext(source, {localStorage, window, document, navigator:{locks, languages}, fetch:request});
   return {elements, localStorage, document, change(value) {
     token = value;
     events.storage?.({key, storageArea:localStorage});
@@ -192,3 +193,21 @@ test('retry keeps focus on its button if verification is still unavailable', asy
   assert.equal(elements.retry.hidden, false);
   assert.equal(document.activeElement, 'retry');
 });
+
+for (const [languages, chosen, lang, dir, title] of [
+  [['de-DE', 'en'], null, 'de', 'ltr', 'Gerät verbunden'],
+  [['nl-NL', 'fr-CA'], null, 'fr', 'ltr', 'Appareil connecté'],
+  [['nl-NL'], null, 'en', 'ltr', 'Device connected'],
+  [[], 'constructor', 'en', 'ltr', 'Device connected'],
+  [['de-DE'], 'ar', 'ar', 'rtl', 'الجهاز متصل'],
+]) {
+  test(`language ${languages} with ${chosen} chosen in the GUI is ${lang}`, async () => {
+    const {elements, document} = dashboard('saved', async () => ok({label:'$& {name}'}), undefined, languages, chosen);
+    for (let i = 0; i < 5; i++) await tick();
+    assert.equal(document.documentElement.lang, lang);
+    assert.equal(document.documentElement.dir, dir);
+    assert.equal(elements.heading.textContent, title);
+    assert.ok(elements.status.textContent.includes('$& {name}'));
+    assert.ok(elements['where-text'].textContent.includes('COMMAND'));
+  });
+}

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The device sign-in page is available in the ten languages of the GUI. It uses the language chosen in the GUI, else that of the browser, else English. Before, it was only in German.
+
 - A module counts as available only after it was really imported. Before, a package with missing parts was shown as available. It is now `degraded` with the reason `import_failed:<error>`.
 
 - `/daemon` leads to `/routinen`. The page needs an interface that only mile200 has and stayed empty here.
