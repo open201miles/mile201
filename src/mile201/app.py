@@ -646,7 +646,7 @@ def create_app(
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if runs:
-            runs.mark_available_results(request_device_id(request), items)
+            runs.mark_runs(request_device_id(request), items)
         return {"ok": True, "tasks": items, "total": len(items)}
 
     @app.post("/api/tasks", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_auth)])
@@ -668,7 +668,7 @@ def create_app(
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if runs:
-            runs.mark_available_results(request_device_id(request), [task])
+            runs.mark_runs(request_device_id(request), [task])
         return {"ok": True, "task": task}
 
     @app.get("/api/tasks/{task_id}")
@@ -677,7 +677,7 @@ def create_app(
         if task is None:
             raise HTTPException(status_code=404, detail="task_not_found")
         if runs:
-            runs.mark_available_results(request_device_id(request), [task])
+            runs.mark_runs(request_device_id(request), [task])
         return {"ok": True, "task": task}
 
     @app.patch("/api/tasks/{task_id}", dependencies=[Depends(require_auth)])
@@ -702,7 +702,7 @@ def create_app(
         if updated is None:
             raise HTTPException(status_code=404, detail="task_not_found")
         if runs:
-            runs.mark_available_results(request_device_id(request), [updated])
+            runs.mark_runs(request_device_id(request), [updated])
         return {"ok": True, "task": updated}
 
     # ---- Modules API --------------------------------------------------

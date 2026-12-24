@@ -316,8 +316,14 @@ again after 1, 5 and 30 minutes, 2 hours and 6 hours. This applies to agents wit
 appointment of an active schedule. In between the task stays `open` with its text unchanged, and
 `metadata.agent_run` holds `attempt` and `next_attempt_at`. If the sixth attempt gets no answer either, the task
 becomes `blocked`. A task that is too long, a request for tools, any other fault or a stop by a person is never
-repeated by itself. `GET /api/agent-studio/runs?limit=20` (1–50) lists the runs of the device's agents that brought
-no result, newest first, with task, reason, time and the earliest next attempt.
+repeated by itself.
+
+**Agents and runs of the host:** `GET /api/agent-studio/runs?limit=20` (1–50) shows every paired device all agents and
+runs of this host, the newest run first, with task, state, `reason_code`, times, attempt and the earliest next attempt.
+`own` marks the agents this device set up. Only that device can start, stop or change them and read their receipts. The response
+never contains results, notes or role texts. While `has_more` is `true`, continue with `before=<run>` and the last run
+you received. New runs then neither shift nor repeat a page. `offset` also skips runs, but it counts from the newest run
+at that moment. Every task in `/api/tasks` says with `has_agent_run` whether an agent worked on it.
 
 **Agent permissions** belong to the paired device that configured the agent. On `/materialize`,
 set `memory_mode` and `allow_task_context` alongside `execution`. New agents and changed role

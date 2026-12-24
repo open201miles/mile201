@@ -30,7 +30,7 @@ from mile201.db import TASK_DESCRIPTION_LIMIT, Mile201DB, _row_to_task, _utc_now
 from mile201.gui_chat import ActiveChat, ChatProvider, LoopbackModel, ask_model, model_reason
 
 RUN_SCHEMA = "bach.worker-execution.v1"
-RETURNS_SCHEMA = "mile201.agent-run-returns.v1"
+RUNS_SCHEMA = "mile201.agent-runs.v1"
 ROLES = frozenset({"hintergrund_worker", "task_worker", "boss_routing", "expert_role"})  # What a safe agent may be.
 RUN_TIMEOUT_SECONDS = 300.0
 SETTLEMENT_GRACE_SECONDS = 2.0
@@ -43,6 +43,9 @@ PRIORITY_RANK = {"critical": 0, "high": 1, "normal": 2, "low": 3}
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
 AGENT_ID = re.compile(r"system-blueprint-[0-9]+")
 WORKSPACE_BUSY = "agent_run_workspace_busy: Dieser Host hält die Arbeitsbereichssperre nicht."
+# The title of the version the agent runs with. A newer draft of the role stays with its owner.
+AGENT_NAME = """COALESCE((SELECT json_extract(v.snapshot_json, '$.title') FROM device_blueprint_revisions v
+    WHERE v.blueprint_id=p.blueprint_id AND v.version=p.blueprint_version AND json_valid(v.snapshot_json)), b.name)"""
 NO_TASK = ("agent_run_no_task_assigned: Keine offene Aufgabe zugewiesen. Trage im Taskboard bei einer offenen "
            "Aufgabe als Zuständigen „{names}“ ein.")  # The shared GUI shows this text as it is.
 log = logging.getLogger(__name__)
@@ -532,8 +535,8 @@ class AgentRuns:
         return self.read(device, blueprint_id, generation)
 
     # -- what the GUI reads --------------------------------------------------------------------------------
-    def mark_available_results(self, device: str | None, tasks: list[dict]) -> None:
-        """Only show a receipt link for a completed run bound to this task and authenticated owner."""
+    def mark_runs(self, device: str | None, tasks: list[dict]) -> None:
+        """Say which tasks an agent worked on, and link a private result only for its authenticated owner."""
         candidates = {}
         for task in tasks:
             note = _metadata(task).get("agent_run")
@@ -541,46 +544,73 @@ class AgentRuns:
                 note.pop("result_available", None)  # Metadata can be supplied by any paired device.
                 if note.get("result_private") is True and note.get("state") == "completed":
                     candidates[task["id"]] = note
-        if not candidates or not device:
-            return
-        marks = ",".join("?" for _ in candidates)
         with self.store.transaction() as conn:
             rows = conn.execute(
-                f"""SELECT r.task_id, r.generation, r.blueprint_id FROM device_agent_runs r
-                    JOIN device_blueprints b ON b.id=r.blueprint_id
-                    WHERE b.device_id=? AND r.task_id IN ({marks}) AND r.state='completed' AND r.result IS NOT NULL""",
-                (device, *candidates),
-            )
-            for row in rows:
-                note = candidates[row["task_id"]]
-                if note.get("run") == row["generation"] and note.get("worker_id") == f"system-blueprint-{row['blueprint_id']}":
-                    note["result_available"] = True
+                f"""SELECT r.task_id, r.generation, r.blueprint_id,
+                           b.device_id=? AND r.state='completed' AND r.result IS NOT NULL AS available
+                    FROM device_agent_runs r JOIN device_blueprints b ON b.id=r.blueprint_id
+                    WHERE r.task_id IN ({",".join("?" for _ in tasks)})""",
+                (device, *(task["id"] for task in tasks)),
+            ).fetchall()
+        worked_on = {row["task_id"] for row in rows}
+        for task in tasks:
+            task["has_agent_run"] = task["id"] in worked_on
+        for row in rows:
+            note = candidates.get(row["task_id"])
+            if (row["available"] and note and note.get("run") == row["generation"]
+                    and note.get("worker_id") == f"system-blueprint-{row['blueprint_id']}"):
+                note["result_available"] = True
 
-    def returns(self, device: str, limit: int) -> dict:
-        """The runs of this device's agents that brought no result, the newest first, each with its reason."""
+    def overview(self, device: str, limit: int, offset: int = 0, before: str | None = None) -> dict:
+        """Every agent and run of this host, the newest run first, for any paired device.
+
+        Only the fields named here leave the host: results, notes and role texts stay with the owner, and so does control.
+        `before` continues after a run already read, so runs that start meanwhile neither shift nor repeat a page.
+        """
+        active = self.chat.active
         with self.store.transaction() as conn:
+            if before and not conn.execute("SELECT 1 FROM device_agent_runs WHERE generation=?", (before,)).fetchone():
+                raise HTTPException(404, "agent_run_not_found")
+            profiles = conn.execute(
+                f"""SELECT p.blueprint_id, p.blueprint_version, p.auto_work, p.memory_mode, {AGENT_NAME} AS agent_name,
+                           b.device_id=? AS own, EXISTS (SELECT 1 FROM device_agent_runs r
+                                                         WHERE r.blueprint_id=b.id AND r.state='running') AS running
+                    FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
+                    JOIN device_credentials d ON d.id=b.device_id
+                    WHERE b.deleted=0 AND d.revoked_at IS NULL ORDER BY b.id""", (device,)).fetchall()
             rows = conn.execute(
-                """SELECT r.*, b.name, t.title AS task_title, t.status AS task_status,
-                          (SELECT json_extract(v.snapshot_json, '$.title') FROM device_blueprint_revisions v
-                           WHERE v.blueprint_id=b.id AND json_valid(v.snapshot_json) ORDER BY v.version DESC LIMIT 1) AS title,
-                          (SELECT count(*) FROM device_agent_runs e WHERE e.task_id=r.task_id AND e.rowid<=r.rowid) AS attempt
-                   FROM device_agent_runs r JOIN device_blueprints b ON b.id=r.blueprint_id
-                   LEFT JOIN tasks t ON t.id=r.task_id
-                   WHERE b.device_id=? AND r.state IN ('blocked', 'interrupted') ORDER BY r.rowid DESC LIMIT ?""",
-                (device, limit)).fetchall()
+                f"""SELECT r.generation, r.blueprint_id, r.task_id, r.state, r.error_code, r.started_at, r.finished_at,
+                           {AGENT_NAME} AS agent_name, b.device_id=? AS own, t.title AS task_title, t.status AS task_status,
+                           (SELECT count(*) FROM device_agent_runs e WHERE e.task_id=r.task_id AND e.rowid<=r.rowid) AS attempt
+                    FROM device_agent_runs r JOIN device_blueprints b ON b.id=r.blueprint_id
+                    LEFT JOIN device_agent_profiles p ON p.blueprint_id=b.id LEFT JOIN tasks t ON t.id=r.task_id
+                    WHERE ? IS NULL OR r.rowid < (SELECT rowid FROM device_agent_runs WHERE generation=?)
+                    ORDER BY r.rowid DESC LIMIT ? OFFSET ?""",
+                (device, before, before, limit + 1, offset)).fetchall()
             planned = self.planned(conn)
+            agents = [self._agent_entry(conn, row, active) for row in profiles]
 
         def next_attempt(row) -> str | None:
             plan = planned.get(row["task_id"])
             return plan["next_attempt_at"] if plan and plan["attempt"] == row["attempt"] else None
 
-        return {"schema": RETURNS_SCHEMA, "returns": [{
-            "generation": row["generation"], "worker_id": f"system-blueprint-{row['blueprint_id']}",
-            "agent": row["title"] or row["name"], "task_id": row["task_id"], "task_title": row["task_title"],
-            "task_status": row["task_status"], "state": row["state"], "error_code": row["error_code"],
-            "reason": row["result"], "started_at": row["started_at"], "finished_at": row["finished_at"],
+        return {"schema": RUNS_SCHEMA, "agents": agents, "runs": [{
+            "run": row["generation"], "agent_id": f"system-blueprint-{row['blueprint_id']}",
+            "agent_name": row["agent_name"], "own": bool(row["own"]), "task_id": row["task_id"],
+            "task_title": row["task_title"], "task_status": row["task_status"], "state": row["state"],
+            "reason_code": row["error_code"], "started_at": row["started_at"], "ended_at": row["finished_at"],
             "attempt": row["attempt"], "next_attempt_at": next_attempt(row),
-        } for row in rows]}
+        } for row in rows[:limit]], "has_more": len(rows) > limit}
+
+    def _agent_entry(self, conn, row, active: ActiveChat) -> dict:
+        try:
+            snapshot = self.store.revision(conn, row["blueprint_id"], row["blueprint_version"])["snapshot"]
+            reason = self.reason(snapshot, active=active) or self.memory.run_reason(row["memory_mode"])
+        except (HTTPException, ValueError):  # One damaged agent must not hide the others.
+            reason = "blueprint_snapshot_unverified"
+        return {"agent_id": f"system-blueprint-{row['blueprint_id']}", "agent_name": row["agent_name"],
+                "status": "running" if row["running"] else "configured" if reason else "ready", "reason_code": reason,
+                "auto_work": bool(row["auto_work"]), "own": bool(row["own"])}
 
     @staticmethod
     def _response(run) -> dict:
@@ -611,8 +641,10 @@ def build_agent_run_router(runs: AgentRuns) -> APIRouter:
         return await run_in_threadpool(runs.start, device, blueprint_id, await _body(request))
 
     @router.get("/runs")
-    def returns(device: DeviceID, limit: Annotated[int, Query(ge=1, le=50)] = 20) -> dict:
-        return runs.returns(device, limit)
+    def overview(device: DeviceID, limit: Annotated[int, Query(ge=1, le=50)] = 20,
+                 offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+                 before: Annotated[str | None, Query(pattern="^[a-f0-9]{32}$")] = None) -> dict:
+        return runs.overview(device, limit, offset, before)
 
     @router.get("/blueprints/{blueprint_id}/runs/{generation}")
     def read(blueprint_id: PathID, generation: Annotated[str, Path(pattern="^[a-f0-9]{32}$")], device: DeviceID) -> dict:

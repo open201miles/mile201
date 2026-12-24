@@ -310,8 +310,14 @@ für Agenten mit automatischer Bearbeitung und für den letzten Termin eines ein
 Dazwischen bleibt die Aufgabe mit unverändertem Text `open`, und `metadata.agent_run` enthält `attempt` und
 `next_attempt_at`. Bleibt auch der sechste Versuch ohne Antwort, wird die Aufgabe `blocked`. Eine zu lange Aufgabe,
 ein Werkzeugwunsch, ein anderer Fehler oder ein von Hand angehaltener Lauf wird nie von selbst wiederholt.
-`GET /api/agent-studio/runs?limit=20` (1–50) listet die Läufe ohne Ergebnis der Agenten dieses Geräts, neueste zuerst,
-mit Aufgabe, Grund, Zeitpunkt und frühestem nächsten Versuch.
+
+**Agenten und Läufe des Hosts:** `GET /api/agent-studio/runs?limit=20` (1–50) zeigt jedem gekoppelten Gerät alle Agenten
+und Läufe dieses Hosts, den neuesten Lauf zuerst, mit Aufgabe, Zustand, `reason_code`, Zeiten, Versuch und frühestem
+nächsten Versuch. `own` kennzeichnet die Agenten, die dieses Gerät eingerichtet hat. Nur dieses Gerät kann sie starten,
+anhalten und ändern und ihre Laufbelege lesen. Die Antwort enthält nie Ergebnisse, Merksätze oder Rollentexte. Solange
+`has_more` `true` ist, geht es mit `before=<run>` und dem zuletzt erhaltenen Lauf weiter. Neue Läufe verschieben oder
+wiederholen dann keine Seite. Auch `offset` überspringt Läufe, zählt aber ab dem jeweils neuesten Lauf. Jede Aufgabe in
+`/api/tasks` sagt mit `has_agent_run`, ob ein Agent daran gearbeitet hat.
 
 **Agentenberechtigungen** verwaltest du mit dem gekoppelten Gerät, das den Agenten eingerichtet hat.
 Bei `/materialize` stehen `memory_mode` und `allow_task_context` neben `execution`. Bei der Anlage
