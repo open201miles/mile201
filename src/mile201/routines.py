@@ -99,6 +99,9 @@ class Routines:
         self.scheduler, self.runs, self.db = scheduler, runs, runs.db
         self.failed = False  # Whether the last round broke off. The status shows it.
         self._closed = threading.Event()
+        # A change must not come between the claim of an appointment and its start: the claim would then hold up
+        # the schedule for 15 minutes.
+        self.changing = threading.Lock()
         self._thread: threading.Thread | None = None
         if scheduler.module_reason is None:
             registry = scheduler.module.ExecutorRegistry(include_standard=False)
@@ -204,6 +207,19 @@ class Routines:
         """Turn due appointments into tasks, then start the oldest task that waits."""
         self.runs.expire()  # Before a newer appointment replaces the task.
         store = self.scheduler.store()
+        with self.changing:
+            self._appoint_due(store, now)
+        self._start_next(store)
+
+    def before_change(self, store) -> None:
+        """Turn what is due by now into tasks. A change drops every earlier appointment. The caller holds `changing`."""
+        if self.runs.holds_workspace:
+            try:
+                self._appoint_due(store)
+            except Exception:  # The change itself does not depend on it.
+                log.exception("Due appointments could not be processed before a change")
+
+    def _appoint_due(self, store, now: datetime | None = None) -> None:
         jobs = [job for job in store.list_jobs() if job["executor"] == AGENT_EXECUTOR]
         for job in jobs:
             if json.loads(job["schedule_json"])["kind"] == "interval" and job["misfire_policy"] == "replay":
@@ -214,7 +230,6 @@ class Routines:
             for _ in range(CATCH_UP_STEPS):
                 if self._closed.is_set() or not service.tick(now=now, job_ids=[job["id"] for job in jobs]):
                     break
-        self._start_next(store)
 
     def _appoint(self, payload: dict, _timeout: int, context):
         """Runs inside the scheduler's round. A failure here loses the appointment, so a busy database is waited for."""

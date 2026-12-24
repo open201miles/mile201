@@ -1,5 +1,7 @@
 import sqlite3
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -209,6 +211,58 @@ def test_a_disabled_or_deleted_schedule_starts_nothing_and_missed_time_is_not_ma
         assert client.request("DELETE", item, json={"expected_version": 3}).status_code == 200
         _round(client, days=1)
         assert _tasks(client) == [] and calls == []
+
+
+def test_a_change_keeps_an_appointment_that_is_already_due(workspace):
+    with _host(workspace) as (client, owner, _, _):
+        _schedule(client, owner, _agent(client, owner))
+        item, path = f"{TRIGGERS}/{BRIEFING}", workspace / "state" / "mile201.scheduler.db"
+
+        def due():  # As if the appointment had come a moment ago, before the next round.
+            with sqlite3.connect(path) as conn:
+                conn.execute("UPDATE jobs SET next_due_at=? WHERE enabled=1",
+                             ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),))
+            time.sleep(0.01)
+
+        with sqlite3.connect(path) as conn:  # The schedule is older than the appointment.
+            conn.execute("UPDATE agent_trigger_definitions SET updated_at=?",
+                         ((datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),))
+        due()
+        changes = {"payload": {"title": "Morgenbriefing", "text": "Neuer Text."}}
+        assert client.put(item, json={"expected_version": 1, "changes": changes}).status_code == 200
+        (task,) = _tasks(client)
+        assert "Fasse den Tag zusammen." in _task_now(client, task["id"])["description"]
+        _round(client)
+        assert len(_tasks(client)) == 1  # Not a second time with the new text.
+        assert client.put(item, json={"expected_version": 2, "changes": {"enabled": False}}).status_code == 200
+        assert len(_tasks(client)) == 1
+
+
+def test_a_change_waits_for_an_appointment_that_is_being_started(workspace, monkeypatch):
+    with _host(workspace) as (client, owner, _, _):
+        _schedule(client, owner, _agent(client, owner))
+        store, claimed, go_on = client.app.state.routines.scheduler.module.SchedulerStore, threading.Event(), threading.Event()
+        claim = store.claim_due
+
+        def slow(self, *args, **kwargs):
+            jobs = claim(self, *args, **kwargs)
+            if jobs and not claimed.is_set():
+                claimed.set()
+                go_on.wait(10)
+            return jobs
+
+        monkeypatch.setattr(store, "claim_due", slow)
+        with ThreadPoolExecutor(2) as pool:
+            round_ = pool.submit(_round, client, seconds=901)
+            assert claimed.wait(10)
+            change = pool.submit(client.request, "DELETE", f"{TRIGGERS}/{BRIEFING}", json={"expected_version": 1})
+            time.sleep(0.3)
+            waited = not change.done()
+            go_on.set()
+            round_.result(20)
+            assert waited and change.result(20).status_code == 200
+        with sqlite3.connect(workspace / "state" / "mile201.scheduler.db") as conn:
+            assert conn.execute("SELECT count(*) FROM runs WHERE status='claimed'").fetchone()[0] == 0
 
 
 def test_a_lost_agent_or_device_ends_the_schedule_with_a_reason(workspace):

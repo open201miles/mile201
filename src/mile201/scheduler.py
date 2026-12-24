@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import stat
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -123,9 +124,12 @@ class SchedulerConfiguration:
                 changes = body.get("changes") if operation == "update" else None
                 if isinstance(changes, dict) and changes != {"enabled": False}:  # Pausing needs no agent.
                     self._check(device, {**current, **changes})
-            return self._project(
-                store, operation, identifier=identifier, body=body, agent_id=agent_id, credentials=(credential,),
-            )
+            with self.routines.changing if self.routines and operation in ("update", "delete") else nullcontext():
+                if self.routines and operation == "update" and changes != {"enabled": False}:
+                    self.routines.before_change(store)
+                return self._project(
+                    store, operation, identifier=identifier, body=body, agent_id=agent_id, credentials=(credential,),
+                )
         except SchedulerUnavailable as exc:
             raise _error(503, "unavailable", str(exc)) from exc
         except self.module.TriggerProjectionError as exc:
