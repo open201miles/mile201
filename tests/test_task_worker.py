@@ -284,7 +284,7 @@ def test_worker_claim_is_atomic_and_disable_stops_new_claims(worker_host):
         assert len(calls) == 1 and _read(client, second)["status"] == "open"
 
 
-def test_worker_obeys_priority_and_age_and_blocks_failures(worker_host, monkeypatch):
+def test_worker_obeys_priority_and_age_and_goes_on_after_a_failure(worker_host, monkeypatch):
     app, calls, _ = worker_host
     monkeypatch.setattr(routines, "POLL_SECONDS", 0.05)
     with local_client(app()) as client:
@@ -300,13 +300,13 @@ def test_worker_obeys_priority_and_age_and_blocks_failures(worker_host, monkeypa
         assert [prompt for _, prompt in calls] == ["Fail", "High older", "High newer", "Normal", "Low"]
         assert [_read(client, task)["status"] for task in (high_older, high_newer, normal, low)] == ["review"] * 4
         task = _read(client, failed)
-        assert task["status"] == "blocked"
+        assert task["status"] == "open"  # Its next attempt comes after a pause. See test_agent_retries.py.
         note = task["metadata"]["agent_run"]
         assert note["error_code"] == "agent_run_model_failed" and note["reason"]
         assert client.get(f"{BLUEPRINTS}/{agent}/runs/{note['run']}").json()["result"] == note["reason"]
 
 
-def test_worker_restart_recovers_dead_run_without_retry(worker_host):
+def test_worker_restart_recovers_dead_run_without_an_immediate_retry(worker_host):
     app, calls, release = worker_host
     with local_client(app()) as client:
         owner = device_headers(client)

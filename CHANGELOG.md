@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- If the model or the host was not ready, an agent that works by itself tries the same task again after 1, 5 and 30 minutes, 2 hours and 6 hours. Before, one failed attempt ended the task. `GET /api/agent-studio/runs` lists the runs without a result, with their reason and the next attempt.
+
 - Only the host that holds the workspace can start an agent (`409 agent_run_workspace_busy`), and the automatic worker selects its task without blocking other writers.
 
 - Added a device-authenticated module catalog endpoint that exposes installer states and available install or remove actions to the GUI.

@@ -2,8 +2,8 @@
 
 Each appointment creates its task once, also after a crash or a restart. Of several missed appointments only the last
 one is made up for, and none from before the schedule was last changed. While the task of an earlier appointment waits
-or runs, the next one is skipped. A run that ended is never repeated by itself. Only the host that holds the workspace
-does any of this.
+or runs, the next one is skipped. That includes a task that is tried again because the model or the host was not ready;
+see `agent_runs.RETRY_DELAYS`. Only the host that holds the workspace does any of this.
 """
 
 from __future__ import annotations
@@ -107,6 +107,7 @@ class Routines:
         scheduler.routines = self
         self._migrate_task_context()
         runs.scheduled_context = self._scheduled_context
+        runs.enabled_triggers = self._enabled_triggers
 
     def _migrate_task_context(self) -> None:
         """Only legacy agents with a verified active task-list schedule keep that opt-in."""
@@ -122,6 +123,15 @@ class Routines:
                 return set()  # No verifiable opt-in. The device can grant it later.
 
         self.db.migrate_task_context(verified_opt_ins)
+
+    def _enabled_triggers(self) -> set[str]:
+        """The schedules that are switched on. If they cannot be read, none counts and nothing is repeated."""
+        if self.scheduler.module_reason is not None:
+            return set()
+        try:
+            return {item["id"] for item in self.scheduler.module.AgentTriggers(self.scheduler.store()).list() if item["enabled"]}
+        except (SchedulerUnavailable, sqlite3.Error):
+            return set()
 
     def _scheduled_context(self, conn, run, profile, description: str) -> tuple[str, str]:
         """Resolve both grants at execution. Task metadata is never evidence of a schedule."""
@@ -244,10 +254,13 @@ class Routines:
                                    JOIN device_credentials d ON d.id=b.device_id
                                    WHERE b.id=? AND b.deleted=0 AND d.revoked_at IS NULL""", (blueprint_id,)).fetchone():
                 return {"failed": "agent_missing"}
-            if conn.execute("""SELECT 1 FROM device_agent_appointments a JOIN tasks t ON t.id=a.task_id WHERE a.trigger_id=?
+            planned = self.runs.planned(conn)
+            if conn.execute(f"""SELECT 1 FROM device_agent_appointments a JOIN tasks t ON t.id=a.task_id WHERE a.trigger_id=?
                                AND (EXISTS (SELECT 1 FROM device_agent_runs r WHERE r.task_id=t.id AND r.state='running')
+                                    OR t.id IN ({','.join('?' * len(planned))})
                                     OR t.status='open' AND NOT EXISTS
-                                       (SELECT 1 FROM device_agent_runs r WHERE r.task_id=t.id))""", (trigger,)).fetchone():
+                                       (SELECT 1 FROM device_agent_runs r WHERE r.task_id=t.id))""",
+                            (trigger, *planned)).fetchone():
                 return {"skipped": "previous_task_unfinished"}
             text = (f"{payload['text'].strip()}\n\nHeute ist {WEEKDAYS[local.weekday()]}, {local:%d.%m.%Y}, "
                     f"{local:%H:%M} Uhr.")
@@ -279,18 +292,21 @@ class Routines:
         enabled = {item["id"] for item in self.scheduler.module.AgentTriggers(store).list() if item["enabled"]}
         with self.runs.store.transaction() as conn:
             waiting = conn.execute(
-                """SELECT a.*, b.device_id FROM device_agent_appointments a JOIN tasks t ON t.id=a.task_id
+                """SELECT a.*, b.device_id, (SELECT count(*) FROM device_agent_runs r WHERE r.task_id=a.task_id) AS attempts
+                   FROM device_agent_appointments a JOIN tasks t ON t.id=a.task_id
                    JOIN device_blueprints b ON b.id=a.blueprint_id JOIN device_credentials d ON d.id=b.device_id
                    WHERE t.status='open' AND t.assignee='system-blueprint-' || a.blueprint_id AND d.revoked_at IS NULL
-                   AND NOT EXISTS (SELECT 1 FROM device_agent_runs r WHERE r.task_id=a.task_id)
                    ORDER BY a.created_at, a.rowid""").fetchall()
+            due = self.runs.due(conn)
         for row in waiting:
             if self._closed.is_set():
                 return
-            if row["trigger_id"] not in enabled:
+            if row["trigger_id"] not in enabled or (row["attempts"] and row["task_id"] not in due):
                 continue
+            # Each attempt has one fixed ID. A second start with the same ID only returns its receipt.
+            request_id = f"{row['occurrence']}:{row['attempts']}" if row["attempts"] else row["occurrence"]
             try:
-                self.runs.start_task(row["device_id"], row["blueprint_id"], row["occurrence"], row["task_id"])
+                self.runs.start_task(row["device_id"], row["blueprint_id"], request_id, row["task_id"])
                 return
             except HTTPException as exc:
                 if str(exc.detail).startswith("agent_run_already_active"):

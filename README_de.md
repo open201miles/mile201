@@ -301,8 +301,17 @@ auf zugewiesene offene Aufgaben. Die Reihenfolge ist kritisch, hoch, normal und 
 Priorität zuerst die älteste Aufgabe. Bei gleichen Namen im Arbeitsbereich ist eine eindeutige Zuweisung
 nötig, etwa über die Agenten-ID. Mit `execution.auto_work: false` übernimmt der Worker keine weiteren
 Aufgaben. Den laufenden Durchgang kannst du über die vorhandene Stoppfunktion beenden.
-Geplante Aufgaben bleiben bei ihren Routinen. Aufgaben mit Laufbeleg kannst du manuell neu starten.
+Geplante Aufgaben bleiben bei ihren Routinen. Offene Aufgaben mit Laufbeleg kannst du jederzeit manuell starten.
 Von jedem gekoppelten Gerät aus kannst du gemeinsame Aufgaben einem eingeschalteten Agenten zuweisen und unterbrochene, weiterhin offene Aufgaben von Hand neu starten.
+
+**Automatische Wiederholung:** Hat das Modell nicht oder nicht rechtzeitig geantwortet oder wurde der Host während des
+Laufs beendet, versucht der Host dieselbe Aufgabe nach 1, 5 und 30 Minuten, 2 Stunden und 6 Stunden erneut. Das gilt
+für Agenten mit automatischer Bearbeitung und für den letzten Termin eines eingeschalteten Zeitplans.
+Dazwischen bleibt die Aufgabe mit unverändertem Text `open`, und `metadata.agent_run` enthält `attempt` und
+`next_attempt_at`. Bleibt auch der sechste Versuch ohne Antwort, wird die Aufgabe `blocked`. Eine zu lange Aufgabe,
+ein Werkzeugwunsch, ein anderer Fehler oder ein von Hand angehaltener Lauf wird nie von selbst wiederholt.
+`GET /api/agent-studio/runs?limit=20` (1–50) listet die Läufe ohne Ergebnis der Agenten dieses Geräts, neueste zuerst,
+mit Aufgabe, Grund, Zeitpunkt und frühestem nächsten Versuch.
 
 **Agentenberechtigungen** verwaltest du mit dem gekoppelten Gerät, das den Agenten eingerichtet hat.
 Bei `/materialize` stehen `memory_mode` und `allow_task_context` neben `execution`. Bei der Anlage
@@ -349,13 +358,12 @@ eine passende Sicherung wieder her. Eine neuere Datenbank erfordert einen neuere
   ohne eingerichtetes Modell lesbar.
 - Fehlt das Modell, antwortet es nicht innerhalb von fünf Minuten, will es Werkzeuge nutzen oder ist die
   Aufgabe zu lang für das Modell (über 16.000 Zeichen), wird die Aufgabe `blocked` mit einem kurzen
-  Grund und behält ihren Text. Eine zwischenzeitlich bearbeitete Aufgabe behält die Änderung, ein
+  Grund und behält ihren Text, sofern keine automatische Wiederholung ansteht. Eine zwischenzeitlich bearbeitete Aufgabe behält die Änderung, ein
   zwischenzeitlich von Hand gesetzter Status bleibt. Der Aufgabentext wird nie gekürzt. Passt das
   Ergebnis nicht in die 20.000 Zeichen der Beschreibung, wird es mit Hinweis gekürzt oder bei fehlendem
   Platz weggelassen und bleibt im Lauf vollständig.
 - Ein Host, der mitten im Lauf endet, vermerkt den Lauf beim nächsten Start als `interrupted` und
-  öffnet die Aufgabe wieder. Das Beenden des Hosts wartet nicht auf das Modell. Es gibt keine
-  Wiederholung.
+  öffnet die Aufgabe wieder. Das Beenden des Hosts wartet nicht auf das Modell.
 - `POST /api/agent-studio/blueprints/{id}/runs/{generation}/stop` beendet einen Lauf sofort und öffnet
   seine Aufgabe wieder. Das Modell rechnet womöglich noch weiter, seine späte Antwort wird verworfen.
 - `GET /api/system/core-agents` nennt je Agent den laufenden oder letzten Lauf (`last_run`, mit der

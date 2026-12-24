@@ -241,7 +241,8 @@ both at execution time. It keeps the list out of the shared task description.
 - Of several missed appointments only the last one is made up for, and none from before
   the schedule was last changed.
 - While the task of an earlier appointment waits or runs, the next one is skipped.
-- A run that failed, was stopped or was interrupted is not repeated by itself.
+- If the model or the host was not ready, the task of the last appointment is tried again after a pause (see agent runs below).
+  Until then the next appointments are skipped. A run that was stopped or failed for another reason is not repeated by itself.
 - Appointments are at least five minutes apart, with intervals and with cron expressions. With two hosts on one workspace, the first one runs
   the schedules.
 
@@ -307,8 +308,16 @@ Automatic work is off by default. To enable it for an agent, its paired device s
 tasks every ten seconds. Priority is critical, high, normal, then low, with oldest first within each
 priority. Shared names across the workspace require an unambiguous assignee such as the agent ID.
 Setting `execution.auto_work: false` stops new claims. The existing stop action can end the current
-run. Scheduled tasks stay with their triggers, and tasks with a run receipt can be restarted manually.
+run. Scheduled tasks stay with their triggers, and open tasks with a run receipt can be started manually at any time.
 Tasks are shared across paired devices, so any paired device can assign one to an enabled agent, and interrupted tasks stay open for manual restart.
+
+**Automatic retries:** If the model did not answer, timed out or the host stopped during the run, the host tries the same task
+again after 1, 5 and 30 minutes, 2 hours and 6 hours. This applies to agents with automatic work and to the last
+appointment of an active schedule. In between the task stays `open` with its text unchanged, and
+`metadata.agent_run` holds `attempt` and `next_attempt_at`. If the sixth attempt gets no answer either, the task
+becomes `blocked`. A task that is too long, a request for tools, any other fault or a stop by a person is never
+repeated by itself. `GET /api/agent-studio/runs?limit=20` (1–50) lists the runs of the device's agents that brought
+no result, newest first, with task, reason, time and the earliest next attempt.
 
 **Agent permissions** belong to the paired device that configured the agent. On `/materialize`,
 set `memory_mode` and `allow_task_context` alongside `execution`. New agents and changed role
@@ -351,12 +360,13 @@ a newer host.
   `GET /api/agent-studio/blueprints/{id}/runs/{generation}` reads a run, including the
   full result, for the device that started it. Earlier receipts remain readable without a configured model.
 - If the model is missing, does not answer within five minutes, wants tools or the task is too long
-  for it (over 16,000 characters), the task becomes `blocked` with a short reason and keeps its text.
+  for it (over 16,000 characters), the task becomes `blocked` with a short reason and keeps its text, unless an
+  automatic retry is planned.
   A task edited meanwhile keeps the edit, and a status a person set meanwhile stays. The task text is
   never cut. A result that does not fit the 20,000 characters of a task description is cut with a note,
   or left out if there is no room, and stays complete in the run.
 - A host that dies mid-run marks the run `interrupted` on its next start and opens the task again.
-  Stopping the host does not wait for the model. There is no retry.
+  Stopping the host does not wait for the model.
 - `POST /api/agent-studio/blueprints/{id}/runs/{generation}/stop` ends a run at once and opens its task
   again. The model may go on for a while, its late answer is dropped.
 - `GET /api/system/core-agents` names for each agent its current or last run (`last_run`, with the task)
