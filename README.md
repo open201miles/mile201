@@ -232,7 +232,15 @@ disk and are not shown.
 The host reads `~/.policy-registry/registry.json` or the file named in `POLICY_REGISTRY_PATH`. Without that file the page
 stays unconnected, because a missing registry is not an empty one. Every paired device sees the titles, also of entries
 marked `private`. Paths, quotes, summaries and owners stay on the computer. The host does not check the source files of
-the rules and does not enforce them. Locks are not connected yet, so `/api/governance/status` reports them as unknown.
+the rules and does not enforce them.
+
+**Locks** (`/governance/sperren`, `lock-master`): shows the active `LOCK*.txt` files in the folders you name, read-only.
+List the folders in `~/.lock-master/lock_roots.json` or in the file named in `MILE201_LOCK_ROOTS`, for example
+`{"roots": [{"path": "~/projects"}]}`. Without that file, or if none of the folders exists, the state is unknown and not
+zero. If only some folders are missing, the answer says `partial`. Add `skip_dirs` for folders such as `node_modules` or
+build output, as in the example file of `lock-master`. Every paired device sees the name, area and kind of a
+lock. Path, owner and purpose stay on the computer. A scan is reused for 30 seconds. No lock shown is not a permission to
+write.
 
 **Schedules** (`/routinen`, `201miles-scheduler` 0.3.7): a paired browser can create,
 edit and delete one-time, daily, interval and cron definitions. They are stored in
@@ -410,7 +418,7 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `GET`, `POST` | `/api/chat/sessions` | `:8000` | List or create persistent chat sessions |
 | `GET` | `/api/chat/sessions/{id}` | `:8000` | Read a session and its messages |
 | `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Append a session message |
-| `GET` | `/api/governance/policy-registry`, `/decisions`, `/policies`, `/effective-policy`, `/status` | `:8000` | Rules and decisions registered on this computer, without paths or quotes |
+| `GET` | `/api/governance/policy-registry`, `/decisions`, `/policies`, `/effective-policy`, `/locks`, `/status` | `:8000` | Rules, decisions and locks of this computer, without paths or quotes |
 | `GET`, `POST` | `/api/notes` | `:8000` | List, search or create notes of the paired device |
 | `POST` | `/api/notes/{id}/archive`, `/api/notes/{id}/unarchive` | `:8000` | Archive or restore a note |
 | `POST` | `/api/agents/{id}/memory-mode` | `:8000` | Set the agent's memory and task-list grants |

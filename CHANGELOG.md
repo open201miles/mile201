@@ -58,6 +58,8 @@
 
 - The rules page is connected: `/api/governance/*` shows the rules and decisions of this computer's `policy-registry`, read-only and without paths, quotes or owners.
 
+- The locks page is connected: `/api/governance/locks` shows the active locks in the folders named in `~/.lock-master/lock_roots.json`. It needs a `lock-master` package that contains its scan.
+
 - Added paged GUI chat history for a paired device and its configured model. List and detail reads use the existing completed turns and leave the control chat separate.
 
 ## 2026-12-08

@@ -10,6 +10,12 @@ BASE = "/api/governance"
 SECRET = "/private/SECRET/rules.md"
 
 
+@pytest.fixture(autouse=True)
+def lock_folders(tmp_path, monkeypatch):
+    """The folders to scan for locks. Never those of the computer that runs the tests."""
+    monkeypatch.setenv("MILE201_LOCK_ROOTS", str(tmp_path / "lock_roots.json"))
+
+
 def _rule(identifier, kind="rule", **fields):
     return {
         "id": identifier, "kind": kind, "title": f"Title of {identifier}", "summary": "SECRET summary", "scope": "global",
