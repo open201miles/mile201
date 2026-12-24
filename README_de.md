@@ -426,6 +426,9 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 | `GET` | `/api/governance/policy-registry`, `/decisions`, `/policies`, `/effective-policy`, `/locks`, `/status` | `:8000` | Regeln, Entscheidungen und Sperren dieses Rechners, ohne Pfade und Zitate |
 | `GET`, `POST` | `/api/notes` | `:8000` | Notizen des angemeldeten Geräts auflisten, durchsuchen oder anlegen |
 | `POST` | `/api/notes/{id}/archive`, `/api/notes/{id}/unarchive` | `:8000` | Notiz archivieren oder wiederherstellen |
+| `GET`, `POST` | `/api/calendar/events`, `/api/routines` | `:8000` | Termine und persönliche Routinen, gemeinsam für alle gekoppelten Geräte |
+| `PUT`, `POST`, `DELETE` | `/api/routines/{id}`, `/{id}/complete`, `/api/calendar/events/{id}` | `:8000` | Eintrag ändern, abhaken oder löschen |
+| `GET` | `/api/calendar/export`, `/api/calendar/profiles` | `:8000` | Bericht als HTML, PDF, Markdown, Text oder ICS; Liste der Kalender |
 | `POST` | `/api/agents/{id}/memory-mode` | `:8000` | Merksätze und Aufgabenliste getrennt freigeben |
 | `GET`, `POST` | `/api/agents/{id}/memory` | `:8000` | Merksätze im erlaubten Bereich lesen oder ergänzen |
 | `DELETE` | `/api/agents/{id}/memory/{entry}` | `:8000` | Einen Merksatz löschen |

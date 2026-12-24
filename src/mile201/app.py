@@ -55,6 +55,8 @@ from mile201.gui_chat import (
     configured_gui_chat,
 )
 from mile201.gui_dist import MANIFEST, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
+from mile201.life import ROUTES as LIFE_ROUTES
+from mile201.life import LifeStore, build_life_router
 from mile201.module_actions import build_module_actions_router
 from mile201.notes import DeviceNotes, build_notes_router
 from mile201.roles import RoleLibrary, build_role_router
@@ -630,6 +632,8 @@ def create_app(
 
         notes = DeviceNotes(store.path, registry)
         app.include_router(build_notes_router(notes))
+        life = LifeStore(store.path, registry)
+        app.include_router(build_life_router(life))
         rules = Rules(registry)
         locks = Locks(registry)
         app.include_router(build_governance_router(rules, locks))
@@ -949,6 +953,7 @@ def create_app(
                     ("GET", "/api/notes"), ("POST", "/api/notes"),
                     ("POST", "/api/notes/{id}/archive"), ("POST", "/api/notes/{id}/unarchive"),
                 )),
+                ("life", "/life", life.reason_code, LIFE_ROUTES),
                 ("routines", "/routinen", scheduler_reason, (
                     ("GET", "/api/agent-triggers"), ("POST", "/api/agent-triggers"),
                     ("GET", "/api/agent-triggers/{id}"), ("PUT", "/api/agent-triggers/{id}"),

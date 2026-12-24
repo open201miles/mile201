@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Calendar and personal routines have interfaces (`/api/calendar/*`, `/api/routines`). The data stays in one local file, `termine-routinen.db` next to the workspace database, and all paired devices see the same entries. The library `assistant-core` does the work. Without its calendar part the host reports the page `/life` as unavailable.
+
 - The device sign-in page is available in the ten languages of the GUI. It uses the language chosen in the GUI, else that of the browser, else English. Before, it was only in German.
 
 - A module counts as available only after it was really imported. Before, a package with missing parts was shown as available. It is now `degraded` with the reason `import_failed:<error>`.

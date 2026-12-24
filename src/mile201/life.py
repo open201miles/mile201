@@ -1,0 +1,171 @@
+"""Appointments and personal routines from the assistant-core library, shared by the paired devices."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from datetime import date, datetime
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import Path as ApiPath
+from pydantic import BaseModel, ConfigDict, Field
+
+from mile201.adapters import AdapterRegistry
+
+MODULE_ID = "assistant-core"
+MEDIA = {"html": "text/html", "pdf": "application/pdf", "md": "text/markdown", "txt": "text/plain", "ics": "text/calendar"}
+ROUTES = (
+    ("GET", "/api/calendar/profiles"), ("GET", "/api/calendar/events"), ("GET", "/api/calendar/export"),
+    ("POST", "/api/calendar/events"), ("DELETE", "/api/calendar/events/{id}"),
+    ("POST", "/api/calendar/events/{id}/mirror"), ("POST", "/api/calendar/events/{id}/transfer"),
+    ("POST", "/api/calendar/events/{id}/clone"),
+    ("GET", "/api/routines"), ("POST", "/api/routines"), ("PUT", "/api/routines/{id}"),
+    ("DELETE", "/api/routines/{id}"), ("POST", "/api/routines/{id}/complete"),
+)
+View = Literal["day", "week", "month", "year"]
+Day = Annotated[date | None, Query(alias="date")]
+Calendars = Annotated[str, Query(max_length=400)]
+EventId = Annotated[str, ApiPath(pattern=r"^[A-Za-z0-9-]{1,64}$")]
+RoutineId = Annotated[int, ApiPath(ge=1, le=2**53 - 1)]
+
+
+class _Body(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class EventBody(_Body):
+    title: str = Field(min_length=1, max_length=240)
+    start_datetime: datetime
+    calendar_id: str = Field(default="user", max_length=64)
+    event_type: str = Field(default="termin", max_length=40)
+    location: str = Field(default="", max_length=400)
+    description: str = Field(default="", max_length=4000)
+
+
+class TargetBody(_Body):
+    target_calendar_id: str = Field(min_length=1, max_length=64)
+
+
+class RoutineBody(_Body):
+    name: str = Field(min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=4000)
+    category: str = Field(default="Haushalt", min_length=1, max_length=80)
+    priority: int = Field(default=2, ge=1, le=3)
+    interval_type: str = Field(max_length=40)
+    interval_value: int = Field(default=1, ge=1, le=1000)
+    specific_day: str | None = Field(default=None, max_length=40)
+    duration_minutes: int | None = Field(default=None, ge=0, le=100_000)
+    assigned_agent: str | None = Field(default=None, max_length=200)
+
+
+class LifeStore:
+    def __init__(self, database_path: Path, adapters: AdapterRegistry) -> None:
+        library = getattr(adapters.get_loaded_module(MODULE_ID), "Life", None)
+        self.reason_code = None if library else "calendar_module_unavailable"
+        self._life = library(database_path.with_name("termine-routinen.db")) if library else None
+
+    @contextmanager
+    def use(self):
+        if self._life is None:
+            raise HTTPException(503, self.reason_code)
+        try:
+            yield self._life
+        except KeyError as exc:
+            raise HTTPException(404, "entry_not_found") from exc
+        except (ValueError, OverflowError) as exc:
+            raise HTTPException(422, "invalid_entry") from exc
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, "calendar_store_unavailable") from exc
+
+
+def _event(row: dict[str, Any]) -> dict[str, Any]:
+    end = row.get("end_time")
+    return {
+        "id": row["id"], "title": row["title"], "event_type": row["category"], "calendar_id": row["calendar_id"],
+        # A date without a time is an entry for the whole day.
+        "start_datetime": f"{row['date']} {row['time']}:00" if row["time"] else row["date"],
+        "end_datetime": f"{row['date']} {end}:00" if end else None,
+        "location": row["location"], "description": row["description"], "status": row["status"],
+        "is_routine": row.get("is_routine", False), "origin": "user",
+    }
+
+
+def build_life_router(store: LifeStore) -> APIRouter:
+    router = APIRouter(prefix="/api")
+
+    @router.get("/calendar/profiles")
+    def profiles() -> dict:
+        with store.use() as life:
+            return {"profiles": [{key: row[key] for key in ("id", "name", "color", "count")} for row in life.calendars()]}
+
+    @router.get("/calendar/events")
+    def events(
+        view: View = "month", day: Day = None, include_routines: bool = True, calendars: Calendars = "all",
+        origin: Literal["all", "user", "system", "without_system", "unknown"] = "all",
+    ) -> dict:
+        with store.use() as life:
+            found = life.events(view, day or date.today(), calendars, include_routines)
+        # Every entry here belongs to the person. Appointments of the system itself do not exist yet.
+        rows = [_event(row) for row in found] if origin in ("all", "user", "without_system") else []
+        return {"events": rows, "count": len(rows)}
+
+    @router.get("/calendar/export")
+    def export(
+        view: View = "month", day: Day = None, calendars: Calendars = "all",
+        kind: Annotated[Literal["html", "pdf", "md", "txt", "ics"], Query(alias="format")] = "html",
+    ) -> Response:
+        with store.use() as life:
+            return Response(life.report(view, day or date.today(), kind, calendars), media_type=MEDIA[kind])
+
+    @router.post("/calendar/events", status_code=201)
+    def create_event(body: EventBody) -> dict:
+        start = body.start_datetime
+        with store.use() as life:
+            return {"ok": True, "id": life.add_event(
+                body.title, f"{start:%Y-%m-%d}", f"{start:%H:%M}", calendar_id=body.calendar_id,
+                category=body.event_type, location=body.location, description=body.description)}
+
+    @router.post("/calendar/events/{event_id}/{action}")
+    def move_event(event_id: EventId, action: Literal["mirror", "transfer", "clone"], body: TargetBody) -> dict:
+        with store.use() as life:
+            return {"ok": True, "id": life.move_event(event_id, action, body.target_calendar_id)}
+
+    @router.delete("/calendar/events/{event_id}")
+    def delete_event(event_id: EventId) -> dict:
+        with store.use() as life:
+            life.delete_event(event_id)
+        return {"ok": True}
+
+    @router.get("/routines")
+    def routines() -> dict:
+        with store.use() as life:
+            rows = life.routines(date.today())
+        return {"success": True, "routines": rows, "stats": {"total": len(rows), **{
+            key: sum(row[field] for row in rows)
+            for key, field in (("active", "is_active"), ("due_today", "is_due_today"), ("overdue", "is_overdue"))}}}
+
+    @router.post("/routines", status_code=201)
+    def create_routine(body: RoutineBody) -> dict:
+        with store.use() as life:
+            return {"success": True, "id": life.add_routine(body.model_dump(), date.today())}
+
+    @router.put("/routines/{routine_id}")
+    def update_routine(routine_id: RoutineId, body: RoutineBody) -> dict:
+        with store.use() as life:
+            life.update_routine(routine_id, body.model_dump())
+        return {"success": True}
+
+    @router.post("/routines/{routine_id}/complete")
+    def complete_routine(routine_id: RoutineId) -> dict:
+        with store.use() as life:
+            return {"success": True, "next_due": life.complete_routine(routine_id, date.today())}
+
+    @router.delete("/routines/{routine_id}")
+    def delete_routine(routine_id: RoutineId) -> dict:
+        with store.use() as life:
+            life.delete_routine(routine_id)
+        return {"success": True}
+
+    return router
