@@ -245,6 +245,12 @@ Einträge mit `noop` werden nur gespeichert. `GET /api/scheduler/status` zeigt d
 Fehlt eine Bibliothek oder ist eine andere Version installiert, startet der Host
 trotzdem. `/api/gui/capabilities` führt die Seite dann mit Grund als nicht verfügbar auf.
 
+**Übernommene Datensätze** (optional): Hast du Daten aus mile200 übernommen, kann der Host einem gekoppelten
+Gerät zeigen, wie viele Kontakte, Abos und Steuerbelege die Kopie enthält. Lege die SQLite-Kopie unter
+`<workspace>/state/persoenliches.db` ab und starte den Host mit `MILE201_COUNTS_DEVICE_ID` und der ID dieses
+Geräts (`GET /api/device-auth/me`). `GET /api/personal/counts` liefert dann drei Anzahlen und keine Inhalte.
+Andere Geräte erhalten `404`. Die Kopie muss ruhen: Bei Journal, WAL-Datei oder Sperre lautet die Antwort `503`.
+
 ## Rollen, Rollenchat und Agentenprofile
 
 Der Reiter **Rollen** (`/agenten/blueprints?tab=roles`) zeigt die Rollen, die installierte
