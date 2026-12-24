@@ -427,6 +427,9 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `GET` | `/api/governance/policy-registry`, `/decisions`, `/policies`, `/effective-policy`, `/locks`, `/status` | `:8000` | Rules, decisions and locks of this computer, without paths or quotes |
 | `GET`, `POST` | `/api/notes` | `:8000` | List, search or create notes of the paired device |
 | `POST` | `/api/notes/{id}/archive`, `/api/notes/{id}/unarchive` | `:8000` | Archive or restore a note |
+| `GET`, `POST` | `/api/calendar/events`, `/api/routines` | `:8000` | Appointments and personal routines, shared by all paired devices |
+| `PUT`, `POST`, `DELETE` | `/api/routines/{id}`, `/{id}/complete`, `/api/calendar/events/{id}` | `:8000` | Change, complete or delete an entry |
+| `GET` | `/api/calendar/export`, `/api/calendar/profiles` | `:8000` | Report as HTML, PDF, Markdown, text or ICS; list of calendars |
 | `POST` | `/api/agents/{id}/memory-mode` | `:8000` | Set the agent's memory and task-list grants |
 | `GET`, `POST` | `/api/agents/{id}/memory` | `:8000` | Read or add notes in one permitted scope |
 | `DELETE` | `/api/agents/{id}/memory/{entry}` | `:8000` | Delete one of these notes |
