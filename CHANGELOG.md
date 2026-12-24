@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- If the model or the host was not ready, an agent that works by itself tries the same task again after 1, 5 and 30 minutes, 2 hours and 6 hours. Before, one failed attempt ended the task.
+- If the model or the host was not ready, an agent that works by itself tries the same task again after 1, 5 and 30 minutes, 2 hours and 6 hours. Before, one failed attempt ended the task. A stop ends the planned attempts, and a run that began more than 24 hours ago is handed back as `blocked` (`agent_run_retry_expired`).
 
 - `GET /api/agent-studio/runs` shows every paired device all agents and runs of the host, without results, notes or role texts. Only the device that set up an agent can control it. Tasks carry `has_agent_run`.
 

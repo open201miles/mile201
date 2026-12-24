@@ -14,10 +14,12 @@ from mile201 import routines
 from mile201.adapters import AdapterRegistry
 from mile201.app import create_app
 
+OPEN = routines.Routines.open
+
 
 @pytest.fixture
 def worker_host(tmp_path, monkeypatch):
-    monkeypatch.setattr(routines, "POLL_SECONDS", 3600)
+    monkeypatch.setattr(routines.Routines, "open", lambda _self: None)  # The tests say when a round runs.
     calls = []
     release = threading.Event()
 
@@ -286,6 +288,7 @@ def test_worker_claim_is_atomic_and_disable_stops_new_claims(worker_host):
 
 def test_worker_obeys_priority_and_age_and_goes_on_after_a_failure(worker_host, monkeypatch):
     app, calls, _ = worker_host
+    monkeypatch.setattr(routines.Routines, "open", OPEN)
     monkeypatch.setattr(routines, "POLL_SECONDS", 0.05)
     with local_client(app()) as client:
         client.headers.update(device_headers(client))

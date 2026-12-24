@@ -130,7 +130,7 @@ class Routines:
             return set()
         try:
             return {item["id"] for item in self.scheduler.module.AgentTriggers(self.scheduler.store()).list() if item["enabled"]}
-        except (SchedulerUnavailable, sqlite3.Error):
+        except Exception:  # One damaged entry must not keep a run from ending or the host from starting. `_loop` logs it.
             return set()
 
     def _scheduled_context(self, conn, run, profile, description: str) -> tuple[str, str]:
@@ -202,6 +202,7 @@ class Routines:
     # -- one round -----------------------------------------------------------------------------------------
     def tick(self, now: datetime | None = None) -> None:
         """Turn due appointments into tasks, then start the oldest task that waits."""
+        self.runs.expire()  # Before a newer appointment replaces the task.
         store = self.scheduler.store()
         jobs = [job for job in store.list_jobs() if job["executor"] == AGENT_EXECUTOR]
         for job in jobs:

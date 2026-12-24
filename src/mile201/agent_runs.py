@@ -6,7 +6,7 @@ task is open again.
 
 If the model or the host was not ready, a task the agent may start by itself is tried again after a growing pause
 (`RETRY_DELAYS`). The plan is worked out from the receipts each time, so it survives a restart and cannot be forged
-through the task.
+through the task. A stop by the owner ends it, and a run that began too long ago (`RETRY_MAX_AGE`) is not repeated.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from starlette.concurrency import run_in_threadpool
 
 from mile201.agent_memory import AgentMemory
 from mile201.agent_profiles import _configuration_version
-from mile201.blueprints import BlueprintStore, DeviceID, PathID, _body, _expected
+from mile201.blueprints import MAX_ID, BlueprintStore, DeviceID, PathID, _body, _expected
 from mile201.db import TASK_DESCRIPTION_LIMIT, Mile201DB, _row_to_task, _utc_now
 from mile201.gui_chat import ActiveChat, ChatProvider, LoopbackModel, ask_model, model_reason
 
@@ -36,6 +36,7 @@ RUN_TIMEOUT_SECONDS = 300.0
 SETTLEMENT_GRACE_SECONDS = 2.0
 SETTLEMENT_RETRY_SECONDS = 0.1
 RETRY_DELAYS = (60, 300, 1800, 7200, 21_600)  # Seconds after each failed attempt. After the last one the task is blocked.
+RETRY_MAX_AGE = timedelta(hours=24)  # Counted from the start of the last run. After a long break a person decides.
 # The model or the host was not ready, so the same task can succeed later. Every other reason needs a person.
 TEMPORARY = frozenset({"agent_run_model_failed", "agent_run_timeout", "agent_run_interrupted", "agent_run_not_started"})
 MAX_RESULT_CHARS = 100_000
@@ -69,6 +70,10 @@ def _append(description: str, header: str, body: str) -> tuple[str, bool]:
     if room > len(notice) + 100:
         return description + header + body[: room - len(notice)] + notice, True
     return description, True
+
+
+def _header(name: str) -> str:
+    return f"\n\n--- {name} · {datetime.now(timezone.utc):%Y-%m-%d %H:%M UTC} ---\n"
 
 
 class AmbiguousLegacyTaskList(ValueError):
@@ -198,6 +203,10 @@ class AgentRuns:
                    WHERE t.id=? AND t.status='open' AND a.blueprint_id=?
                    AND t.assignee='system-blueprint-' || a.blueprint_id""", (task_id, blueprint_id),
             ).fetchone()
+            if task_id is not None and task_id not in self.due(conn) and conn.execute(
+                "SELECT 1 FROM device_agent_runs WHERE task_id=?", (task_id,),
+            ).fetchone():
+                task = None  # Stopped or changed since the schedule looked.
             if task is None:
                 raise HTTPException(409, NO_TASK.format(names=f"system-blueprint-{blueprint_id}“ oder „{agent['name']}"))
             run = self._claim_run(conn, blueprint_id, request_id, task)
@@ -207,6 +216,7 @@ class AgentRuns:
 
     def work_once(self, closing: threading.Event) -> None:
         """Claim one assigned task using the current profiles and the shared run slot."""
+        self.expire()
         if closing.is_set() or not self.holds_workspace or self.chat.active.unavailable:
             return
         # WAL keeps the profile and task scan on a single read snapshot. SQLite only
@@ -308,27 +318,28 @@ class AgentRuns:
                 owners.setdefault(alias, set()).add(item["blueprint_id"])
         return owners
 
-    def planned(self, conn, agents: list[dict] | None = None, *, ending: int | None = None) -> dict[int, dict]:
-        """The open tasks the host starts again by itself, with the attempts so far and the earliest next one.
+    def _repeatable(self, conn, agents: list[dict] | None = None, *, ending: int | None = None) -> dict[int, sqlite3.Row]:
+        """The last receipt of each open task the host may start again by itself, whatever their number and age.
 
         `ending` is a task whose run ends in this transaction. Only receipts, profiles and appointments count:
         any paired device can write the metadata of a task.
         """
         rows = conn.execute(  # SQLite takes the other columns of `r` from the row with the highest rowid.
-            """SELECT t.id, t.assignee, r.blueprint_id, r.error_code, r.finished_at, count(*) AS attempts, max(r.rowid),
+            """SELECT t.id, t.assignee, r.generation, r.blueprint_id, r.error_code, r.started_at, r.finished_at,
+                      count(*) AS attempts, max(r.rowid),
                       a.trigger_id, a.rowid=(SELECT max(n.rowid) FROM device_agent_appointments n
                                              WHERE n.trigger_id=a.trigger_id) AS latest
                FROM tasks t JOIN device_agent_runs r ON r.task_id=t.id
                LEFT JOIN device_agent_appointments a ON a.task_id=t.id
                WHERE t.status='open' OR (t.id=? AND t.status='in_progress') GROUP BY t.id""", (ending,),
         ).fetchall()
-        rows = [row for row in rows if row["error_code"] in TEMPORARY and row["attempts"] <= len(RETRY_DELAYS)]
+        rows = [row for row in rows if row["error_code"] in TEMPORARY]
         if not rows:
             return {}
         agents = self._workers(conn) if agents is None else agents
         owners = self._owners(conn, agents)
         auto_work = {agent["blueprint_id"]: agent["auto_work"] for agent in agents}
-        planned = {}
+        repeatable = {}
         for row in rows:
             agent = row["blueprint_id"]
             if agent not in auto_work:
@@ -339,9 +350,69 @@ class AgentRuns:
                 allowed = (row["latest"] and row["assignee"] == f"system-blueprint-{agent}"
                            and row["trigger_id"] in self.enabled_triggers())
             if allowed:
+                repeatable[row["id"]] = row
+        return repeatable
+
+    @staticmethod
+    def _expired(row) -> bool:
+        return datetime.now(timezone.utc) - datetime.fromisoformat(row["started_at"]) > RETRY_MAX_AGE
+
+    def planned(self, conn, agents: list[dict] | None = None, *, ending: int | None = None) -> dict[int, dict]:
+        """The open tasks the host starts again by itself, with the attempts so far and the earliest next one."""
+        planned = {}
+        for task, row in self._repeatable(conn, agents, ending=ending).items():
+            if row["attempts"] <= len(RETRY_DELAYS) and not self._expired(row):
                 at = datetime.fromisoformat(row["finished_at"]) + timedelta(seconds=RETRY_DELAYS[row["attempts"] - 1])
-                planned[row["id"]] = {"attempt": row["attempts"], "next_attempt_at": at.isoformat()}
+                planned[task] = {"attempt": row["attempts"], "next_attempt_at": at.isoformat()}
         return planned
+
+    def _next_attempt(self, conn, task_id: int) -> tuple[dict, int]:
+        """The plan for a task whose run ends now, or how many attempts were in vain once they are used up.
+
+        Ending a run must never depend on planning the next one: any fault here means that nothing is repeated.
+        """
+        try:
+            planned = self.planned(conn, ending=task_id).get(task_id)
+            if planned:
+                return planned, 0
+            row = self._repeatable(conn, ending=task_id).get(task_id)
+            return {}, row["attempts"] if row and row["attempts"] > len(RETRY_DELAYS) else 0
+        except Exception:
+            log.exception("The next attempt of an agent run could not be planned")
+            return {}, 0
+
+    def expire(self) -> None:
+        """Hand tasks back to a person if their last run began too long ago to be repeated."""
+        def expired(conn) -> list[sqlite3.Row]:
+            return [row for row in self._repeatable(conn).values()
+                    if row["attempts"] <= len(RETRY_DELAYS) and self._expired(row)]
+
+        if not self.holds_workspace:
+            return
+        with self.store.transaction() as conn:
+            if not expired(conn):
+                return
+        text = ("Der letzte Lauf ist länger als 24 Stunden her und wird nicht von selbst wiederholt. "
+                "Öffne die Aufgabe wieder und starte den Agenten, um sie neu zu starten.")
+        code = "agent_run_retry_expired"
+        with self.store.transaction(write=True) as conn:
+            for row in expired(conn):
+                # The receipt changes too. Otherwise the task would be blocked again as soon as a person opens it.
+                conn.execute("UPDATE device_agent_runs SET error_code=?, result=? WHERE generation=?",
+                             (code, text, row["generation"]))
+                state = conn.execute("SELECT state FROM device_agent_runs WHERE generation=?", (row["generation"],)).fetchone()[0]
+                note = {"run": row["generation"], "state": state, "error_code": code, "reason": text}
+                self._revise(conn, row["id"], lambda task, row=row, note=note: {
+                    "status": "blocked", "description": self._blocked(conn, row["blueprint_id"], task, text),
+                    "metadata": {**_metadata(task), "agent_run": note}})
+            self._commit_if_owner(conn)
+
+    @staticmethod
+    def _blocked(conn, blueprint_id: int, task: dict, text: str) -> str:
+        """The task text with the reason below it, for a run that ends outside its own thread."""
+        name = conn.execute(f"SELECT {AGENT_NAME} FROM device_blueprints b LEFT JOIN device_agent_profiles p "
+                            "ON p.blueprint_id=b.id WHERE b.id=?", (blueprint_id,)).fetchone()[0]
+        return _append(task["description"], _header(name), f"Blockiert: {text}")[0]
 
     def due(self, conn, agents: list[dict] | None = None) -> set[int]:
         """The planned tasks whose pause is over."""
@@ -449,8 +520,6 @@ class AgentRuns:
 
     def _settle(self, generation: str, state: str, code: str | None, text: str, name: str = "Agent",
                 protected: bool = False) -> None:
-        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        header = f"\n\n--- {name} · {stamp} ---\n"
         private = protected and state == "completed"
 
         def settle(task: dict) -> dict:
@@ -463,7 +532,7 @@ class AgentRuns:
             cut = False
             # Keep ambiguous text intact for the owner's inspection. A repeated task keeps its text too: it is the prompt.
             if code != AmbiguousLegacyTaskList.code and not retry:
-                changes["description"], cut = _append(task["description"], header, body)
+                changes["description"], cut = _append(task["description"], _header(name), body)
             note = {"run": generation, "state": state, "error_code": code, "reason": None if state == "completed" else text,
                     "result_cut": cut, **retry}
             if private:
@@ -483,7 +552,7 @@ class AgentRuns:
                 if code in TEMPORARY and run["attempts"] > len(RETRY_DELAYS):
                     text = f"{text} {run['attempts']} Versuche."
                 self._close(conn, generation, state, code, text)
-                retry = self.planned(conn, ending=run["task_id"]).get(run["task_id"], {})
+                retry, _ = self._next_attempt(conn, run["task_id"])
                 self._revise(conn, run["task_id"], settle)
             if self._closed.is_set():
                 conn.rollback()
@@ -501,7 +570,7 @@ class AgentRuns:
     def _recover(self) -> None:
         """A run still marked running belongs to a host that died: mark it and give its task back."""
         with self.db._connect() as conn:
-            stale = conn.execute("SELECT generation, task_id FROM device_agent_runs WHERE state='running' AND service_instance<>?",
+            stale = conn.execute("SELECT generation, blueprint_id, task_id FROM device_agent_runs WHERE state='running' AND service_instance<>?",
                                  (self.instance,)).fetchall()
         for row in stale:
             with self._settling:
@@ -511,28 +580,51 @@ class AgentRuns:
                                 timeout=SETTLEMENT_RETRY_SECONDS)
 
     def _interrupt(self, run, code: str, text: str, *, timeout: float = 5.0) -> None:
-        """End a run without a result and give its task back, unless a person has moved the task meanwhile."""
+        """End a run without a result and give its task back, unless a person has moved the task meanwhile.
+
+        If this was the last attempt, the task is blocked, just as after an answer that did not come.
+        """
         def reopen(task: dict) -> dict | None:
             if task["status"] != "in_progress":
                 return None
             note = {"run": run["generation"], "state": "interrupted", "error_code": code, **retry}
-            return {"status": "open", "metadata": {**_metadata(task), "agent_run": note}}
+            if not in_vain:
+                return {"status": "open", "metadata": {**_metadata(task), "agent_run": note}}
+            reason = f"{text} {in_vain} Versuche."
+            return {"status": "blocked", "description": self._blocked(conn, run["blueprint_id"], task, reason),
+                    "metadata": {**_metadata(task), "agent_run": {**note, "reason": reason}}}
 
         with self.db._connect(timeout=timeout) as conn:
             conn.execute("BEGIN IMMEDIATE")
             if conn.execute("SELECT 1 FROM device_agent_runs WHERE generation=? AND state='running'",
                             (run["generation"],)).fetchone():
                 self._close(conn, run["generation"], "interrupted", code, text)
-                retry = self.planned(conn, ending=run["task_id"]).get(run["task_id"], {})
+                retry, in_vain = self._next_attempt(conn, run["task_id"])
                 self._revise(conn, run["task_id"], reopen)
 
     def stop(self, device: str, blueprint_id: int, generation: str) -> dict:
-        """End a run now. The model may go on for a while, but its late answer is dropped."""
+        """End a run now and do not repeat it. The model may go on for a while, but its late answer is dropped."""
         with self._settling:
-            run = self.read(device, blueprint_id, generation)["execution"]
-            if not run["terminal"] and not self._closing.is_set():
+            run = {**self.read(device, blueprint_id, generation)["execution"], "blueprint_id": blueprint_id}
+            if run["terminal"]:
+                self._cancel_retry(run)
+            elif not self._closing.is_set():
                 self._interrupt(run, "agent_run_stopped", "Der Lauf wurde angehalten.")
         return self.read(device, blueprint_id, generation)
+
+    def _cancel_retry(self, run) -> None:
+        """A stop that comes after the end of the last run ends its next attempts, whether or not they can be planned now."""
+        with self.store.transaction(write=True) as conn:
+            changed = conn.execute(
+                f"""UPDATE device_agent_runs SET state='interrupted', error_code='agent_run_stopped',
+                           result=result || ' Weitere Versuche wurden angehalten.'
+                    WHERE generation=? AND error_code IN ({",".join("?" * len(TEMPORARY))})
+                    AND rowid=(SELECT max(rowid) FROM device_agent_runs WHERE task_id=?)
+                    AND EXISTS (SELECT 1 FROM tasks WHERE id=? AND status='open')""",
+                (run["generation"], *TEMPORARY, run["task_id"], run["task_id"])).rowcount
+            if changed:
+                note = {"run": run["generation"], "state": "interrupted", "error_code": "agent_run_stopped"}
+                self._revise(conn, run["task_id"], lambda task: {"metadata": {**_metadata(task), "agent_run": note}})
 
     # -- what the GUI reads --------------------------------------------------------------------------------
     def mark_runs(self, device: str | None, tasks: list[dict]) -> None:
@@ -561,11 +653,12 @@ class AgentRuns:
                     and note.get("worker_id") == f"system-blueprint-{row['blueprint_id']}"):
                 note["result_available"] = True
 
-    def overview(self, device: str, limit: int, offset: int = 0, before: str | None = None) -> dict:
+    def overview(self, device: str, limit: int, offset: int = 0, before: str | None = None, task_id: int | None = None) -> dict:
         """Every agent and run of this host, the newest run first, for any paired device.
 
         Only the fields named here leave the host: results, notes and role texts stay with the owner, and so does control.
         `before` continues after a run already read, so runs that start meanwhile neither shift nor repeat a page.
+        `task_id` leaves only the runs of one task.
         """
         active = self.chat.active
         with self.store.transaction() as conn:
@@ -584,9 +677,10 @@ class AgentRuns:
                            (SELECT count(*) FROM device_agent_runs e WHERE e.task_id=r.task_id AND e.rowid<=r.rowid) AS attempt
                     FROM device_agent_runs r JOIN device_blueprints b ON b.id=r.blueprint_id
                     LEFT JOIN device_agent_profiles p ON p.blueprint_id=b.id LEFT JOIN tasks t ON t.id=r.task_id
-                    WHERE ? IS NULL OR r.rowid < (SELECT rowid FROM device_agent_runs WHERE generation=?)
+                    WHERE (? IS NULL OR r.rowid < (SELECT rowid FROM device_agent_runs WHERE generation=?))
+                    AND (? IS NULL OR r.task_id=?)
                     ORDER BY r.rowid DESC LIMIT ? OFFSET ?""",
-                (device, before, before, limit + 1, offset)).fetchall()
+                (device, before, before, task_id, task_id, limit + 1, offset)).fetchall()
             planned = self.planned(conn)
             agents = [self._agent_entry(conn, row, active) for row in profiles]
 
@@ -643,8 +737,9 @@ def build_agent_run_router(runs: AgentRuns) -> APIRouter:
     @router.get("/runs")
     def overview(device: DeviceID, limit: Annotated[int, Query(ge=1, le=50)] = 20,
                  offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
-                 before: Annotated[str | None, Query(pattern="^[a-f0-9]{32}$")] = None) -> dict:
-        return runs.overview(device, limit, offset, before)
+                 before: Annotated[str | None, Query(pattern="^[a-f0-9]{32}$")] = None,
+                 task_id: Annotated[int | None, Query(ge=1, le=MAX_ID)] = None) -> dict:
+        return runs.overview(device, limit, offset, before, task_id)
 
     @router.get("/blueprints/{blueprint_id}/runs/{generation}")
     def read(blueprint_id: PathID, generation: Annotated[str, Path(pattern="^[a-f0-9]{32}$")], device: DeviceID) -> dict:

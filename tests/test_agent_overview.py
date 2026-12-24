@@ -143,6 +143,37 @@ def test_pages_have_no_gap_and_no_repeat_while_new_runs_start(host):  # noqa: F8
         assert client.get(RUNS, params={"before": "0" * 32}).status_code == 404
 
 
+def test_the_task_filter_keeps_paging_and_visibility(host):  # noqa: F811
+    app, _, outcomes, _ = host
+    with local_client(app()) as client:
+        owner, peer = device_headers(client), device_headers(client)
+        client.headers.update(owner)
+        _agent(client, auto_work=True)
+        task, other = _task(client, "Work"), _task(client, "Other", assignee="")
+        outcomes += ["backend_error", "ok"] * 2
+        for count in (1, 2, 3):
+            _attempt(client, task, count=count)
+            _attempt(client, _task(client, f"Between {count}"), count=1)
+            _later(client, RETRY_DELAYS[count - 1])
+        for headers in (owner, peer):
+            def read(headers=headers, **query):
+                response = client.get(RUNS, params=query, headers=headers)
+                assert response.status_code == 200
+                return response.json()
+
+            everything = read()
+            wanted = [row for row in everything["runs"] if row["task_id"] == task]
+            assert len(everything["runs"]) == 6 and [row["attempt"] for row in wanted] == [3, 2, 1]
+            assert read(task_id=task) == {**everything, "runs": wanted}
+            page = read(task_id=task, limit=2)
+            rest = read(task_id=task, limit=2, before=page["runs"][-1]["run"])
+            assert page["runs"] + rest["runs"] == wanted and (page["has_more"], rest["has_more"]) == (True, False)
+            for without in (other, 999_999):
+                assert read(task_id=without) == {**everything, "runs": []}
+        for bad in ("0", "-1", "x", "", "1.5", str(2**63)):
+            assert client.get(RUNS, params={"task_id": bad}).status_code == 422, bad
+
+
 def test_tasks_say_whether_an_agent_worked_on_them(host):  # noqa: F811
     app, _, outcomes, _ = host
     with local_client(app()) as client:

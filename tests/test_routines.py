@@ -21,11 +21,12 @@ pytest.importorskip("miles201_chat")
 pytest.importorskip(LIBRARY)
 
 BRIEFING = "morning-briefing"
+OPEN = routines.Routines.open
 
 
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
-    monkeypatch.setattr(routines, "POLL_SECONDS", 3600)  # The tests say when a round runs, and at what time.
+    monkeypatch.setattr(routines.Routines, "open", lambda _self: None)  # The tests say when a round runs, and at what time.
     _module(tmp_path)
     return tmp_path
 
@@ -258,6 +259,7 @@ def test_only_a_complete_order_for_an_own_agent_is_accepted(workspace):
 
 
 def test_the_host_runs_rounds_by_itself_and_goes_on_after_a_broken_one(workspace, monkeypatch):
+    monkeypatch.setattr(routines.Routines, "open", OPEN)
     monkeypatch.setattr(routines, "POLL_SECONDS", 0.05)
     seen = []
 
@@ -279,6 +281,7 @@ def test_the_host_runs_rounds_by_itself_and_goes_on_after_a_broken_one(workspace
 
 
 def test_a_second_host_on_the_workspace_leaves_the_schedules_alone(workspace, monkeypatch):
+    monkeypatch.setattr(routines.Routines, "open", OPEN)
     monkeypatch.setattr(routines, "POLL_SECONDS", 0.05)
     with _host(workspace) as (first, *_), _host(workspace) as (second, *_):
         rounds = []

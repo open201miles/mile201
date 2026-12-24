@@ -316,7 +316,10 @@ again after 1, 5 and 30 minutes, 2 hours and 6 hours. This applies to agents wit
 appointment of an active schedule. In between the task stays `open` with its text unchanged, and
 `metadata.agent_run` holds `attempt` and `next_attempt_at`. If the sixth attempt gets no answer either, the task
 becomes `blocked`. A task that is too long, a request for tools, any other fault or a stop by a person is never
-repeated by itself.
+repeated by itself. Stopping the last run of a task also works during the pause: it ends the planned attempts, and the
+task stays `open` for a manual start. If the last run began more than 24 hours ago, for example because the host was off,
+the host does not repeat it. The task becomes `blocked` with `agent_run_retry_expired`. Open it again and start the
+agent to continue.
 
 **Agents and runs of the host:** `GET /api/agent-studio/runs?limit=20` (1–50) shows every paired device all agents and
 runs of this host, the newest run first, with task, state, `reason_code`, times, attempt and the earliest next attempt.
@@ -324,6 +327,10 @@ runs of this host, the newest run first, with task, state, `reason_code`, times,
 never contains results, notes or role texts. While `has_more` is `true`, continue with `before=<run>` and the last run
 you received. New runs then neither shift nor repeat a page. `offset` also skips runs, but it counts from the newest run
 at that moment. Every task in `/api/tasks` says with `has_agent_run` whether an agent worked on it.
+`task_id=<id>` shows only the runs of one task. The agent list leaves out deleted agents and agents of devices whose
+pairing was revoked, but their runs remain. A run's `agent_id` can therefore be missing from that list, so take the name
+from the run's own `agent_name`. Nobody can stop a run whose device is revoked while it is going. It ends by itself
+after at most five minutes.
 
 **Agent permissions** belong to the paired device that configured the agent. On `/materialize`,
 set `memory_mode` and `allow_task_context` alongside `execution`. New agents and changed role

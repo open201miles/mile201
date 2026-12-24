@@ -310,6 +310,10 @@ für Agenten mit automatischer Bearbeitung und für den letzten Termin eines ein
 Dazwischen bleibt die Aufgabe mit unverändertem Text `open`, und `metadata.agent_run` enthält `attempt` und
 `next_attempt_at`. Bleibt auch der sechste Versuch ohne Antwort, wird die Aufgabe `blocked`. Eine zu lange Aufgabe,
 ein Werkzeugwunsch, ein anderer Fehler oder ein von Hand angehaltener Lauf wird nie von selbst wiederholt.
+Den letzten Lauf einer Aufgabe kannst du auch in der Pause anhalten: Das beendet die geplanten Versuche, und die Aufgabe
+bleibt für einen Start von Hand `open`. Hat der letzte Lauf vor mehr als 24 Stunden begonnen, etwa weil der Host aus war,
+wiederholt der Host ihn nicht. Die Aufgabe wird mit `agent_run_retry_expired` `blocked`. Öffne sie wieder und starte den
+Agenten, um weiterzumachen.
 
 **Agenten und Läufe des Hosts:** `GET /api/agent-studio/runs?limit=20` (1–50) zeigt jedem gekoppelten Gerät alle Agenten
 und Läufe dieses Hosts, den neuesten Lauf zuerst, mit Aufgabe, Zustand, `reason_code`, Zeiten, Versuch und frühestem
@@ -317,7 +321,11 @@ nächsten Versuch. `own` kennzeichnet die Agenten, die dieses Gerät eingerichte
 anhalten und ändern und ihre Laufbelege lesen. Die Antwort enthält nie Ergebnisse, Merksätze oder Rollentexte. Solange
 `has_more` `true` ist, geht es mit `before=<run>` und dem zuletzt erhaltenen Lauf weiter. Neue Läufe verschieben oder
 wiederholen dann keine Seite. Auch `offset` überspringt Läufe, zählt aber ab dem jeweils neuesten Lauf. Jede Aufgabe in
-`/api/tasks` sagt mit `has_agent_run`, ob ein Agent daran gearbeitet hat.
+`/api/tasks` sagt mit `has_agent_run`, ob ein Agent daran gearbeitet hat. `task_id=<id>` zeigt nur die Läufe einer
+Aufgabe. In der Agentenliste fehlen gelöschte Agenten und Agenten von Geräten mit widerrufener Kopplung, ihre Läufe
+bleiben aber sichtbar. Die `agent_id` eines Laufs kann dort also fehlen. Nimm den Namen deshalb aus `agent_name` des
+Laufs. Wird die Kopplung eines Geräts während eines Laufs widerrufen, kann diesen niemand mehr anhalten. Er endet nach
+höchstens fünf Minuten von selbst.
 
 **Agentenberechtigungen** verwaltest du mit dem gekoppelten Gerät, das den Agenten eingerichtet hat.
 Bei `/materialize` stehen `memory_mode` und `allow_task_context` neben `execution`. Bei der Anlage
