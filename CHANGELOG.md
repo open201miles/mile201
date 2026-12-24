@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A module counts as available only after it was really imported. Before, a package with missing parts was shown as available. It is now `degraded` with the reason `import_failed:<error>`.
+
+- `/daemon` leads to `/routinen`. The page needs an interface that only mile200 has and stayed empty here.
+
 - Changing a schedule no longer drops an appointment that has just come due, and a change can no longer hold up the schedule for 15 minutes. A task that a person changed after its last run is not blocked again after 24 hours, and the reason of the failed run stays readable.
 
 - If the model or the host was not ready, an agent that works by itself tries the same task again after 1, 5 and 30 minutes, 2 hours and 6 hours. Before, one failed attempt ended the task. A stop ends the planned attempts, and a run that began more than 24 hours ago is handed back as `blocked` (`agent_run_retry_expired`).

@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, status
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
@@ -1066,6 +1066,14 @@ def create_app(
             + "</ul></body></html>"
         )
         return HTMLResponse(content=html)
+
+    @app.get("/daemon", include_in_schema=False)
+    @app.get("/daemon/", include_in_schema=False)
+    def daemon_page() -> Response:
+        # The page needs mile200's daemon API. This host shows its schedules on /routinen.
+        if dist is None:
+            raise HTTPException(status_code=404, detail="not_found")
+        return RedirectResponse("/routinen", status_code=307)
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def static_gui_catchall(full_path: str) -> Response:

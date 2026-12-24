@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -180,9 +181,19 @@ def test_distribution_without_importable_module_is_unavailable(
     assert status.reason == "installed_but_not_importable"
 
 
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [
+        ("", None),
+        ("raise ImportError('part of the package is missing')", "import_failed:ImportError"),
+        ("raise SystemExit(2)", "import_failed:SystemExit"),
+    ],
+)
 def test_import_must_be_owned_by_the_matching_distribution(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    source: str,
+    reason: str | None,
 ) -> None:
     root = tmp_path / "site-packages"
     module_file = root / "isolated_pkg" / "__init__.py"
@@ -205,9 +216,17 @@ def test_import_must_be_owned_by_the_matching_distribution(
     monkeypatch.setattr(adapters_module.importlib_metadata, "distribution", lambda _name: dist)
     monkeypatch.setattr(adapters_module.importlib.util, "find_spec", lambda _name: found)
 
-    status = AdapterRegistry(specs=(spec,)).probe_one("isolated")
+    module_file.parent.mkdir(parents=True)
+    module_file.write_text(source, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(root))
+    monkeypatch.delitem(sys.modules, "isolated_pkg", raising=False)
 
-    assert status.available is True
+    status = AdapterRegistry(specs=(spec,)).probe_one("isolated")
+    sys.modules.pop("isolated_pkg", None)
+
+    assert status.available is (reason is None)
+    assert status.state == ("available" if reason is None else "degraded")
+    assert status.reason == reason
     assert status.package_name == "isolated-dist"
     assert status.import_name == "isolated_pkg"
 
