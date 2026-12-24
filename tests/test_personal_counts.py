@@ -70,7 +70,7 @@ def test_counts_need_device_auth_and_a_workspace(tmp_path, monkeypatch):
         assert client.get(URL, headers=headers).status_code == 404
         assert URL not in client.get("/api/gui/capabilities", headers=headers).text
     app = create_app(db_path=tmp_path / "standalone.db")
-    assert not any(route.path == URL for route in app.routes)
+    assert not any(getattr(route, "path", None) == URL for route in app.routes)
 
 
 def test_read_only_snapshot_is_read_afresh(tmp_path):
