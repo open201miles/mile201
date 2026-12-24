@@ -228,6 +228,12 @@ and restore notes and logbook entries. Each device has its own SQLite file in
 creates a new device with an empty list. Notes of the previous device stay on
 disk and are not shown.
 
+**Rules** (`/governance/regeln`, `policy-registry`): shows the rules and decisions registered on this computer, read-only.
+The host reads `~/.policy-registry/registry.json` or the file named in `POLICY_REGISTRY_PATH`. Without that file the page
+stays unconnected, because a missing registry is not an empty one. Every paired device sees the titles, also of entries
+marked `private`. Paths, quotes, summaries and owners stay on the computer. The host does not check the source files of
+the rules and does not enforce them. Locks are not connected yet, so `/api/governance/status` reports them as unknown.
+
 **Schedules** (`/routinen`, `201miles-scheduler` 0.3.7): a paired browser can create,
 edit and delete one-time, daily, interval and cron definitions. They are stored in
 `mile201.scheduler.db`, which the host creates at startup. A definition with the executor
@@ -404,6 +410,7 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `GET`, `POST` | `/api/chat/sessions` | `:8000` | List or create persistent chat sessions |
 | `GET` | `/api/chat/sessions/{id}` | `:8000` | Read a session and its messages |
 | `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Append a session message |
+| `GET` | `/api/governance/policy-registry`, `/decisions`, `/policies`, `/effective-policy`, `/status` | `:8000` | Rules and decisions registered on this computer, without paths or quotes |
 | `GET`, `POST` | `/api/notes` | `:8000` | List, search or create notes of the paired device |
 | `POST` | `/api/notes/{id}/archive`, `/api/notes/{id}/unarchive` | `:8000` | Archive or restore a note |
 | `POST` | `/api/agents/{id}/memory-mode` | `:8000` | Set the agent's memory and task-list grants |
