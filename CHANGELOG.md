@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Only the host that holds the workspace can start an agent (`409 agent_run_workspace_busy`), and the automatic worker selects its task without blocking other writers.
+
 - Added a device-authenticated module catalog endpoint that exposes installer states and available install or remove actions to the GUI.
 
 - Added local module install and remove APIs with device-bound preview confirmation and a module status refresh after success.

@@ -343,7 +343,8 @@ eine passende Sicherung wieder her. Eine neuere Datenbank erfordert einen neuere
   Rollenart `hintergrund_worker`, `task_worker`, `boss_routing` oder `expert_role` voraus; andere
   Arten bleiben nur eingerichtet.
 - Pro Host läuft höchstens ein Lauf (ein zweiter Start ergibt 409). Dieselbe `start_request_id`
-  liefert den vorhandenen Beleg. `GET /api/agent-studio/blueprints/{id}/runs/{generation}` liest einen
+  liefert den vorhandenen Beleg. Ein zweiter Host im selben Arbeitsbereich lehnt neue Starts ab
+  (`409 agent_run_workspace_busy`). `GET /api/agent-studio/blueprints/{id}/runs/{generation}` liest einen
   Lauf samt vollständigem Ergebnis für das Gerät, das ihn gestartet hat. Frühere Belege bleiben auch
   ohne eingerichtetes Modell lesbar.
 - Fehlt das Modell, antwortet es nicht innerhalb von fünf Minuten, will es Werkzeuge nutzen oder ist die

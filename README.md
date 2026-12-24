@@ -347,7 +347,8 @@ a newer host.
   for the agent. That needs the local chat model, `201miles-chat` and a role kind `hintergrund_worker`,
   `task_worker`, `boss_routing` or `expert_role`; other kinds stay configured only.
 - One run at a time per host (a second start gives 409). The same `start_request_id` returns the
-  existing receipt. `GET /api/agent-studio/blueprints/{id}/runs/{generation}` reads a run, including the
+  existing receipt. A second host on the same workspace refuses new starts (`409 agent_run_workspace_busy`).
+  `GET /api/agent-studio/blueprints/{id}/runs/{generation}` reads a run, including the
   full result, for the device that started it. Earlier receipts remain readable without a configured model.
 - If the model is missing, does not answer within five minutes, wants tools or the task is too long
   for it (over 16,000 characters), the task becomes `blocked` with a short reason and keeps its text.
