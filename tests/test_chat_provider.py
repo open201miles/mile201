@@ -121,3 +121,51 @@ def test_a_model_set_by_the_start_command_stays_and_a_damaged_choice_is_ignored(
         store.set_kv(gui_chat.SAVED_PROVIDER, damaged)
         with local_client(create_app(workspace=tmp_path)) as client:
             assert client.get(PROVIDER, headers=device_headers(client)).json()["selected"] is None
+
+
+def test_the_tray_routes_show_and_change_the_real_chat_model(tmp_path, ollama):
+    def slot(model):
+        return {"slot_id": "buddha_chat", "updates": {"model": model}}
+
+    with local_client(create_app(workspace=tmp_path)) as client:
+        auth = device_headers(client)
+        assert client.get("/api/models", headers=auth).json() == {"ok": True, "active": "", "models": ["test-model"]}
+        for path, body in (("/api/model", {"model": "other"}), ("/api/slots", slot("other")), ("/api/slots", slot(5))):
+            assert client.post(path, headers=auth, json=body).status_code == 422
+        for path, body in (("/api/model", {"model": "test-model"}), ("/api/slots", slot("test-model"))):
+            assert client.post(path, headers=auth, json=body).status_code == 200
+            assert client.get(PROVIDER, headers=auth).json()["selected"] == CHOICE
+            assert client.get("/api/models", headers=auth).json()["active"] == "test-model"
+            status = client.get("/api/status", headers=auth).json()
+            assert (status["backend"], status["model"]) == ("ollama", "test-model")
+            assert client.delete(PROVIDER, headers=auth).status_code == 200
+        assert "model" not in client.get("/api/slots", headers=auth).json()["slots"]["buddha_chat"]
+
+    config, _ = ollama
+    with local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as client:
+        auth = device_headers(client)
+        assert client.get("/api/models", headers=auth).json()["active"] == "test-model"
+        assert client.post("/api/model", headers=auth, json={"model": "test-model"}).status_code == 200
+        refused = client.post("/api/slots", headers=auth, json=slot("other"))
+        assert (refused.status_code, refused.json()["detail"]) == (409, "chat_provider_set_by_start_command")
+
+
+def test_choosing_a_model_keeps_a_slot_change_made_meanwhile(tmp_path, ollama, monkeypatch):
+    with local_client(create_app(workspace=tmp_path)) as client:
+        auth = device_headers(client)
+        db = client.app.state.db
+        db.set_kv("runtime.model", "old-model")
+        db.set_kv("runtime.slots", {"buddha_chat": {"model": "old-model", "mode": "safe"}, "buddha_connector": {"enabled": True}})
+        assert client.get("/api/slots", headers=auth).json()["slots"]["buddha_chat"] == {"mode": "safe"}
+        assert client.get("/api/status", headers=auth).json()["model"] == ""
+
+        async def slow_models(_url):  # Another client switches the connector off while the provider answers.
+            db.set_kv("runtime.slots", {**db.get_kv("runtime.slots"), "buddha_connector": {"enabled": False}})
+            return ["test-model"]
+
+        monkeypatch.setattr(gui_chat, "list_models", slow_models)
+        body = {"slot_id": "buddha_chat", "updates": {"model": "test-model", "mode": "full"}}
+        assert client.post("/api/slots", headers=auth, json=body).status_code == 200
+        slots = client.get("/api/slots", headers=auth).json()["slots"]
+        assert slots["buddha_connector"] == {"enabled": False} and slots["buddha_chat"] == {"mode": "full"}
+        assert client.get("/api/status", headers=auth).json()["model"] == "test-model"

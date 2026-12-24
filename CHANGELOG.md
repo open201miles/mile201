@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The tray and other clients of `/api/status`, `/api/models`, `/api/model` and `/api/slots` now see and change the chat model that is really used. Before, the list of models was empty and a choice had no effect. Without a chosen model, `/api/status` names none. A model set with the start command cannot be changed there and is refused with the reason.
+
 - Calendar and personal routines have interfaces (`/api/calendar/*`, `/api/routines`). The data stays in one local file, `termine-routinen.db` next to the workspace database, and all paired devices see the same entries. The library `assistant-core` does the work. Without its calendar part the host reports the page `/life` as unavailable.
 
 - The device sign-in page is available in the ten languages of the GUI. It uses the language chosen in the GUI, else that of the browser, else English. Before, it was only in German.
