@@ -46,6 +46,7 @@ from mile201.device_auth import (
     require_loopback,
 )
 from mile201.device_dashboard import build_device_dashboard_router
+from mile201.governance import Locks, Rules, build_governance_router
 from mile201.gui_chat import (
     ChatProvider,
     GuiChatConfig,
@@ -629,6 +630,9 @@ def create_app(
 
         notes = DeviceNotes(store.path, registry)
         app.include_router(build_notes_router(notes))
+        rules = Rules(registry)
+        locks = Locks(registry)
+        app.include_router(build_governance_router(rules, locks))
         scheduler = SchedulerConfiguration(store.path, registry)
         app.include_router(build_scheduler_router(scheduler))
         roles = RoleLibrary(workspace or installed, role_module_pins, exported_roles)
@@ -951,6 +955,11 @@ def create_app(
                     ("DELETE", "/api/agent-triggers/{id}"),
                 )),
                 ("roles", "/agenten/blueprints", roles.reason, (("GET", "/api/agenten/library"),)),
+                ("rules", "/governance/regeln", rules.reason_code, tuple(
+                    ("GET", f"/api/governance/{name}")
+                    for name in ("policy-registry", "effective-policy", "decisions", "policies")
+                )),
+                ("locks", "/governance/sperren", locks.reason_code, (("GET", "/api/governance/locks"),)),
             ):
                 pages.append({"id": page_id, "path": page_path,
                               "status": "configured" if reason is None else "unavailable",
@@ -963,6 +972,7 @@ def create_app(
             endpoints.extend(
                 {"method": method, "path": path, "kind": kind, "available": True, "auth": auth_mode}
                 for method, path, kind in (
+                    ("GET", "/api/governance/status", "read"),
                     ("GET", "/api/scheduler/status", "read"),
                     ("GET", "/api/system/workers/models", "read"),
                     ("GET", "/api/system/core-agents", "read"),

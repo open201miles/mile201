@@ -234,6 +234,21 @@ hat eine eigene SQLite-Datei in `mile201.db.notes/` neben der Workspace-Datenban
 Eine erneute Anmeldung des Browsers legt ein neues Gerät mit leerer Liste an. Die
 Notizen des bisherigen Geräts bleiben auf der Festplatte und werden nicht angezeigt.
 
+**Regeln** (`/governance/regeln`, `policy-registry`): Zeigt die auf diesem Rechner eingetragenen Regeln und
+Entscheidungen, nur lesend. Der Host liest `~/.policy-registry/registry.json` oder die Datei aus
+`POLICY_REGISTRY_PATH`. Fehlt sie, gilt die Seite als nicht angebunden, denn eine fehlende Datei ist keine leere
+Liste. Jedes angemeldete Gerät sieht die Titel, auch die der als `private` markierten Einträge. Pfade, Zitate,
+Zusammenfassungen und Besitzer bleiben auf dem Rechner. Der Host prüft die Quelldateien der Regeln nicht und setzt
+sie nicht durch.
+
+**Sperren** (`/governance/sperren`, `lock-master`): Zeigt die aktiven `LOCK*.txt`-Dateien in den Ordnern, die du
+nennst, nur lesend. Die Ordner stehen in `~/.lock-master/lock_roots.json` oder in der Datei aus `MILE201_LOCK_ROOTS`,
+zum Beispiel `{"roots": [{"path": "~/projekte"}]}`. Fehlt die Datei oder gibt es keinen der Ordner, ist der Zustand
+unbekannt und nicht null. Fehlen nur einige Ordner, meldet die Antwort `partial`. Ordner wie `node_modules` oder
+Bauergebnisse gehören in `skip_dirs`, siehe die Beispieldatei von `lock-master`. Jedes angemeldete Gerät sieht Name,
+Bereich und Art einer Sperre. Pfad, Besitzer und Zweck bleiben auf dem Rechner. Ein Suchlauf gilt 30 Sekunden. Wird
+keine Sperre angezeigt, ist das keine Erlaubnis zum Schreiben.
+
 **Zeitpläne** (`/routinen`, `201miles-scheduler` 0.3.7): Ein angemeldeter Browser kann
 einmalige, tägliche, Intervall- und Cron-Einträge anlegen, bearbeiten und löschen. Sie
 liegen in `mile201.scheduler.db`. Bei `agent` legt der Host zum Termin eine Aufgabe mit
@@ -408,6 +423,7 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 | `GET`, `POST` | `/api/chat/sessions` | `:8000` | Persistente Chat-Sitzungen auflisten oder anlegen |
 | `GET` | `/api/chat/sessions/{id}` | `:8000` | Sitzung und Nachrichten lesen |
 | `POST` | `/api/chat/sessions/{id}/messages` | `:8000` | Eine Nachricht zur Sitzung hinzufügen |
+| `GET` | `/api/governance/policy-registry`, `/decisions`, `/policies`, `/effective-policy`, `/locks`, `/status` | `:8000` | Regeln, Entscheidungen und Sperren dieses Rechners, ohne Pfade und Zitate |
 | `GET`, `POST` | `/api/notes` | `:8000` | Notizen des angemeldeten Geräts auflisten, durchsuchen oder anlegen |
 | `POST` | `/api/notes/{id}/archive`, `/api/notes/{id}/unarchive` | `:8000` | Notiz archivieren oder wiederherstellen |
 | `POST` | `/api/agents/{id}/memory-mode` | `:8000` | Merksätze und Aufgabenliste getrennt freigeben |
