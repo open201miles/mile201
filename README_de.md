@@ -521,7 +521,7 @@ Neben dem Assistenz-Kern bietet [`13upto200`](https://github.com/13upto200) übe
 - **Kein alter Monolith:** Keine Abhängigkeiten auf private Laufzeiten oder Alt-Monolith-Datenbanken.
 - **Ausfallsichere Degradation:** Fehlende optionale Module werden in `/api/modules` und `mile201 doctor --json` sauber als `unavailable` ausgewiesen, ohne die Kern-API zu beeinträchtigen.
 - **Optimistische Nebenläufigkeit & Pfadschutz:** Task-Updates unterstützen `expected_version`-CAS (`409` bei Konflikt); statische GUI-Auslieferung prüft jeden Pfad gegen Traversal-Angriffe.
-- **Plattformübergreifende CI:** Automatisch getestet auf `ubuntu-latest`, `windows-latest` und `macos-latest` mit Python 3.10–3.13.
+- **Plattformübergreifende CI:** Automatisch getestet auf `ubuntu-latest`, `windows-latest` und `macos-latest` mit Python 3.10–3.13. Pull Requests laufen dort ohne macOS; die Maintainer prüfen sie auf dem eigenen Mac (Commit-Status `schleuse/mac`).
 
 ---
 
