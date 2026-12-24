@@ -169,7 +169,9 @@ def test_control_router_and_tray_compatibility(tmp_path: Path) -> None:
     main_status = main_client.get("/api/status").json()
     assert main_status["mode"] == "full"
     assert main_status["backend"] == "ollama"
-    assert main_status["model"] == "qwen-local"
+    # The model saved over the separate port has no effect on the chat of the main app.
+    assert main_status["model"] == ""
+    assert ctrl_client.get("/api/status").json()["model"] == "qwen-local"
 
     perms_res = main_client.post("/api/permissions", json={"permissions": {"camera": True}})
     assert perms_res.status_code == 200
