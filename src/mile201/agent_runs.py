@@ -325,7 +325,7 @@ class AgentRuns:
         any paired device can write the metadata of a task.
         """
         rows = conn.execute(  # SQLite takes the other columns of `r` from the row with the highest rowid.
-            """SELECT t.id, t.assignee, r.generation, r.blueprint_id, r.error_code, r.started_at, r.finished_at,
+            """SELECT t.id, t.assignee, t.updated_at, r.generation, r.blueprint_id, r.error_code, r.started_at, r.finished_at,
                       count(*) AS attempts, max(r.rowid),
                       a.trigger_id, a.rowid=(SELECT max(n.rowid) FROM device_agent_appointments n
                                              WHERE n.trigger_id=a.trigger_id) AS latest
@@ -384,8 +384,11 @@ class AgentRuns:
     def expire(self) -> None:
         """Hand tasks back to a person if their last run began too long ago to be repeated."""
         def expired(conn) -> list[sqlite3.Row]:
+            # A person who changed the task after the run has seen it. It stays as they left it.
             return [row for row in self._repeatable(conn).values()
-                    if row["attempts"] <= len(RETRY_DELAYS) and self._expired(row)]
+                    if row["attempts"] <= len(RETRY_DELAYS) and self._expired(row)
+                    and datetime.fromisoformat(row["updated_at"])
+                    <= datetime.fromisoformat(row["finished_at"]) + timedelta(minutes=1)]
 
         if not self.holds_workspace:
             return
@@ -398,12 +401,14 @@ class AgentRuns:
         with self.store.transaction(write=True) as conn:
             for row in expired(conn):
                 # The receipt changes too. Otherwise the task would be blocked again as soon as a person opens it.
+                state, before = conn.execute("SELECT state, result FROM device_agent_runs WHERE generation=?",
+                                             (row["generation"],)).fetchone()
+                reason = f"{before} {text}".strip() if before else text  # Why it failed stays readable.
                 conn.execute("UPDATE device_agent_runs SET error_code=?, result=? WHERE generation=?",
-                             (code, text, row["generation"]))
-                state = conn.execute("SELECT state FROM device_agent_runs WHERE generation=?", (row["generation"],)).fetchone()[0]
-                note = {"run": row["generation"], "state": state, "error_code": code, "reason": text}
+                             (code, reason, row["generation"]))
+                note = {"run": row["generation"], "state": state, "error_code": code, "reason": reason}
                 self._revise(conn, row["id"], lambda task, row=row, note=note: {
-                    "status": "blocked", "description": self._blocked(conn, row["blueprint_id"], task, text),
+                    "status": "blocked", "description": self._blocked(conn, row["blueprint_id"], task, note["reason"]),
                     "metadata": {**_metadata(task), "agent_run": note}})
             self._commit_if_owner(conn)
 

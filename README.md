@@ -239,7 +239,7 @@ both at execution time. It keeps the list out of the shared task description.
 
 - An appointment creates its task once, also after a crash or a restart.
 - Of several missed appointments only the last one is made up for, and none from before
-  the schedule was last changed.
+  the schedule was last changed. An appointment that is due when the change arrives still counts.
 - While the task of an earlier appointment waits or runs, the next one is skipped.
 - If the model or the host was not ready, the task of the last appointment is tried again after a pause (see agent runs below).
   Until then the next appointments are skipped. A run that was stopped or failed for another reason is not repeated by itself.

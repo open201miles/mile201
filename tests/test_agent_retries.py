@@ -225,6 +225,7 @@ def _age(client, task, **by):
         row = conn.execute("SELECT max(rowid) AS id, started_at, finished_at FROM device_agent_runs WHERE task_id=?", (task,)).fetchone()
         moved = [value and (datetime.fromisoformat(value) - timedelta(**by)).isoformat() for value in row[1:]]
         conn.execute("UPDATE device_agent_runs SET started_at=?, finished_at=? WHERE rowid=?", (*moved, row["id"]))
+        conn.execute("UPDATE tasks SET updated_at=? WHERE id=?", (moved[1] or moved[0], task))
 
 
 def test_a_stop_during_the_pause_ends_the_attempts_also_after_a_restart(host):
@@ -347,7 +348,7 @@ def test_a_run_from_before_yesterday_is_handed_back_to_a_person(host, hours, rep
         agent = _agent(client, auto_work=True)
         task = _task(client, "Work", description="Original text.")
         outcomes += ["backend_error"]
-        _attempt(client, task, count=1)
+        failed = _attempt(client, task, count=1)["metadata"]["agent_run"]["reason"]
         _age(client, task, hours=hours)
         if repeated:
             assert _attempt(client, task, count=2)["status"] == "review" and len(calls) == 2
@@ -359,11 +360,30 @@ def test_a_run_from_before_yesterday_is_handed_back_to_a_person(host, hours, rep
         note, row = old["metadata"]["agent_run"], _runs(client)[0]
         assert (note["error_code"], row["reason_code"], row["state"]) == ("agent_run_retry_expired",) * 2 + ("blocked",)
         assert old["description"].endswith(note["reason"]) and "next_attempt_at" not in note
+        assert note["reason"].startswith(failed) and len(note["reason"]) > len(failed) > 0  # Why it failed stays readable.
         # A person opens it again. It is neither blocked again nor started without them.
         assert client.patch(f"/api/tasks/{task}", json={"status": "open", "expected_version": old["version"]}).status_code == 200
         assert _attempt(client, task, count=1)["status"] == "open" and len(calls) == 1
         assert _start(client, agent, "d" * 32).status_code == 200
         _run(client, agent, task, state="completed")
+
+
+def test_a_task_that_a_person_opened_again_is_not_blocked_once_more(host):
+    app, calls, outcomes, _ = host
+    with local_client(app()) as client:
+        client.headers.update(device_headers(client))
+        _agent(client, auto_work=True)
+        task = _task(client, "Work", description="Original text.")
+        outcomes += ["backend_error"]
+        version = _attempt(client, task, count=1)["version"]
+        _age(client, task, hours=25)
+        for status in ("cancelled", "open"):
+            changed = client.patch(f"/api/tasks/{task}", json={"status": status, "expected_version": version})
+            assert changed.status_code == 200
+            version += 1
+        left = _attempt(client, task, count=1)
+        assert (left["status"], left["description"], left["version"]) == ("open", "Original text.", version)
+        assert _runs(client)[0]["next_attempt_at"] is None and len(calls) == 1
 
 
 @pytest.mark.parametrize("hours, status", [(1, "open"), (25, "blocked")])
