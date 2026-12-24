@@ -48,12 +48,15 @@ from mile201.device_auth import (
 from mile201.device_dashboard import build_device_dashboard_router
 from mile201.governance import Locks, Rules, build_governance_router
 from mile201.gui_chat import (
+    BACKENDS,
     ChatProvider,
     GuiChatConfig,
     build_chat_provider_router,
     build_gui_chat_router,
     configured_gui_chat,
+    list_models,
 )
+from mile201.gui_chat import SLOT as CHAT_SLOT
 from mile201.gui_dist import MANIFEST, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
 from mile201.life import ROUTES as LIFE_ROUTES
 from mile201.life import LifeStore, build_life_router
@@ -289,9 +292,18 @@ def build_control_router(
     *,
     gui_info_fn: Any,
     require_auth: Any,
+    chat: ChatProvider | None = None,
 ) -> APIRouter:
-    """Create the :8081-compatible Control API router for tray and local control."""
+    """Create the :8081-compatible Control API router for tray and local control.
+
+    With `chat`, the model routes show and change the host's real chat model.
+    """
     router = APIRouter(tags=["control"])
+
+    async def choose_model(model: str) -> None:
+        active = chat.active.config
+        if active is None or active.model != model:
+            await chat.choose(active.backend if active else BACKENDS[0], model)
 
     @router.get("/health")
     def health() -> Response:
@@ -306,7 +318,10 @@ def build_control_router(
 
     @router.get("/api/status")
     def api_status(request: Request) -> dict[str, Any]:
-        return _build_status_payload(db, adapters, gui_info_fn(), device_id=request_device_id(request))
+        payload = _build_status_payload(db, adapters, gui_info_fn(), device_id=request_device_id(request))
+        if chat and chat.active.config:
+            payload.update(backend=chat.active.config.backend, model=chat.active.config.model)
+        return payload
 
     @router.get("/api/backends")
     def api_backends() -> dict[str, Any]:
@@ -328,7 +343,11 @@ def build_control_router(
         }
 
     @router.get("/api/models")
-    def api_models() -> dict[str, Any]:
+    async def api_models() -> dict[str, Any]:
+        if chat:
+            active = chat.active.config
+            offered = await list_models(chat.url(active.backend if active else BACKENDS[0]))
+            return {"ok": True, "active": active.model if active else "", "models": offered or []}
         return {
             "ok": True,
             "active": db.get_kv("runtime.model", ""),
@@ -336,8 +355,11 @@ def build_control_router(
         }
 
     @router.post("/api/model", dependencies=[Depends(require_auth)])
-    def api_set_model(body: ModelSelectRequest) -> dict[str, Any]:
+    async def api_set_model(body: ModelSelectRequest) -> dict[str, Any]:
         model = body.model.strip()
+        if chat:
+            await choose_model(model)
+            return {"ok": True, "model": model}
         db.set_kv("runtime.model", model)
         models = list(db.get_kv("runtime.models", []))
         if model and model not in models:
@@ -379,12 +401,18 @@ def build_control_router(
         return {"ok": True, "slots": slots}
 
     @router.post("/api/slots", dependencies=[Depends(require_auth)])
-    def api_update_slot(body: SlotUpdateRequest) -> dict[str, Any]:
+    async def api_update_slot(body: SlotUpdateRequest) -> dict[str, Any]:
         if body.slot_id.startswith("system-blueprint-"):
             raise HTTPException(status_code=422, detail="agent_profile_slot_read_only")  # Agents change on their role.
         slots = dict(db.get_kv("runtime.slots", {}))
         current = dict(slots.get(body.slot_id, {})) if isinstance(slots.get(body.slot_id), dict) else {}
         current.update(body.updates)
+        if chat and body.slot_id == CHAT_SLOT and "model" in current:
+            model = current.pop("model")  # The host keeps its chat model in one place.
+            if "model" in body.updates:
+                if not isinstance(model, str) or not 0 < len(model.strip()) <= 200:
+                    raise HTTPException(status_code=422, detail="chat_provider_model_unknown")
+                await choose_model(model.strip())
         slots[body.slot_id] = current
         db.set_kv("runtime.slots", slots)
         return {"ok": True, "slot_id": body.slot_id, "slot": current, "slots": slots}
@@ -604,11 +632,11 @@ def create_app(
     def gui_info() -> dict[str, Any]:
         return _gui_dist_info(dist)
 
+    chat = ChatProvider(store, registry, chat_config, auth_token=token, device_auth=device_auth)
     if include_control_routes:
         app.include_router(
-            build_control_router(store, registry, gui_info_fn=gui_info, require_auth=require_auth)
+            build_control_router(store, registry, gui_info_fn=gui_info, require_auth=require_auth, chat=chat)
         )
-    chat = ChatProvider(store, registry, chat_config, auth_token=token, device_auth=device_auth)
     blueprints = None
     installed = store.path.parent.parent if store.path.parent.name == "state" else None
     counts_device = None

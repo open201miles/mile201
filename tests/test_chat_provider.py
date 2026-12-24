@@ -121,3 +121,30 @@ def test_a_model_set_by_the_start_command_stays_and_a_damaged_choice_is_ignored(
         store.set_kv(gui_chat.SAVED_PROVIDER, damaged)
         with local_client(create_app(workspace=tmp_path)) as client:
             assert client.get(PROVIDER, headers=device_headers(client)).json()["selected"] is None
+
+
+def test_the_tray_routes_show_and_change_the_real_chat_model(tmp_path, ollama):
+    def slot(model):
+        return {"slot_id": "buddha_chat", "updates": {"model": model}}
+
+    with local_client(create_app(workspace=tmp_path)) as client:
+        auth = device_headers(client)
+        assert client.get("/api/models", headers=auth).json() == {"ok": True, "active": "", "models": ["test-model"]}
+        for path, body in (("/api/model", {"model": "other"}), ("/api/slots", slot("other")), ("/api/slots", slot(5))):
+            assert client.post(path, headers=auth, json=body).status_code == 422
+        for path, body in (("/api/model", {"model": "test-model"}), ("/api/slots", slot("test-model"))):
+            assert client.post(path, headers=auth, json=body).status_code == 200
+            assert client.get(PROVIDER, headers=auth).json()["selected"] == CHOICE
+            assert client.get("/api/models", headers=auth).json()["active"] == "test-model"
+            status = client.get("/api/status", headers=auth).json()
+            assert (status["backend"], status["model"]) == ("ollama", "test-model")
+            assert client.delete(PROVIDER, headers=auth).status_code == 200
+        assert "model" not in client.get("/api/slots", headers=auth).json()["slots"]["buddha_chat"]
+
+    config, _ = ollama
+    with local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as client:
+        auth = device_headers(client)
+        assert client.get("/api/models", headers=auth).json()["active"] == "test-model"
+        assert client.post("/api/model", headers=auth, json={"model": "test-model"}).status_code == 200
+        refused = client.post("/api/slots", headers=auth, json=slot("other"))
+        assert (refused.status_code, refused.json()["detail"]) == (409, "chat_provider_set_by_start_command")

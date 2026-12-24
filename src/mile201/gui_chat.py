@@ -205,6 +205,28 @@ class ChatProvider:
         self.db.set_kv(SAVED_PROVIDER, {"backend": config.backend, "model": config.model} if config else None)
         self.use(config)
 
+    def require_editable(self) -> None:
+        if self.fixed:
+            raise HTTPException(409, "chat_provider_set_by_start_command")
+
+    async def change(self, config: GuiChatConfig | None) -> None:
+        self.require_editable()
+        try:
+            await run_in_threadpool(self.save, config)
+        except sqlite3.Error as exc:
+            raise HTTPException(503, "chat_provider_store_unavailable") from exc
+
+    async def choose(self, backend: str, model: str) -> None:
+        """Use a model the local provider really offers."""
+        self.require_editable()
+        url = DEFAULT_URLS[backend]
+        models = await list_models(url)
+        if models is None:
+            raise HTTPException(503, "chat_provider_not_reachable")
+        if model not in models:
+            raise HTTPException(422, "chat_provider_model_unknown")
+        await self.change(GuiChatConfig(url, model, backend))
+
 
 class ChatProviderChoice(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -219,16 +241,6 @@ def build_chat_provider_router(chat: ChatProvider) -> APIRouter:
     def require_device(request: Request) -> None:
         if request_device_id(request) is None:
             raise HTTPException(401, "device_credential_required")
-
-    def require_editable() -> None:
-        if chat.fixed:
-            raise HTTPException(409, "chat_provider_set_by_start_command")
-
-    def save(config: GuiChatConfig | None) -> None:
-        try:
-            chat.save(config)
-        except sqlite3.Error as exc:
-            raise HTTPException(503, "chat_provider_store_unavailable") from exc
 
     router = APIRouter(prefix="/api/chat-provider", dependencies=[Depends(require_device)])
 
@@ -251,20 +263,12 @@ def build_chat_provider_router(chat: ChatProvider) -> APIRouter:
 
     @router.put("")
     async def choose(body: ChatProviderChoice) -> dict[str, Any]:
-        require_editable()
-        url = DEFAULT_URLS[body.backend]
-        models = await list_models(url)
-        if models is None:
-            raise HTTPException(503, "chat_provider_not_reachable")
-        if body.model not in models:
-            raise HTTPException(422, "chat_provider_model_unknown")
-        await run_in_threadpool(save, GuiChatConfig(url, body.model, body.backend))
+        await chat.choose(body.backend, body.model)
         return await read()
 
     @router.delete("")
     async def reset() -> dict[str, Any]:
-        require_editable()
-        await run_in_threadpool(save, None)
+        await chat.change(None)
         return await read()
 
     return router
