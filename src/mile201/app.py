@@ -300,6 +300,12 @@ def build_control_router(
     """
     router = APIRouter(tags=["control"])
 
+    def stored_slots() -> dict[str, Any]:
+        slots = dict(db.get_kv("runtime.slots", {}))
+        if chat and isinstance(slots.get(CHAT_SLOT), dict):  # A model saved here earlier has no effect.
+            slots[CHAT_SLOT] = {key: value for key, value in slots[CHAT_SLOT].items() if key != "model"}
+        return slots
+
     async def choose_model(model: str) -> None:
         active = chat.active.config
         if active is None or active.model != model:
@@ -319,8 +325,11 @@ def build_control_router(
     @router.get("/api/status")
     def api_status(request: Request) -> dict[str, Any]:
         payload = _build_status_payload(db, adapters, gui_info_fn(), device_id=request_device_id(request))
-        if chat and chat.active.config:
-            payload.update(backend=chat.active.config.backend, model=chat.active.config.model)
+        if chat:
+            active = chat.active.config
+            payload["model"] = active.model if active else ""
+            if active:
+                payload["backend"] = active.backend
         return payload
 
     @router.get("/api/backends")
@@ -393,7 +402,7 @@ def build_control_router(
 
     @router.get("/api/slots")
     def api_get_slots(request: Request) -> dict[str, Any]:
-        slots = dict(db.get_kv("runtime.slots", {}))
+        slots = stored_slots()
         device = request_device_id(request)
         if device:
             # The store of the main app knows whether an agent can run; the separate control app does not.
@@ -404,15 +413,16 @@ def build_control_router(
     async def api_update_slot(body: SlotUpdateRequest) -> dict[str, Any]:
         if body.slot_id.startswith("system-blueprint-"):
             raise HTTPException(status_code=422, detail="agent_profile_slot_read_only")  # Agents change on their role.
-        slots = dict(db.get_kv("runtime.slots", {}))
+        updates = dict(body.updates)
+        if chat and body.slot_id == CHAT_SLOT and "model" in updates:
+            model = updates.pop("model")  # The host keeps its chat model in one place.
+            if not isinstance(model, str) or not 0 < len(model.strip()) <= 200:
+                raise HTTPException(status_code=422, detail="chat_provider_model_unknown")
+            await choose_model(model.strip())
+        # No await from here on: another change of the slots in between would be lost.
+        slots = stored_slots()
         current = dict(slots.get(body.slot_id, {})) if isinstance(slots.get(body.slot_id), dict) else {}
-        current.update(body.updates)
-        if chat and body.slot_id == CHAT_SLOT and "model" in current:
-            model = current.pop("model")  # The host keeps its chat model in one place.
-            if "model" in body.updates:
-                if not isinstance(model, str) or not 0 < len(model.strip()) <= 200:
-                    raise HTTPException(status_code=422, detail="chat_provider_model_unknown")
-                await choose_model(model.strip())
+        current.update(updates)
         slots[body.slot_id] = current
         db.set_kv("runtime.slots", slots)
         return {"ok": True, "slot_id": body.slot_id, "slot": current, "slots": slots}

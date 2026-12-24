@@ -148,3 +148,24 @@ def test_the_tray_routes_show_and_change_the_real_chat_model(tmp_path, ollama):
         assert client.post("/api/model", headers=auth, json={"model": "test-model"}).status_code == 200
         refused = client.post("/api/slots", headers=auth, json=slot("other"))
         assert (refused.status_code, refused.json()["detail"]) == (409, "chat_provider_set_by_start_command")
+
+
+def test_choosing_a_model_keeps_a_slot_change_made_meanwhile(tmp_path, ollama, monkeypatch):
+    with local_client(create_app(workspace=tmp_path)) as client:
+        auth = device_headers(client)
+        db = client.app.state.db
+        db.set_kv("runtime.model", "old-model")
+        db.set_kv("runtime.slots", {"buddha_chat": {"model": "old-model", "mode": "safe"}, "buddha_connector": {"enabled": True}})
+        assert client.get("/api/slots", headers=auth).json()["slots"]["buddha_chat"] == {"mode": "safe"}
+        assert client.get("/api/status", headers=auth).json()["model"] == ""
+
+        async def slow_models(_url):  # Another client switches the connector off while the provider answers.
+            db.set_kv("runtime.slots", {**db.get_kv("runtime.slots"), "buddha_connector": {"enabled": False}})
+            return ["test-model"]
+
+        monkeypatch.setattr(gui_chat, "list_models", slow_models)
+        body = {"slot_id": "buddha_chat", "updates": {"model": "test-model", "mode": "full"}}
+        assert client.post("/api/slots", headers=auth, json=body).status_code == 200
+        slots = client.get("/api/slots", headers=auth).json()["slots"]
+        assert slots["buddha_connector"] == {"enabled": False} and slots["buddha_chat"] == {"mode": "full"}
+        assert client.get("/api/status", headers=auth).json()["model"] == "test-model"
