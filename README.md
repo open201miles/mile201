@@ -514,7 +514,7 @@ Outside the assistant core, [`13upto200`](https://github.com/13upto200) provides
 - **No Unbounded Legacy Monolith:** Zero dependencies on private runtimes or legacy monolith databases.
 - **Fail-Safe Degradation:** Missing optional ecosystem modules are reported cleanly as `unavailable` in `/api/modules` and `mile201 doctor --json` without breaking core APIs.
 - **Optimistic Concurrency & Path Safety:** Task updates support `expected_version` CAS (`409` on conflict); optional static GUI serving validates resolved paths against traversal.
-- **Cross-Platform CI:** Verified via GitHub Actions across `ubuntu-latest`, `windows-latest`, and `macos-latest` on Python 3.10–3.13.
+- **Cross-Platform CI:** Verified via GitHub Actions across `ubuntu-latest`, `windows-latest`, and `macos-latest` on Python 3.10–3.13. Pull requests run there without macOS; the maintainers check them on their own Mac (commit status `schleuse/mac`).
 
 ---
 
