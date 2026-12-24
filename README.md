@@ -253,6 +253,12 @@ other executors and authorities are rejected.
 Without a library, or with another version of it, the host still starts and
 `/api/gui/capabilities` lists the page as unavailable with a reason.
 
+**Taken-over records** (optional): if you moved data over from mile200, the host can show one paired device
+how many contacts, subscriptions and tax documents the copy holds. Place the SQLite copy at
+`<workspace>/state/persoenliches.db` and start the host with `MILE201_COUNTS_DEVICE_ID` set to the ID of
+that device (`GET /api/device-auth/me`). `GET /api/personal/counts` then returns three numbers and no contents.
+Other devices get `404`. The copy must be at rest: with a journal, a WAL file or a lock on it, the answer is `503`.
+
 ## Roles, role chat and agent profiles
 
 The **Rollen** tab (`/agenten/blueprints?tab=roles`) lists the roles that installed

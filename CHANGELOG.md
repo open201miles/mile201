@@ -14,6 +14,8 @@
 
 - A host refuses a database that a newer version has already changed. Before, it opened it and set the schema version back.
 
+- Added optional counts of taken-over contacts, subscriptions and tax documents (`/api/personal/counts`) for one paired device named in `MILE201_COUNTS_DEVICE_ID`. The host reads them from a static copy and returns no contents.
+
 - Uses version 0.2.45 of the shared GUI, the first one with the pages for agents and schedules.
 
 - The module list of a `marker` workspace no longer calls the running host itself missing.
