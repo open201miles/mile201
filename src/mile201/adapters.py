@@ -558,6 +558,15 @@ def _python_floor_reason(floor: tuple[int, int]) -> str:
     return f"requires_python_{floor[0]}_{floor[1]}"
 
 
+def _import_error(mod_name: str) -> str | None:
+    """A file that can be found may still fail to load, for example when a package misses parts."""
+    try:
+        importlib.import_module(mod_name)
+    except (Exception, SystemExit) as exc:
+        return type(exc).__name__
+    return None
+
+
 class AdapterRegistry:
     """Discovers and invokes optional open201miles adapters with fail-safe degradation."""
 
@@ -817,6 +826,19 @@ class AdapterRegistry:
             if not _distribution_owns_import(dist, mod_name, found):
                 found_unowned_import = True
                 continue
+            if error := _import_error(mod_name):
+                return AdapterStatus(
+                    module_id=spec.module_id,
+                    role=spec.role,
+                    repo_url=spec.repo_url,
+                    available=False,
+                    state="degraded",
+                    package_name=package_name,
+                    import_name=mod_name,
+                    version=version,
+                    capabilities=list(spec.capabilities),
+                    reason=f"import_failed:{error}",
+                )
             return AdapterStatus(
                 module_id=spec.module_id,
                 role=spec.role,

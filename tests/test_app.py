@@ -216,6 +216,9 @@ def test_static_gui_serving_and_path_traversal_guard(tmp_path: Path, release_dis
     assert sub.status_code == 200
     assert "Tasks Page" in sub.text
 
+    daemon = client.get("/daemon", follow_redirects=False)
+    assert (daemon.status_code, daemon.headers["location"]) == (307, "/routinen")
+
     assert client.get("/api/gui/capabilities").status_code == 401
     caps = client.get("/api/gui/capabilities", headers=device_headers(client)).json()
     assert caps["gui"]["status"] == "installed"
