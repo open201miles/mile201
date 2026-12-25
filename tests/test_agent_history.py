@@ -90,7 +90,7 @@ def test_chat_turns_and_run_appear_with_detail_and_privacy(tmp_path):
             db, device_id=owner_id, task_id=task["id"], state="completed", result="Private agent answer.",
         )
 
-        role_id = f"slot:system-blueprint-{blueprint_id}:{'2' * 32}"
+        role_id = f"slot:module-role-{blueprint_id}-v1:{'2' * 32}"
         _save_chat(db, owner_id, role_id, [("Role prompt", "Role reply")])
 
         listing = client.get("/api/agent-history/sessions", headers=owner)

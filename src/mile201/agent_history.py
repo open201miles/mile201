@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 
+from mile201.blueprints import ROLE_SLOT
 from mile201.db import Mile201DB
 from mile201.device_auth import request_device_id
 from mile201.gui_chat import CHAT_ID_PATTERN
@@ -23,7 +24,6 @@ SourceFilter = Literal["all", "user", "buddha", "worker", "system"]
 TaskStatusFilter = Literal["pending", "in_progress", "done", "blocked", "cancelled", "review"]
 
 # Public numeric ids are derived from SQLite rowids; a VACUUM may renumber them, which is harmless because ownership is checked on every read.
-_AGENT_PREFIX = "system-blueprint-"
 _DB_TO_GUI = {"open": "pending", "in_progress": "in_progress", "done": "done", "blocked": "blocked", "cancelled": "cancelled", "review": "review"}
 _RUN_TO_GUI = {"completed": "review", "blocked": "blocked", "interrupted": None}
 
@@ -37,10 +37,8 @@ def _require_device(request: Request) -> str:
 
 def _chat_agent_id(public_chat_id: str) -> int | None:
     match = CHAT_ID_PATTERN.fullmatch(public_chat_id)
-    if match is None or not match.group(1).startswith(_AGENT_PREFIX):
-        return None
-    suffix = match.group(1).removeprefix(_AGENT_PREFIX)
-    return int(suffix) if suffix.isdigit() and 1 <= int(suffix) <= MAX_ID else None
+    role = ROLE_SLOT.fullmatch(match.group(1)) if match else None
+    return int(role.group(1)) if role else None
 
 
 def _detail_payload(
@@ -103,7 +101,7 @@ def build_agent_history_router(db: Mile201DB) -> APIRouter:
                             has_result = row["finished_at"] is not None or row["result"] is not None
                             runs.append((updated or "", {
                                 "id": int(row["row_id"]) * 2 + 1, "name": row["task_title"] or "",
-                                "chat_id": f"{_AGENT_PREFIX}{bp_id}", "source": "worker",
+                                "chat_id": f"system-blueprint-{bp_id}", "source": "worker",
                                 "context_class": context_class, "archived": False,
                                 "created_at": row["started_at"], "updated_at": updated,
                                 "stored_message_count": 2 if has_result else 1,
