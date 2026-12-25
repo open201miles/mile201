@@ -19,6 +19,8 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from mile201.adapters import AdapterRegistry
+from mile201.agent_history import ROUTES as HISTORY_ROUTES
+from mile201.agent_history import build_agent_history_router
 from mile201.agent_memory import AgentMemory, build_agent_memory_router
 from mile201.agent_profiles import MODEL_MISSING, build_agent_profile_router
 from mile201.agent_runs import AgentRuns, build_agent_run_router
@@ -686,6 +688,7 @@ def create_app(
     app.include_router(build_gui_chat_router(
         store, chat, auth_token=token, require_bearer=require_auth, device_auth=device_auth, blueprints=blueprints,
     ))
+    app.include_router(build_agent_history_router(store))
     if blueprints is not None:
         memory = AgentMemory(store.path, registry)
         runs = AgentRuns(store, blueprints, chat, memory)
@@ -992,6 +995,7 @@ def create_app(
                     ("POST", "/api/notes/{id}/archive"), ("POST", "/api/notes/{id}/unarchive"),
                 )),
                 ("life", "/life", life.reason_code, LIFE_ROUTES),
+                ("history", "/agenten/sessions", None, HISTORY_ROUTES),
                 ("routines", "/routinen", scheduler_reason, (
                     ("GET", "/api/agent-triggers"), ("POST", "/api/agent-triggers"),
                     ("GET", "/api/agent-triggers/{id}"), ("PUT", "/api/agent-triggers/{id}"),
