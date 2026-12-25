@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import contextmanager
-from datetime import date, datetime
+from contextlib import closing, contextmanager
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -21,10 +21,14 @@ ROUTES = (
     ("POST", "/api/calendar/events"), ("DELETE", "/api/calendar/events/{id}"),
     ("POST", "/api/calendar/events/{id}/mirror"), ("POST", "/api/calendar/events/{id}/transfer"),
     ("POST", "/api/calendar/events/{id}/clone"),
+    ("POST", "/api/calendar/events/{id}/complete"), ("POST", "/api/calendar/events/{id}/reopen"),
+    ("PATCH", "/api/calendar/events/{id}/status"), ("POST", "/api/calendar/events/{id}/status"),
     ("GET", "/api/routines"), ("POST", "/api/routines"), ("PUT", "/api/routines/{id}"),
     ("DELETE", "/api/routines/{id}"), ("POST", "/api/routines/{id}/complete"),
 )
 View = Literal["day", "week", "month", "year"]
+EventStatus = Literal["open", "done", "planned", "tentative", "cancelled"]
+VALID_EVENT_STATUSES = ("open", "done", "planned", "tentative", "cancelled")
 Day = Annotated[date | None, Query(alias="date")]
 Calendars = Annotated[str, Query(max_length=400)]
 EventId = Annotated[str, ApiPath(pattern=r"^[A-Za-z0-9-]{1,64}$")]
@@ -48,6 +52,10 @@ class TargetBody(_Body):
     target_calendar_id: str = Field(min_length=1, max_length=64)
 
 
+class EventStatusBody(_Body):
+    status: EventStatus
+
+
 class RoutineBody(_Body):
     name: str = Field(min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=4000)
@@ -64,7 +72,31 @@ class LifeStore:
     def __init__(self, database_path: Path, adapters: AdapterRegistry) -> None:
         library = getattr(adapters.get_loaded_module(MODULE_ID), "Life", None)
         self.reason_code = None if library else "calendar_module_unavailable"
-        self._life = library(database_path.with_name("termine-routinen.db")) if library else None
+        self._db_path = database_path.with_name("termine-routinen.db")
+        self._life = library(self._db_path) if library else None
+
+    def set_event_status(self, event_id: str, status: str) -> str:
+        """Update an event status in place without deleting the entry."""
+        if status not in VALID_EVENT_STATUSES:
+            raise ValueError("invalid_event_status")
+        if hasattr(self._life, "set_event_status"):
+            return str(self._life.set_event_status(event_id, status))
+        path = Path(getattr(self._life, "path", self._db_path))
+        if not path.is_file():
+            raise KeyError(event_id)
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(sqlite3.connect(path)) as conn, conn:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+            ).fetchone() is None:
+                raise KeyError(event_id)
+            cur = conn.execute(
+                "UPDATE events SET status = ?, updated_at = ? WHERE id = ?",
+                (status, now, event_id),
+            )
+            if not cur.rowcount:
+                raise KeyError(event_id)
+        return status
 
     @contextmanager
     def use(self):
@@ -126,6 +158,24 @@ def build_life_router(store: LifeStore) -> APIRouter:
             return {"ok": True, "id": life.add_event(
                 body.title, f"{start:%Y-%m-%d}", f"{start:%H:%M}", calendar_id=body.calendar_id,
                 category=body.event_type, location=body.location, description=body.description)}
+
+    # Register static status sub-routes before /{event_id}/{action} so FastAPI
+    # does not capture "complete", "reopen", or "status" as a move action.
+    @router.post("/calendar/events/{event_id}/complete")
+    def complete_event(event_id: EventId) -> dict:
+        with store.use():
+            return {"ok": True, "id": event_id, "status": store.set_event_status(event_id, "done")}
+
+    @router.post("/calendar/events/{event_id}/reopen")
+    def reopen_event(event_id: EventId) -> dict:
+        with store.use():
+            return {"ok": True, "id": event_id, "status": store.set_event_status(event_id, "open")}
+
+    @router.patch("/calendar/events/{event_id}/status")
+    @router.post("/calendar/events/{event_id}/status")
+    def update_event_status(event_id: EventId, body: EventStatusBody) -> dict:
+        with store.use():
+            return {"ok": True, "id": event_id, "status": store.set_event_status(event_id, body.status)}
 
     @router.post("/calendar/events/{event_id}/{action}")
     def move_event(event_id: EventId, action: Literal["mirror", "transfer", "clone"], body: TargetBody) -> dict:
