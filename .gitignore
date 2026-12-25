@@ -16,9 +16,72 @@ __pycache__/
 *.db-shm
 *.db-journal
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+
+# Secrets, keys, and credentials (never commit)
+.env
+.env.*
+*.pem
+*.p12
+*.pfx
+*.key
+*.secret
+*.token
+credentials
+credentials*.json
+secrets*.json
+token.json
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+.credentials/
+
+# Office, report, and mail documents (never commit)
+*.docx
+*.doc
+*.docm
+*.dotx
+*.pdf
+*.xlsx
+*.xls
+*.xlsm
+*.pptx
+*.ppt
+*.odt
+*.ods
+*.odp
+*.rtf
+*.eml
+*.msg
+*.mbox
+
+# Local user, data, export, log, and backup directories
+/user/
+/data/
+/exports/
+/logs/
+/backups/
+config.local.json
+*.bak
+*.bak.*
+
+# Cloud sync conflict copies and OS artifacts
+*conflicted copy*
+*(Konfliktkopie)*
+*sync-conflict-*
+.DS_Store
+Thumbs.db
+desktop.ini
 
 # Coordination locks and local maintenance artifacts
 LOCK*.txt
+LOCK*.guard
 _after-care/
 COMMUNITY_MEMBERS.md
