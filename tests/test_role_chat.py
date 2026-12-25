@@ -72,6 +72,13 @@ def test_role_chat_keeps_version_device_and_general_chat_apart(tmp_path):
             assert "Second role version." in calls[-1][2]["messages"][0]["content"]
             assert all("Role dialogue" not in message["content"] for message in calls[-1][2]["messages"])
             assert _turn(client, alice, CHAT_ID, "General").status_code == 200
+            # The history page finds the chats of every version of the role, and only for their device.
+            past = "/api/agent-history/sessions"
+            assert client.get(past, headers=alice).json()["total"] == 3
+            of_role = client.get(past, headers=alice, params={"agent_id": blueprint_id}).json()["sessions"]
+            assert {row["chat_id"] for row in of_role} == {chat_id, _chat(next_slot)}
+            assert {row["agent_id"] for row in of_role} == {blueprint_id}
+            assert client.get(past, headers=bob, params={"agent_id": blueprint_id}).json()["sessions"] == []
             assert "role version." not in calls[-1][2]["messages"][0]["content"]
 
         # The saved version still answers after its module source is gone.
