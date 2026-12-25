@@ -62,6 +62,7 @@ from mile201.gui_chat import SLOT as CHAT_SLOT
 from mile201.gui_dist import MANIFEST, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
 from mile201.life import ROUTES as LIFE_ROUTES
 from mile201.life import LifeStore, build_life_router
+from mile201.maintenance import BACKUP_MISSING, Maintenance, build_maintenance_router
 from mile201.module_actions import build_module_actions_router
 from mile201.notes import DeviceNotes, build_notes_router
 from mile201.roles import RoleLibrary, build_role_router
@@ -694,8 +695,10 @@ def create_app(
         runs = AgentRuns(store, blueprints, chat, memory)
         blueprints.runner = runs
         app.state.routines = routines = Routines(scheduler, runs)
+        maintenance = Maintenance(memory, scheduler, routines)
         app.include_router(build_agent_run_router(runs))
         app.include_router(build_agent_memory_router(blueprints, memory))
+        app.include_router(build_maintenance_router(maintenance))
 
     # ---- Tasks API ----------------------------------------------------
     @app.get("/api/tasks")
@@ -1016,6 +1019,24 @@ def create_app(
                      "available": reason is None, "auth": auth_mode, "reason_code": reason}
                     for method, path in routes
                 )
+            memory_reason = maintenance.memory_reason
+            maintenance_missing = [
+                item for item in (memory_reason, scheduler_reason, BACKUP_MISSING) if item
+            ]
+            pages.append({
+                "id": "maintenance",
+                "path": "/maintenance",
+                "status": "configured" if memory_reason is None or scheduler_reason is None else "unavailable",
+                "missing": maintenance_missing,
+            })
+            endpoints.extend((
+                {"method": "GET", "path": "/api/memory/cognitive-state", "kind": "read",
+                 "available": memory_reason is None, "auth": auth_mode, "reason_code": memory_reason},
+                {"method": "GET", "path": "/api/daemon/status", "kind": "read",
+                 "available": scheduler_reason is None, "auth": auth_mode, "reason_code": scheduler_reason},
+                {"method": "GET", "path": "/api/wartung/status", "kind": "read",
+                 "available": False, "auth": auth_mode, "reason_code": BACKUP_MISSING},
+            ))
             endpoints.extend(
                 {"method": method, "path": path, "kind": kind, "available": True, "auth": auth_mode}
                 for method, path, kind in (
