@@ -401,7 +401,7 @@ def test_the_first_start_after_a_long_break_does_not_start_old_work(worker_host,
     with client.app.state.db._connect() as conn:
         conn.execute("UPDATE device_agent_runs SET state='running', error_code=NULL, result=NULL, finished_at=NULL")
         conn.execute("UPDATE tasks SET status='in_progress', metadata_json='{}' WHERE id=?", (task,))
-        conn.execute("INSERT INTO device_agent_runs VALUES (?,?,?,?,?,?,?,?,?,?)", (
+        conn.execute("INSERT INTO device_agent_runs VALUES (?,?,?,?,?,?,?,?,?,?,NULL)", (
             "e" * 32, "x", agent, "old-request", kept, "interrupted", "agent_run_interrupted", "x", "2026-01-01T00:00:00+00:00",
             "2026-01-01T00:00:00+00:00"))
     _age(client, task, hours=hours)

@@ -73,6 +73,7 @@ from mile201.personal_views import build_personal_router
 from mile201.roles import RoleLibrary, build_role_router, installed_module_sources
 from mile201.routines import Routines
 from mile201.scheduler import SchedulerConfiguration, build_scheduler_router
+from mile201.skill_actions import SkillActions, build_skill_action_router
 
 RUNTIME_VERSION = "0.1.0"
 GUI_CAPABILITIES_SCHEMA = "mile201.gui.capabilities.v1"
@@ -705,6 +706,8 @@ def create_app(
         app.state.blueprints = blueprints = BlueprintStore(store, roles)
         app.include_router(build_blueprint_router(blueprints))
         app.include_router(build_agent_profile_router(blueprints, chat))
+        app.state.skill_actions = SkillActions(blueprints)
+        app.include_router(build_skill_action_router(app.state.skill_actions))
         app.include_router(build_chat_provider_router(chat))
     app.include_router(build_gui_chat_router(
         store, chat, auth_token=token, require_bearer=require_auth, device_auth=device_auth, blueprints=blueprints,
@@ -1082,8 +1085,12 @@ def create_app(
                     ("GET", "/api/system/workers/models", "read"),
                     ("GET", "/api/system/core-agents", "read"),
                     ("POST", "/api/agents/{id}/memory-mode", "write"),
+                    ("GET", "/api/agents/{id}/skill-actions", "read"),
+                    ("POST", "/api/agents/{id}/skill-actions", "write"),
+                    ("POST", "/api/agents/{id}/display-name", "write"),
                     ("GET", "/api/chat-provider", "read"),
                     ("POST", "/api/agent-studio/synthesize-prompt", "read"),
+                    ("POST", "/api/agent-studio/route-preview", "read"),
                     ("GET", "/api/agent-studio/blueprints", "read"),
                     ("POST", "/api/agent-studio/blueprints", "write"),
                     ("GET", "/api/agent-studio/blueprints/{id}", "read"),

@@ -9,6 +9,8 @@ import re
 import shutil
 import stat
 import subprocess
+import threading
+from contextlib import closing
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -189,32 +191,96 @@ class _PinnedGit:
             raise RoleUnavailable("role_origin_mismatch")
         if self._run("rev-parse", "--verify", "HEAD").strip() != commit.encode():
             raise RoleUnavailable("role_pin_mismatch")
+        self._reader: subprocess.Popen | None = None
+        self._watchdog: threading.Timer | None = None
+        self._trees: dict[str, dict[bytes, tuple[bytes, str]]] = {}
+
+    def read_root(self, commit: str) -> None:
         raw = self._read_object(commit, "commit", 256 * 1024)
         root = raw.split(b"\n", 1)[0].removeprefix(b"tree ").decode("ascii")
         if not SHA.fullmatch(root):
             raise RoleUnavailable("role_git_object_invalid")
         self.root_tree = root
-        self._trees: dict[str, dict[bytes, tuple[bytes, str]]] = {}
 
-    def _run(self, *args: str) -> bytes:
+    def _command(self, *args: str) -> list[str]:
+        return [self.binary, "--no-replace-objects", "-c", "protocol.allow=never", *args]
+
+    @staticmethod
+    def _environment() -> dict[str, str]:
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+        return env
+
+    def _run(self, *args: str) -> bytes:
         try:
             return subprocess.run(
-                [self.binary, "--no-replace-objects", "-c", "protocol.allow=never", *args],
-                cwd=self.module, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=4, check=True,
+                self._command(*args),
+                cwd=self.module, env=self._environment(), stdin=subprocess.DEVNULL, capture_output=True, timeout=4, check=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             ).stdout
         except (OSError, subprocess.SubprocessError) as exc:
             raise RoleUnavailable("role_git_read_failed") from exc
 
+    def _open_reader(self) -> subprocess.Popen:
+        # Keep the object stream only for one verification of one module. A
+        # subsequent dispatch must obtain fresh evidence even for the same pin.
+        if self._reader is None:
+            self._reader = subprocess.Popen(
+                self._command("cat-file", "--batch"), cwd=self.module, env=self._environment(),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self._watchdog = threading.Timer(4, self._reader.kill)
+            self._watchdog.start()
+        return self._reader
+
+    def close(self, *, abort: bool = False) -> None:
+        process, timer = self._reader, self._watchdog
+        self._reader = self._watchdog = None
+        if process is None:
+            return
+        try:
+            with process:
+                if abort:
+                    process.kill()
+                process.stdin.close()
+                code = process.wait()
+            if code and not abort:
+                raise RoleUnavailable("role_git_read_failed")
+        finally:
+            if timer:
+                timer.cancel()
+                timer.join()
+
     def _read_object(self, oid: str, kind: str, limit: int) -> bytes:
-        size = int(self._run("cat-file", "-s", oid))
-        if not 0 <= size <= limit:
+        if not SHA.fullmatch(oid):
+            raise RoleUnavailable("role_git_object_invalid")
+        try:
+            process = self._open_reader()
+            process.stdin.write(oid.encode("ascii") + b"\n")
+            process.stdin.flush()
+            return self._checked_object(process.stdout, oid, kind, limit)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            # A partial frame (including an oversized prompt) must not be
+            # interpreted as the next object's header. Never drain its payload.
+            self.close(abort=True)
+            if isinstance(exc, RoleUnavailable):
+                raise
+            raise RoleUnavailable("role_git_read_failed") from exc
+
+    @staticmethod
+    def _checked_object(stream, oid: str, kind: str, limit: int) -> bytes:
+        prefix = f"{oid} {kind} ".encode("ascii")
+        line = stream.readline(128)
+        count = line[len(prefix):-1]
+        if not line.startswith(prefix) or not line.endswith(b"\n") or not count.isdigit():
+            raise RoleUnavailable("role_git_object_invalid")
+        size = int(count)
+        if size > limit:
             raise RoleUnavailable("role_git_object_too_large")
-        data = self._run("cat-file", kind, oid)
+        data = stream.read(size)
         header = f"{kind} {len(data)}\0".encode("ascii")
-        if len(data) != size or hashlib.sha1(header + data, usedforsecurity=False).hexdigest() != oid:
+        if len(data) != size or stream.read(1) != b"\n" or hashlib.sha1(header + data, usedforsecurity=False).hexdigest() != oid:
             raise RoleUnavailable("role_git_object_invalid")
         return data
 
@@ -261,7 +327,12 @@ def _declares_no_roles(manifest: Path) -> bool:
 def _module_roles(workspace: Path, module_id: str, commit: str) -> list[dict]:
     if _declares_no_roles(workspace / "modules" / module_id / MODULE_MANIFEST):
         return []
-    source = _PinnedGit(workspace / "modules" / module_id, module_id, commit)
+    with closing(_PinnedGit(workspace / "modules" / module_id, module_id, commit)) as source:
+        source.read_root(commit)
+        return _bound_module_roles(source, module_id, commit)
+
+
+def _bound_module_roles(source: _PinnedGit, module_id: str, commit: str) -> list[dict]:
     manifest = _read_document(source.text(MODULE_MANIFEST, limit=256 * 1024))
     authority = _object_mapping(manifest.get("source_of_truth"))
     if (

@@ -329,8 +329,14 @@ def test_worker_obeys_priority_and_age_and_goes_on_after_a_failure(worker_host, 
         high_newer = _task(client, "High newer", priority="high")
         failed = _task(client, "Fail", assignee=f"system-blueprint-{agent}", priority="critical")
         assert _setup(client, None, agent, auto_work=True).status_code == 200
+        # Observe each invocation in order. Polling the complete agent snapshot during
+        # five consecutive runs contends with the worker for the same database.
+        expected = ["Fail", "High older", "High newer", "Normal", "Low"]
+        for index, prompt in enumerate(expected):
+            _wait_for(lambda i=index: len(calls) > i)
+            assert calls[index][1] == prompt
         _run(client, agent, low, state="completed")
-        assert [prompt for _, prompt in calls] == ["Fail", "High older", "High newer", "Normal", "Low"]
+        assert [prompt for _, prompt in calls] == expected
         assert [_read(client, task)["status"] for task in (high_older, high_newer, normal, low)] == ["review"] * 4
         task = _read(client, failed)
         assert task["status"] == "open"  # Its next attempt comes after a pause. See test_agent_retries.py.

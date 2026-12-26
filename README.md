@@ -442,6 +442,12 @@ host resolves a name or title once across all devices, ignoring case and surroun
 Conflicting labels stay `ambiguous` until someone explicitly selects an ID. A change to the stored
 assignee during migration increments the task version. A rename never moves an assigned task.
 
+With schema 12, use `POST /api/agents/{id}/display-name` on the owner device with
+`configuration_version` from the current agent list and `display_name` (1–160 printable characters).
+A custom name replaces both legacy labels for new assignments. Use JSON `null` to return to the
+active role title. The profile keeps its ID, role version, schedules, model and permissions.
+A new role binding still requires fresh consent for memory and task context.
+
 The owner sees the current host choice (`next_execution`) and the model actually receiving the current
 request (`active_execution`) separately at `GET /api/system/core-agents`. The shared logical `run_slot`
 can be free after a stop while the host still awaits a discarded reply (`pending_replies`). A stop
@@ -539,8 +545,43 @@ a newer host.
 - A role with a running agent cannot be deleted (`409 agent_run_active`). While no run is active the
   agent reports `deletable: true`. `POST /api/slots` refuses agent IDs (`422`).
 
-The agents page of the GUI lists the profiles through `GET /api/slots`, by ID.
-GUI 0.2.45 has no button for the role chat yet.
+The agents page reads profiles from `GET /api/system/core-agents`. Use the stable ID
+`system-blueprint-{number}` to address one agent on its paired device.
+
+### Check which role handled a request
+
+When an installed role answers, its owning device gets a `role_assignment` in the chat response.
+For a task, read the run or its entry in `GET /api/agent-studio/runs`. Schema 13 keeps the
+source reference, Git revision, choice reason, assignment ID, backend, model, controller and
+selector with the run. The receipt excludes the conversation, instructions and private notes.
+Older runs have no receipt. Other paired devices still see the shared run status.
+
+The default `MILE201_ROLE_DISPATCH=host` uses the selected local model directly. To require
+the external libraries, install trusted builds of `agents-heart` and `clutch-router` in the
+host environment on Python 3.11 or newer and start with `MILE201_ROLE_DISPATCH=installed`.
+Tested with agents-heart 0.2.0 and clutch-router 0.6.3. The latter imports as `clutch`.
+The selector receives the current request without private memory, conversation history or
+scheduled context. Its only candidate is the model already selected on the host. A missing
+provider or invalid assignment stops the request with `agent_role_dispatch_unavailable`.
+Check the installation and restart the host. Changing the setting grants no tool access.
+
+### Offer a single skill read
+
+A trusted native host can offer a preconfigured read for a bound skill role via
+`app.state.skill_actions.approve(...)`. The host supplies the owner device ID, blueprint ID,
+profile and blueprint versions, source reference, revision, allowed mode and provider, a short label,
+and a reviewed Python reader. The reader receives only the verified instructions for that role.
+It must implement its own timeout, restrict the operation to the named read and return one of
+`idle`, `ready`, `pending`, `available`, `unavailable` or `ok`. Run with a trusted installation of
+`agents-heart` for the assignment. The built-in server registers no readers. Models, prompts and
+HTTP clients cannot register them. A reader runs in the host process with its privileges.
+
+On the owner device, `GET /api/agents/{id}/skill-actions` lists pending offers and recent receipts.
+Confirm the exact offer once using `POST` to the same path with
+`{"approval_id":"<id from pending>","confirm":true}`. Offers expire in five minutes.
+The host can call `revoke(approval_id)` while an offer is pending. Recheck the receipt after a
+lost reply. An unconfirmed completion may already have performed the read. All offers and the
+last 256 receipts across devices live in this process only. Restarting clears them.
 
 ## Check a local service
 

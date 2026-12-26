@@ -61,7 +61,9 @@ def model_server():
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True  # A hung handler must not hold up closing the server.
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    # Poll the fixture's shutdown flag promptly after each isolated case.
+    # This leaves all model response, stop and claim deadlines unchanged.
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     thread.start()
     try:
         yield GuiChatConfig(f"http://127.0.0.1:{server.server_port}/v1", "test-model"), calls, release

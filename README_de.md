@@ -447,6 +447,13 @@ Bei Mehrdeutigkeit bleibt die Aufgabe als `ambiguous` stehen, bis jemand die ID 
 die gespeicherte Zuweisung bei der Umstellung, steigt die Aufgabenversion. Eine Umbenennung verschiebt
 keine Aufträge.
 
+Ab Schema 12 kannst du den Agenten auf seinem gekoppelten Gerät über
+`POST /api/agents/{id}/display-name` umbenennen. Übermittle `configuration_version` aus der
+aktuellen Agentenliste und `display_name` mit 1 bis 160 druckbaren Zeichen. Der eigene Name
+ersetzt bei neuen Zuweisungen beide bisherigen Bezeichnungen. Mit dem JSON-Wert `null` gilt wieder
+der Titel der aktiven Rolle. ID, Rollenversion, Zeitpläne, Modell und Berechtigungen bleiben erhalten.
+Eine neue Rollenbindung verlangt weiterhin eine neue Freigabe für Gedächtnis und Aufgabenkontext.
+
 Das eigene Gerät sieht unter `GET /api/system/core-agents` das gewählte Modell für die nächste Anfrage
 (`next_execution`) und das tatsächlich angefragte Modell (`active_execution`) getrennt. Der gemeinsame
 Laufplatz (`run_slot`) kann nach dem Anhalten schon frei sein, während der Host noch auf eine zu
@@ -553,8 +560,48 @@ eine passende Sicherung wieder her. Eine neuere Datenbank erfordert einen neuere
 - Eine Rolle mit laufendem Agenten lässt sich nicht löschen (`409 agent_run_active`). Solange kein Lauf
   aktiv ist, meldet der Agent `deletable: true`. `POST /api/slots` lehnt Agenten-IDs ab (`422`).
 
-Die Agentenseite der GUI führt die Profile über `GET /api/slots` auf, mit ihrer ID.
-Die GUI 0.2.45 hat noch keine Schaltfläche für den Rollenchat.
+Die Agentenseite liest die Profile über `GET /api/system/core-agents`. Die stabile ID
+`system-blueprint-{Nummer}` bezeichnet einen Agenten auf seinem gekoppelten Gerät.
+
+### Nachsehen, welche Rolle den Auftrag übernommen hat
+
+Bei einer installierten Rolle erhält das zugehörige Gerät mit der Chatantwort den Beleg
+`role_assignment`. Bei Aufgaben findest du den Beleg im einzelnen Lauf und im Verlauf unter
+`GET /api/agent-studio/runs`. Ab Schema 13 speichert der Host für den Lauf die Quelle, ihre
+Git-Revision, den Auswahlgrund, die Kennung der Besetzung, den Anbieter, das Modell und die
+Komponenten für Besetzung und Modellwahl. Gespräch, Anweisungen und private Merksätze bleiben
+außerhalb des Belegs. Ältere Läufe haben keinen Beleg. Andere gekoppelte Geräte sehen weiter
+den gemeinsamen Laufstatus.
+
+Die Voreinstellung `MILE201_ROLE_DISPATCH=host` verwendet direkt das ausgewählte lokale Modell.
+Für die zusätzliche Prüfung installierst du vertrauenswürdige Fassungen von `agents-heart` und
+`clutch-router` in der Hostumgebung mit Python ab 3.11 und startest den Host mit
+`MILE201_ROLE_DISPATCH=installed`. Geprüft wurden agents-heart 0.2.0 und clutch-router 0.6.3.
+Der Importname von clutch-router ist `clutch`. Die Modellwahl erhält die aktuelle Anfrage ohne
+Merksätze, Gesprächsverlauf oder ergänzende Terminangaben. Zur Auswahl steht ausschließlich das
+bereits am Host eingestellte Modell. Bei einer fehlenden Komponente oder einer ungültigen
+Besetzung bricht der Auftrag mit `agent_role_dispatch_unavailable` ab. Prüfe dann die Installation
+und starte den Host neu. Die Einstellung erteilt keine Werkzeugrechte.
+
+### Einen einzelnen Lesezugriff anbieten
+
+Ein vertrauenswürdiger Host kann über `app.state.skill_actions.approve(...)` eine feste Leseaktion
+für eine gebundene Skill-Rolle anbieten. Dazu übergibt er die ID des berechtigten Geräts, die ID
+der Vorlage, Profil- und Vorlagenversion, Quelle, Revision, zulässigen Modus und Anbieter,
+eine kurze Bezeichnung und eine geprüfte Python-Funktion. Die Funktion erhält nur die geprüfte
+Anleitung dieser Rolle. Sie muss die Laufzeit begrenzen, sich auf den benannten Lesezugriff
+beschränken und einen der Werte `idle`, `ready`, `pending`, `available`, `unavailable` oder `ok`
+zurückgeben. Die Besetzung benötigt eine vertrauenswürdige Installation von `agents-heart`.
+Der Server bietet von sich aus keine Leseaktionen an. Modelle, Rollentexte und HTTP-Clients
+können keine Funktionen registrieren. Die Funktion läuft im Hostprozess mit dessen Rechten.
+
+Auf dem berechtigten Gerät liefert `GET /api/agents/{id}/skill-actions` Angebote und letzte Belege.
+Bestätige die gewählte Aktion einmal per `POST` an dieselbe Adresse mit
+`{"approval_id":"<ID aus pending>","confirm":true}`. Angebote verfallen nach fünf Minuten.
+Solange ein Angebot offen ist, kann der Host es über `revoke(approval_id)` zurückziehen.
+Prüfe bei einer verlorenen Antwort zuerst den Beleg. Auch bei unbestätigtem Abschluss kann
+die Leseaktion bereits erfolgt sein. Der Prozess hält alle Angebote und geräteübergreifend
+die letzten 256 Belege im Arbeitsspeicher. Beim Neustart verfallen sie.
 
 ## Einen lokalen Dienst prüfen
 
