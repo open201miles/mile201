@@ -6,10 +6,10 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from test_agent_profiles import AGENTS, _grants
+from test_agent_profiles import AGENTS, _grants, _setup
 from test_agent_runs import TASKS, _agent, _app, _model_busy, _task, _task_now, model_server
 from test_app import device_headers, local_client
-from test_blueprints import BLUEPRINTS
+from test_blueprints import BLUEPRINTS, _payload
 from test_roles import _module
 from test_scheduler import LIBRARY, STATUS, TRIGGERS, _draft
 from test_upgrade import _legacy_agent
@@ -69,6 +69,148 @@ def _ended(client, task_id):
 
 def _last(client, identifier=BRIEFING):
     return client.get(STATUS).json()["appointments"][identifier]["last"]
+
+
+def _edit_role(client):
+    edit = _payload(expected_version=1, persona_role="task_worker", persona_prompt="New role")
+    edit.pop("module_role_origin")
+    assert client.post(BLUEPRINTS, json=edit).json()["version"] == 2
+
+
+def test_switching_roles_requires_pausing_the_actual_schedule(workspace):
+    with _host(workspace) as (client, owner, calls, _):
+        agent = _agent(client, owner)
+        _schedule(client, owner, agent)
+        assert _setup(client, owner, agent).status_code == 200
+        _edit_role(client)
+        url = f"{TRIGGERS}/{BRIEFING}"
+        assert client.put(url, json={"expected_version": 2, "changes": {"enabled": False}}).status_code == 409
+        for execution in ({}, {"auto_work": False}, {"auto_work": True}):
+            conflict = _setup(client, owner, agent, expected=2, **execution)
+            assert conflict.status_code == 409 and conflict.json()["detail"] == "agent_schedule_active"
+        assert _setup(client, device_headers(client), agent, expected=2).status_code == 404
+        assert client.get(AGENTS).json()["agents"][0]["blueprint_version"] == 1
+        _round(client, seconds=901)
+        task, = _tasks(client)
+        assert _ended(client, task["id"])["status"] == "review"
+        assert len(calls) == 1 and "New role" not in str(calls)
+        assert client.put(url, json={"expected_version": 1, "changes": {"enabled": False}}).status_code == 200
+        assert _setup(client, owner, agent, expected=2).json()["auto_work"] is False
+        _round(client, seconds=1801)
+        assert len(_tasks(client)) == len(calls) == 1
+
+
+def test_old_waiting_appointment_stays_manual_across_a_role_switch_and_restart(workspace, monkeypatch):
+    with _host(workspace) as (client, owner, calls, _):
+        agent = _agent(client, owner)
+        _schedule(client, owner, agent, payload={"title": "Morgenbriefing", "text": "Test", "include_tasks": True})
+        service = client.app.state.routines
+        with monkeypatch.context() as pause:
+            pause.setattr(service, "_start_next", lambda _store: None)
+            _round(client, seconds=901)
+        old, = _tasks(client)
+        assert old["status"] == "open" and not calls
+        _edit_role(client)
+        url = f"{TRIGGERS}/{BRIEFING}"
+        assert client.put(url, json={"expected_version": 1, "changes": {"enabled": False}}).status_code == 200
+        choice = _setup(client, owner, agent, expected=2, auto_work=True, permissions={"allow_task_context": True})
+        assert choice.status_code == 200
+        resume = {"expected_version": 2, "changes": {"enabled": True}}
+        assert client.put(url, headers=device_headers(client), json=resume).status_code == 422
+
+    with model_server() as (config, calls, _), local_client(_app(workspace, config)) as client:
+        client.headers.update(owner)
+        service = client.app.state.routines
+        assert client.put(url, json=resume).status_code == 200
+        service.runs.work_once(service._closed)
+        _round(client, seconds=902)
+        assert _tasks(client) == [old] and not calls
+        _round(client, seconds=1801)
+        previous, current = _tasks(client)
+        assert previous == old and _ended(client, current["id"])["status"] == "review"
+        assert len(calls) == 1 and "New role" in str(calls)
+        with service.runs.store.transaction() as conn:
+            profile = service.runs.store.active_profile(conn, agent)
+            run = {"task_id": old["id"], "blueprint_id": agent}
+            assert service._scheduled_context(conn, run, profile, "Test") == ("Test", "")
+
+
+def test_a_finished_once_schedule_does_not_prevent_switching_roles(workspace, monkeypatch):
+    with _host(workspace) as (client, owner, calls, _):
+        agent = _agent(client, owner)
+        at = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+        _schedule(client, owner, agent, schedule={"kind": "once", "at": at})
+        _edit_role(client)
+        assert _setup(client, owner, agent, expected=2).status_code == 409
+        service = client.app.state.routines
+        make_task, switches = service._make_task, []
+
+        def while_reserved(payload, context):
+            switches.append(_setup(client, owner, agent, expected=2).status_code)
+            return make_task(payload, context)
+
+        monkeypatch.setattr(service, "_make_task", while_reserved)
+        _round(client, minutes=6)
+        assert switches == [409]  # The scheduler marks the appointment exhausted before calling the host.
+        task, = _tasks(client)
+        assert _ended(client, task["id"])["status"] == "review"
+        assert _setup(client, owner, agent, expected=2).status_code == 200
+        _round(client, days=1)
+        assert len(_tasks(client)) == len(calls) == 1
+
+
+def test_schedule_writes_and_role_checks_share_the_host_writer_lock(workspace, monkeypatch):
+    with _host(workspace) as (client, owner, _, _release):
+        agent = _agent(client, owner)
+        service = client.app.state.routines
+        project, observed = service.scheduler._project, []
+
+        def check_lock(store, operation, **options):
+            if operation in ("create", "update") or operation == "list" and options.get("agent_id"):
+                with service.db._connect(timeout=0) as other:
+                    with pytest.raises(sqlite3.OperationalError, match="locked"):
+                        other.execute("BEGIN IMMEDIATE")
+                observed.append(operation)
+            return project(store, operation, **options)
+
+        monkeypatch.setattr(service.scheduler, "_project", check_lock)
+        _schedule(client, owner, agent)
+        pause = {"expected_version": 1, "changes": {"enabled": False}}
+        assert client.put(f"{TRIGGERS}/{BRIEFING}", json=pause).status_code == 200
+        _edit_role(client)
+        assert _setup(client, owner, agent, expected=2).status_code == 200
+        assert observed == ["create", "update", "list"]
+
+
+def test_pause_after_selection_prevents_the_claim(workspace, monkeypatch):
+    with _host(workspace) as (client, owner, calls, _):
+        agent = _agent(client, owner)
+        _schedule(client, owner, agent)
+        runs = client.app.state.routines.runs
+        claim = runs.start_task
+
+        def pause_then_claim(*args):
+            pause = {"expected_version": 1, "changes": {"enabled": False}}
+            assert client.put(f"{TRIGGERS}/{BRIEFING}", json=pause).status_code == 200
+            return claim(*args)
+
+        monkeypatch.setattr(runs, "start_task", pause_then_claim)
+        _round(client, seconds=901)
+        task, = _tasks(client)
+        assert task["status"] == "open" and not calls
+
+
+def test_an_unreadable_schedule_store_blocks_only_the_role_switch(workspace, monkeypatch):
+    with _host(workspace) as (client, owner, calls, _):
+        agent = _agent(client, owner)
+        _schedule(client, owner, agent)
+        scheduler = client.app.state.routines.scheduler
+        monkeypatch.setattr(scheduler, "module_reason", "scheduler_module_unavailable")
+        assert _setup(client, owner, agent).status_code == 200
+        _edit_role(client)
+        result = _setup(client, owner, agent, expected=2)
+        assert result.status_code == 503 and result.json()["detail"] == "agent_schedule_check_unavailable"
+        assert client.get(AGENTS).json()["agents"][0]["blueprint_version"] == 1 and not calls
 
 
 def test_a_due_schedule_gives_its_agent_one_task_and_the_agent_works_on_it(workspace):
@@ -500,6 +642,29 @@ def test_ambiguous_historical_list_keeps_the_original_and_never_reaches_the_mode
         blocked = _ended(client, task["id"])
         assert calls == [] and blocked["status"] == "blocked" and blocked["description"] == original
         assert blocked["metadata"]["agent_run"]["error_code"] == "agent_run_legacy_task_list_ambiguous"
+
+def test_old_schedule_retry_is_not_advertised_or_run_on_a_new_role(workspace):
+    from test_agent_retries import _later, _runs, _wait_for
+
+    from mile201.agent_runs import RETRY_DELAYS
+
+    with _host(workspace) as (client, owner, calls, _):
+        agent = _agent(client, owner)
+        _schedule(client, owner, agent, text="DEAD")
+        _round(client, seconds=901)
+        _wait_for(lambda: len(calls) == 1 and not client.get(AGENTS).json()["agents"][0]["running"])
+        old, = _runs(client)
+        assert old["next_attempt_at"]
+        _edit_role(client)
+        url = f"{TRIGGERS}/{BRIEFING}"
+        assert client.put(url, json={"expected_version": 1, "changes": {"enabled": False}}).status_code == 200
+        assert _setup(client, owner, agent, expected=2, auto_work=True).status_code == 200
+        assert client.put(url, json={"expected_version": 2, "changes": {"enabled": True}}).status_code == 200
+        _later(client, RETRY_DELAYS[-1])
+        _round(client, seconds=902)
+        current, = _runs(client)
+        assert current["next_attempt_at"] is None and len(calls) == 1
+        assert current["task_id"] == old["task_id"] and current["task_status"] == "open"
 
 def test_a_schedule_whose_role_disappeared_produces_no_new_task(workspace):
     from test_roles import MODULE
