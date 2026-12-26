@@ -495,7 +495,7 @@ class AgentRuns:
                 profile = self.store.active_profile(conn, run["blueprint_id"])
                 if profile["blueprint_version"] != version:
                     raise HTTPException(409, "agent_profile_configuration_conflict")
-                snapshot = self.store.revision(conn, run["blueprint_id"], version)["snapshot"]
+                snapshot = self.store.execution_snapshot(conn, profile["device_id"], run["blueprint_id"], version)
                 name = profile["display_name"] or snapshot["title"]
                 task = self.db.get_task(run["task_id"])
                 description, extra = task["description"], ""

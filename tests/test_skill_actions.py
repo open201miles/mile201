@@ -16,6 +16,8 @@ from test_role_composition import choices, payload
 
 from mile201.app import create_app
 
+READ_ID = "3ab20d78-a516-4ea6-9965-331247a54b37"
+
 
 @pytest.fixture()
 def case(tmp_path, monkeypatch):
@@ -27,10 +29,17 @@ def case(tmp_path, monkeypatch):
         assert kw["role_id"] == "expert_role" and kw["mode"] == "safe"
         assert kw["model_id"] == "no-model" and kw["backend_id"] == "local"
         events.append("started")
-        return SimpleNamespace(assignment_id="confirmed")
+        event = {k: v for k, v in kw.items() if k not in ("mode", "event_recorder")}
+        event["assignment_id"] = READ_ID
+        event["session_id"] = "run"
+        event["started_at"] = "2026-01-02T03:04:05+00:00"
+        kw["event_recorder"](dict(event, event="assignment.started", status="started"))
+        return SimpleNamespace(**event)
 
     def finish_assignment(**kw):
-        assert kw["assignment"].assignment_id == "confirmed"
+        assert kw["assignment"].assignment_id == READ_ID
+        kw["event_recorder"](dict(vars(kw["assignment"]), event="assignment.ended", status=kw["status"],
+                                   result=kw["result"], ended_at="2026-01-02T03:04:06+00:00"))
         events.append(kw["status"])
 
     monkeypatch.setitem(sys.modules, "agents_heart", SimpleNamespace(
@@ -85,7 +94,7 @@ def test_device_cannot_create_or_extend_a_tool_right(case):
     assert a.calls == a.events == []
     result = send(a, approval)
     assert result.status_code == 200 and result.json()["outcome"] == "idle"
-    assert result.json()["assignment_id"] == "confirmed" and result.json()["revision"] == COMMIT
+    assert result.json()["assignment_id"] == READ_ID and result.json()["revision"] == COMMIT
     assert send(a, approval).status_code == 404
     assert a.calls == [PROMPT] and a.events == ["started", "completed"]
     state = a.c.get(a.url, headers=a.owner).json()
@@ -187,3 +196,77 @@ def test_receipt_failure_never_reoffers_a_completed_read(case, monkeypatch):
     assert pending["recent"][0]["status"] == "unconfirmed"
     assert pending["recent"][0]["outcome"] == "idle"
     assert send(a, key).status_code == 404 and a.calls == [PROMPT]
+
+
+@pytest.mark.parametrize("kind", ["rename", "logout", "delete", "unchanged"])
+def test_profile_after_the_final_source_lookup(case, kind, monkeypatch):
+    from mile201 import skill_actions
+
+    a = case
+    offer = a.approve()
+    version = a.c.get("/api/system/core-agents", headers=a.owner).json()["configuration_version"]
+    original = skill_actions.source_reason
+    entered, resume = threading.Event(), threading.Event()
+
+    def slow(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if a.events == ["started"]:
+            entered.set()
+            assert resume.wait(15)
+        return result
+
+    monkeypatch.setattr(skill_actions, "source_reason", slow)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(send, a, offer)
+        try:
+            assert entered.wait(15)
+            if kind == "rename":
+                url = a.url.replace("skill-actions", "display-name")
+                change = {"display_name": "Elif", "configuration_version": version}
+                assert a.c.post(url, headers=a.owner, json=change).status_code == 200
+            elif kind == "delete":
+                assert a.c.delete(f"{BLUEPRINTS}/{a.key}?expected_version=1", headers=a.owner).status_code == 200
+            elif kind == "logout":
+                assert a.c.post("/api/device-auth/logout", headers=a.owner).status_code == 204
+        finally:
+            resume.set()
+        result = future.result(timeout=15)
+    if kind == "unchanged":
+        assert result.status_code == 200 and a.calls == [PROMPT] and a.events == ["started", "completed"]
+    else:
+        assert result.status_code in {404, 409}
+        assert not a.calls and a.events == ["started", "interrupted"]
+    assert send(a, offer).status_code in {401, 404}
+
+
+@pytest.mark.parametrize("phase", ["begin", "finish"])
+@pytest.mark.parametrize("fault", ["absent", "slot", "unknown", "duplicate", "status", "id", "task", "result"])
+def test_adapter_must_report_the_expected_read_lifecycle(case, phase, fault, monkeypatch):
+    a = case
+    module = sys.modules["agents_heart"]
+    original = getattr(module, phase + "_assignment")
+
+    def adapter(*, event_recorder, **kwargs):
+        def forward(row):
+            if fault == "absent":
+                return
+            if fault == "duplicate":
+                event_recorder(dict(row))
+            update = {
+                "slot": {"slot_id": "other"}, "unknown": {"event": "other"}, "status": {"status": "error"},
+                "id": {"assignment_id": "other"}, "task": {"task_id": "other"}, "result": {"result": "other"},
+            }
+            event_recorder({**row, **update.get(fault, {})})
+
+        return original(event_recorder=forward, **kwargs)
+
+    monkeypatch.setattr(module, phase + "_assignment", adapter)
+    approval = a.approve()
+    result = send(a, approval)
+    assert result.status_code == 503
+    assert a.calls == ([] if phase == "begin" else [PROMPT])
+    assert a.events == ["started", "interrupted" if phase == "begin" else "completed"]
+    assert send(a, approval).status_code == 404
+    data = a.c.get(a.url, headers=a.owner).json()
+    assert data["pending"] == [] and data["recent"][0]["status"] == "unconfirmed"
+    assert "other" not in str(data)

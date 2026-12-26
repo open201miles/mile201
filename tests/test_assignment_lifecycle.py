@@ -127,3 +127,86 @@ def test_late_answer_closes_once_as_interrupted(local, monkeypatch):
     release.set()
     assert done.wait(timeout=10) and endings == ["interrupted"]
     assert c.get(url, headers=own).json()["execution"]["state"] == "interrupted"
+
+
+@pytest.mark.parametrize("slot,change", [("saved", "logout"), ("saved", "delete"),
+                                        ("direct", "logout"), ("direct", None), ("saved", None)])
+def test_chat_rechecks_the_owner_after_verifying_sources(local, monkeypatch, slot, change):
+    from concurrent.futures import ThreadPoolExecutor
+
+    c, own, _, both, agent, _, calls, _ = local
+    choice = c.post(PREVIEW, headers=own, json={"role_bindings": both, "text": "$sample Read"}).json()
+    chat = _chat(choice["parts"][0]["chat_slot_id"] if slot == "direct" else f"module-role-{agent}-v1")
+    store = c.app.state.blueprints
+    source = store.source_reason
+    appoint = role_dispatch.appoint
+    tickets = []
+    waiting, resume = threading.Event(), threading.Event()
+
+    def observe(*args, **kwargs):
+        result = appoint(*args, **kwargs)
+        tickets.append(result)
+        return result
+
+    def slow(*args, **kwargs):
+        reason = source(*args, **kwargs)
+        if tickets and kwargs.get("verify"):
+            waiting.set()
+            assert resume.wait(15)
+        return reason
+
+    monkeypatch.setattr(role_dispatch, "appoint", observe)
+    monkeypatch.setattr(store, "source_reason", slow)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_turn, c, own, chat, "$sample Read")
+        try:
+            assert waiting.wait(15)
+            if change == "logout":
+                assert c.post("/api/device-auth/logout", headers=own).status_code == 204
+            elif change == "delete":
+                assert c.delete(f"{BLUEPRINTS}/{agent}?expected_version=1", headers=own).status_code == 200
+        finally:
+            resume.set()
+        result = future.result(timeout=15)
+    assert len(tickets) == 1 and tickets[0].ended
+    if change:
+        assert result.status_code in {401, 404, 409} and not calls
+    else:
+        assert result.status_code == 200 and len(calls) == 1
+
+
+@pytest.mark.parametrize("kind", ["skill", "module"])
+@pytest.mark.parametrize("available", [True, False])
+def test_role_copy_uses_the_same_dispatcher_and_identity(local, monkeypatch, kind, available):
+    c, own, _, _, _, _, calls, _ = local
+    templates = c.get(LIBRARY, headers=own).json()["templates"]
+    template = next(r for r in templates if ("skill_id" in r) == (kind == "skill"))
+    draft = {**_draft(template), "name": "source", "persona_role": "expert_role",
+             "contractus": {"execution": {"backend": "ollama", "model": "test-model"}}}
+    parent = c.post(BLUEPRINTS, headers=own, json=draft).json()["id"]
+    del draft["module_role_origin"]
+    source = parent
+    for index in (1, 2):
+        original = c.get(f"{BLUEPRINTS}/{parent}", headers=own).json()
+        draft.update(name=f"copy-{index}", derived_from={
+            "blueprint_id": parent, "version": 1, "sha256": original["content_sha256"],
+        })
+        parent = c.post(BLUEPRINTS, headers=own, json=draft).json()["id"]
+    assert c.delete(f"{BLUEPRINTS}/{source}?expected_version=1", headers=own).status_code == 200
+    row = c.get(f"{BLUEPRINTS}/{parent}", headers=own).json()
+    assert row["module_role_origin"] is None
+    assert _setup(c, own, parent).status_code == 200
+    if not available:
+        monkeypatch.setenv("MILE201_ROLE_DISPATCH", "unavailable")
+    answer = _turn(c, own, _chat(row["chat_slot_id"]), "Review")
+    _task(c, own, "Review", f"system-blueprint-{parent}")
+    run = _finished(c, own, parent, _start(c, own, parent))
+    assert "execution" in run, run
+    if available:
+        assert answer.status_code == 200 and run["execution"]["state"] == "completed" and len(calls) == 2
+        for trace in (answer.json()["role_assignment"], run["role_assignment"]):
+            assert trace["source_ref"] == template["id"] and trace["reason"] == "fixed_role"
+            assert trace["source_revision"] == template["source_revision"]
+    else:
+        assert answer.status_code == 503 and run["execution"]["error_code"] == "agent_role_dispatch_unavailable"
+        assert not calls

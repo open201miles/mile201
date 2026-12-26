@@ -332,9 +332,12 @@ def build_gui_chat_router(
         if role is None or blueprints is None:
             raise HTTPException(422, "gui_chat_slot_not_configured")
         blueprint_id, version = map(int, role.groups())
-        return blueprints.owned_revision(
-            request_device_id(request), blueprint_id, version, include_deleted=include_deleted,
-        )
+        device = request_device_id(request)
+        if include_deleted:
+            return blueprints.owned_revision(device, blueprint_id, version, include_deleted=True)
+        with blueprints.transaction() as conn:
+            blueprints.find(conn, device, blueprint_id=blueprint_id)
+            return {"snapshot": blueprints.execution_snapshot(conn, device, blueprint_id, version)}
 
     def role_model_reason(role: dict[str, Any] | None, active: ActiveChat) -> str | None:
         if role is None:
@@ -347,13 +350,15 @@ def build_gui_chat_router(
 
     def confirm_access(request: Request, slot: str, role: dict[str, Any] | None) -> None:
         # History may have blocked on a concurrent writer. An initial read is not a lasting grant.
-        if device_auth and authenticate_device(db, request)["id"] != request_device_id(request):
-            raise HTTPException(401, "device_credential_invalid")
         if role:
-            if resolve_role(request, slot) != role:
-                raise HTTPException(409, "agent_role_source_changed")
             if reason := blueprints.source_reason(role["snapshot"], verify=True):
                 raise HTTPException(409, reason)
+            # A saved chat can disappear during the last source lookup. Read its owned
+            # revision afterwards and finish with the live credential for both slot kinds.
+            if resolve_role(request, slot) != role:
+                raise HTTPException(409, "agent_role_source_changed")
+        if device_auth and authenticate_device(db, request)["id"] != request_device_id(request):
+            raise HTTPException(401, "device_credential_invalid")
 
     def require_local_gui_chat_access(request: Request) -> None:
         if request.client is None or request.client.host not in LOOPBACK_HOSTS:
@@ -496,9 +501,10 @@ def build_gui_chat_router(
                 role_dispatch.appoint, role["snapshot"], route, active.config, body.prompt,
                 agent=slot, task="chat", session=body.chat_id,
             )
-        ending = "error"
+        ending = "interrupted"
         try:
             await run_in_threadpool(confirm_access, request, slot, role)
+            ending = "error"
             result = await ask_model(active.module, active.provider, persona, body.prompt, body.chat_id, history)
             ending = "completed" if result.ok else "error"
         except asyncio.CancelledError:

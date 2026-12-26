@@ -200,6 +200,30 @@ class BlueprintStore:
                 "snapshot": snapshot, "snapshot_sha256": row["snapshot_sha256"], "recorded_at": row["recorded_at"],
                 "restored_from_version": row["restored_from_version"]}
 
+    def execution_snapshot(self, conn, device: str, blueprint_id: int, version: int) -> dict:
+        """Recover the exact origin for execution only. The copy keeps its own text and permissions."""
+        snapshot = self.revision(conn, blueprint_id, version)["snapshot"]
+        proof = snapshot.get("verified_module_role_source")
+        if proof is None or snapshot.get("module_role_origin"):
+            return snapshot
+        current = snapshot
+        # Copies reference earlier, immutable, device-owned revisions. A parent can have
+        # been renamed, edited or deleted without changing the saved role of its copy.
+        while not current.get("module_role_origin"):
+            link = current.get("derived_from")
+            if (not isinstance(link, dict) or type(link.get("blueprint_id")) is not int
+                    or not 0 < link["blueprint_id"] < current["id"]
+                    or type(link.get("version")) is not int or not 0 < link["version"] <= MAX_ID):
+                raise HTTPException(409, "agent_role_source_unavailable")
+            parent = link["blueprint_id"]
+            self.find(conn, device, blueprint_id=parent, include_deleted=True)
+            revision = self.revision(conn, parent, link["version"])
+            current = revision["snapshot"]
+            if (revision["snapshot_sha256"] != link.get("sha256")
+                    or current.get("verified_module_role_source") != proof):
+                raise HTTPException(409, "agent_role_source_changed")
+        return {**snapshot, "module_role_origin": current["module_role_origin"]}
+
     def agents(self, conn, device: str) -> list[dict]:
         """Agents this device set up from a role, with what the host can really say about running them."""
         rows = conn.execute(

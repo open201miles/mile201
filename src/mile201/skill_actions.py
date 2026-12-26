@@ -8,6 +8,7 @@ from collections import deque
 from dataclasses import dataclass
 from time import monotonic as _now
 from typing import Callable
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
@@ -42,6 +43,21 @@ class _Offer:
         return (self.device, self.blueprint_id) == (device, agent)
 
 
+def _read_event(events: list[dict], expected: dict, status: str, outcome: str | None = None) -> bool:
+    """Confirm exactly one start and one matching end, without publishing adapter details."""
+    if len(events) != (1 if outcome is None else 2) or not isinstance(events[-1], dict):
+        return False
+    event = events[-1]
+    expected_type = "assignment.started" if outcome is None else "assignment.ended"
+    if (event.get("event") != expected_type or event.get("status") != status
+            or event.get("result") != outcome or any(event.get(k) != v for k, v in expected.items())):
+        return False
+    if outcome is None:
+        return not event.get("ended_at")
+    return (event.get("started_at") == events[0].get("started_at")
+            and event.get("session_id") == events[0].get("session_id"))
+
+
 class SkillActions:
     """Private to one host process. Only trusted application code can supply a bounded reader."""
 
@@ -56,13 +72,16 @@ class SkillActions:
         now = _now()
         self._pending = {k: v for k, v in self._pending.items() if v.deadline > now}
 
-    def _instruction(self, offer: _Offer) -> str:
+    def _bound_snapshot(self, offer: _Offer) -> dict:
         with self.store.transaction() as conn:
             profile = self.store.active_profile(conn, offer.blueprint_id, device=offer.device)
             if (profile["profile_version"], profile["blueprint_version"]) != (
                     offer.profile_version, offer.blueprint_version):
                 raise HTTPException(409, "agent_profile_configuration_conflict")
-            snapshot = self.store.revision(conn, offer.blueprint_id, offer.blueprint_version)["snapshot"]
+            return self.store.revision(conn, offer.blueprint_id, offer.blueprint_version)["snapshot"]
+
+    def _instruction(self, offer: _Offer) -> str:
+        snapshot = self._bound_snapshot(offer)
         if snapshot.get("persona_role") != "expert_role" or self.store.library is None:
             raise HTTPException(409, "agent_action_not_permitted")
         library = self.store.library.current(verify=True)
@@ -133,24 +152,39 @@ class SkillActions:
         events: list[dict] = []
         if offer.deadline <= _now():
             raise HTTPException(404, "agent_action_not_available")
+        fields = dict(role_id="expert_role", agent_instance_id=f"system-blueprint-{agent}",
+                      backend_id=offer.provider, model_id="no-model", slot_id=offer.source_ref,
+                      task_id=f"read-{key}", initiated_by="paired-owner")
+
+        def record(event):
+            events.append(dict(event) if isinstance(event, dict) else {})
+
         try:
-            assignment = begin_assignment(
-                role_id="expert_role", mode="safe", agent_instance_id=f"system-blueprint-{agent}",
-                backend_id=offer.provider, model_id="no-model", slot_id=offer.source_ref,
-                task_id=f"read-{key}", initiated_by="paired-owner", event_recorder=events.append,
-            )
+            assignment = begin_assignment(**fields, mode="safe", event_recorder=record)
         except Exception:
             raise HTTPException(503, "agent_assignment_unavailable") from None
         # Assignment may take time. Even a verified preflight does not authorize stale instructions.
         blocked = None
+        started = False
+        key_id = None
         try:
+            raw_id = getattr(assignment, "assignment_id", None)
+            if isinstance(raw_id, str) and str(UUID(raw_id)) == raw_id:
+                key_id = raw_id
+            fields["assignment_id"] = key_id
+            started = key_id is not None and _read_event(events, fields, "started")
+            if not started:
+                raise HTTPException(503, "agent_assignment_unavailable")
             instruction = self._instruction(offer)
+            # Reading an installed source may take longer than a profile change or device logout.
+            # Re-open the short transaction after all filesystem and provider work has finished.
+            self._bound_snapshot(offer)
             if offer.deadline <= _now():
                 raise HTTPException(404, "agent_action_not_available")
         except HTTPException as exc:
             blocked = exc
         except Exception:
-            blocked = HTTPException(503, "agent_role_source_unavailable")
+            blocked = HTTPException(503, "agent_role_source_unavailable" if started else "agent_assignment_unavailable")
         status, outcome = "interrupted", "not_run"
         if not blocked:
             status, outcome = "error", "error"
@@ -161,12 +195,13 @@ class SkillActions:
             except Exception:
                 pass  # Never expose private adapter text or paths.
         try:
-            finish_assignment(assignment=assignment, status=status, result=outcome, event_recorder=events.append)
+            finish_assignment(assignment=assignment, status=status, result=outcome, event_recorder=record)
+            if not started or not _read_event(events, fields, status, outcome):
+                status = "unconfirmed"
         except Exception:
             status = "unconfirmed"
-        item = {**offer.summary(), "assignment_id": assignment.assignment_id,
-                "status": status, "outcome": outcome}
-        if events:
+        item = {**offer.summary(), "assignment_id": key_id, "status": status, "outcome": outcome}
+        if started and status != "unconfirmed":
             item["started_at"] = events[0].get("started_at")
             item["ended_at"] = events[-1].get("ended_at")
         with self._lock:

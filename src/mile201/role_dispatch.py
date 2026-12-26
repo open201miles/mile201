@@ -44,6 +44,8 @@ def _role(snapshot: dict, route: dict | None) -> tuple[str, str, str] | None:
         raise ValueError("missing_route")
     origin = snapshot.get("module_role_origin")
     if not origin:
+        if snapshot.get("verified_module_role_source") is not None:
+            raise ValueError("unresolved_role_copy")
         return None
     proof = snapshot["verified_module_role_source"]
     reference = (f"skill:{proof['skill_id']}:{origin['role_id']}" if "skill_id" in proof
@@ -71,10 +73,17 @@ def _valid(data: dict) -> bool:
 
 def assignment_view(raw: str | None) -> dict | None:
     """A malformed trace must not hide a historical run or disclose unrecognized data."""
-    if not raw or len(raw) > 4000:
+    if not isinstance(raw, str) or not raw or len(raw) > 4000:
         return None
+
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("ambiguous_assignment")
+        return fields
+
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, object_pairs_hook=unique)
         return data if isinstance(data, dict) and _valid(data) else None
     except (TypeError, ValueError, RecursionError):
         return None

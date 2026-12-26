@@ -103,3 +103,26 @@ def test_selector_cannot_add_providers_or_fallbacks(field, new, monkeypatch):
     monkeypatch.setitem(sys.modules, "clutch", module)
     with pytest.raises(ValueError, match="unapproved_model"):
         control._installed_choice(CONFIG, "private")
+
+
+@pytest.mark.parametrize("field", ["source_ref", "model", "id", "reason", "selector"])
+def test_duplicate_fields_do_not_produce_assignments(monkeypatch, field):
+    monkeypatch.delenv("MILE201_ROLE_DISPATCH", raising=False)
+    item = control.appoint(SNAPSHOT, ROUTE, CONFIG, "test", **ARGS)
+    raw = json.dumps(item.evidence)
+    assert control.assignment_view(raw) == item.evidence
+    for value in ("old", item.evidence[field]):
+        duplicate = "{" + json.dumps(field) + ": " + json.dumps(value) + ", " + raw[1:]
+        assert control.assignment_view(duplicate) is None
+        assert control.receipt(duplicate) == {}
+    item.close("completed")
+
+
+def test_an_old_unidentified_copy_does_not_dispatch_as_a_personal_role(monkeypatch):
+    monkeypatch.delenv("MILE201_ROLE_DISPATCH", raising=False)
+    for extra in ({}, {"skill_id": "sample"}):
+        proof = {"source_revision": REV, "prompt_path": "same.md", **extra}
+        draft = {"module_role_origin": None, "verified_module_role_source": proof}
+        with pytest.raises(HTTPException) as exc:
+            control.appoint(draft, None, CONFIG, "read", **ARGS)
+        assert exc.value.detail == "agent_role_dispatch_unavailable"
