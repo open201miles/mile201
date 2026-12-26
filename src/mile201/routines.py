@@ -275,6 +275,9 @@ class Routines:
             if _moment(context.scheduled_for) < _moment(current["updated_at"]):
                 return {"skipped": "before_last_change"}
             version = profile["blueprint_version"]
+            revision = self.runs.store.revision(conn, blueprint_id, version)
+            if reason := self.runs.store.source_reason(revision["snapshot"], verify=True):
+                return {"skipped": reason}
             planned = self.runs.planned(conn)
             if conn.execute(f"""SELECT 1 FROM device_agent_appointments a JOIN tasks t ON t.id=a.task_id WHERE a.trigger_id=?
                                AND a.blueprint_id=? AND a.blueprint_version=?
@@ -287,8 +290,8 @@ class Routines:
             text = (f"{payload['text'].strip()}\n\nHeute ist {WEEKDAYS[local.weekday()]}, {local:%d.%m.%Y}, "
                     f"{local:%H:%M} Uhr.")
             task_id = conn.execute(
-                """INSERT INTO tasks (title, description, status, priority, assignee, tags_json, metadata_json, version,
-                                      created_at, updated_at) VALUES (?, ?, 'open', 'normal', ?, ?, ?, 1, ?, ?)""",
+                """INSERT INTO tasks (title, description, status, priority, assignee, assignee_kind, tags_json, metadata_json, version,
+                                      created_at, updated_at) VALUES (?, ?, 'open', 'normal', ?, 'agent', ?, ?, 1, ?, ?)""",
                 (f"{payload['title'].strip()} · {local:%d.%m.%Y}", text, payload["agent_id"],
                  json.dumps(["Zeitplan"]), json.dumps({"schedule": trigger}), _utc_now(), _utc_now())).lastrowid
             conn.execute("""INSERT INTO device_agent_appointments
@@ -319,7 +322,7 @@ class Routines:
                    FROM device_agent_appointments a JOIN tasks t ON t.id=a.task_id
                    JOIN device_blueprints b ON b.id=a.blueprint_id JOIN device_credentials d ON d.id=b.device_id
                    JOIN device_agent_profiles p ON p.blueprint_id=a.blueprint_id AND p.blueprint_version=a.blueprint_version
-                   WHERE t.status='open' AND t.assignee='system-blueprint-' || a.blueprint_id AND d.revoked_at IS NULL
+                   WHERE t.status='open' AND t.assignee_kind='agent' AND t.assignee='system-blueprint-' || a.blueprint_id AND d.revoked_at IS NULL
                    ORDER BY a.created_at, a.rowid""").fetchall()
             due = self.runs.due(conn)
         for row in waiting:

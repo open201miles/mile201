@@ -140,10 +140,17 @@ def _role_source(library: RoleLibrary, payload: dict) -> dict:
 
 
 class BlueprintStore:
-    def __init__(self, db: Mile201DB, library: RoleLibrary | None = None) -> None:  # Only saving needs the library.
+    def __init__(self, db: Mile201DB, library: RoleLibrary | None = None) -> None:
         self.db = db
         self.library = library
         self.runner = None  # Set where agents can run. Without it every agent reports that it cannot.
+
+    def source_reason(self, snapshot: dict, *, verify: bool = False) -> str | None:
+        if not (snapshot.get("module_role_origin") or snapshot.get("verified_module_role_source")):
+            return None
+        if not self.library:
+            return "agent_role_source_unavailable"
+        return self.library.source_reason(snapshot, verify=verify)
 
     @contextmanager
     def transaction(self, *, write: bool = False):
@@ -235,6 +242,8 @@ class BlueprintStore:
         for agent in agents:
             task = waiting.get(agent["blueprint_id"])
             agent["next_task"] = {key: task[key] for key in ("id", "title", "version")} if task else None
+        if self.runner:
+            self.runner.attach_model_calls(conn, agents)
         return agents
 
     def slots(self, device: str) -> dict[str, dict]:
