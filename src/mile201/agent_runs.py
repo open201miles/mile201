@@ -161,6 +161,8 @@ class AgentRuns:
         active = active or self.chat.active
         if active.unavailable:
             return active.unavailable
+        if reason := self.store.source_reason(snapshot):
+            return reason
         if snapshot["persona_role"] not in ROLES:
             return "agent_run_role_not_permitted"
         return model_reason({}, snapshot["persona_prompt"], active.config, active.module)
@@ -517,6 +519,8 @@ class AgentRuns:
                                 if current[key] != profile[key]:
                                     raise HTTPException(409, "agent_profile_configuration_conflict")
                     if running and not self._closing.is_set():
+                        if reason := self.store.source_reason(snapshot, verify=True):
+                            raise HTTPException(409, reason)
                         with self._calls_lock:
                             self._calls[generation] = (run["blueprint_id"], active.config.backend, active.config.model)
                         try:
@@ -543,6 +547,8 @@ class AgentRuns:
         except asyncio.TimeoutError:
             code, text = "agent_run_timeout", "Das lokale Modell hat nicht rechtzeitig geantwortet."
         except HTTPException as exc:
+            if str(exc.detail).startswith("agent_role_source_"):
+                code, text = exc.detail, "Prüfe die Quelle und Version der Rolle, bevor du den Agenten erneut startest."
             if str(exc.detail).startswith("agent_memory_"):
                 code, text = "agent_run_memory_unavailable", "Die Merksätze des Agenten waren nicht lesbar."
         except Exception:  # The run must end in a state a person can see, whatever went wrong.

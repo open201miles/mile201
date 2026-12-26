@@ -192,3 +192,25 @@ def test_private_and_outside_manifests_do_not_create_available_roles(tmp_path):
             catalogue = client.get(LIBRARY, headers=auth)
             assert catalogue.status_code == 503 and "Outside module" not in catalogue.text
             assert client.post(PREVIEW, headers=auth, json=_draft()).status_code == 503
+
+def test_verified_copies_and_git_free_exports_keep_the_same_source_proof(tmp_path):
+    from mile201.blueprints import _role_source
+    from mile201.roles import export_roles, read_role_file
+
+    repo, commit = _module(tmp_path)
+    library = RoleLibrary(tmp_path, (f"{MODULE}={commit}",))
+    original = _role_source(library, _draft()["blueprint"])
+    copied = dict(original, module_role_origin=None)
+    export = tmp_path / "roles.json"
+    proof = export_roles(library, export)
+    exported = RoleLibrary(None, (), read_role_file(export, proof))
+    assert exported.source_reason(copied, verify=True) is None
+    changed = {**original, "verified_module_role_source": {
+        **original["verified_module_role_source"], "prompt_sha256": "0" * 64,
+    }}
+    assert exported.source_reason(changed) == "agent_role_source_changed"
+    _git(repo, "remote", "set-url", "origin", "https://example.invalid/unverified")
+    assert library.source_reason(copied, verify=True) == "agent_role_source_unavailable"
+    assert exported.source_reason(copied, verify=True) is None
+    _git(repo, "remote", "set-url", "origin", REPO)
+    assert library.source_reason(copied, verify=True) is None

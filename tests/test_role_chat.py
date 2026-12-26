@@ -81,8 +81,16 @@ def test_role_chat_keeps_version_device_and_general_chat_apart(tmp_path):
             assert client.get(past, headers=bob, params={"agent_id": blueprint_id}).json()["sessions"] == []
             assert "role version." not in calls[-1][2]["messages"][0]["content"]
 
-        # The saved version still answers after its module source is gone.
-        with local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as restarted:
+        # A missing receipt is not a new grant. History survives and the same verified pin can resume.
+        previous = len(calls)
+        with local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as unbound:
+            denied = _turn(unbound, alice, chat_id, "No verified source")
+            assert denied.status_code == 409 and denied.json()["detail"] == "agent_role_source_unavailable"
+            assert len(calls) == previous
+            turns = unbound.get(HISTORY, headers=alice, params={"chat_id": chat_id}).json()["turns"]
+            assert [turn["prompt"] for turn in turns] == ["Role dialogue"]
+        with local_client(create_app(workspace=tmp_path, gui_chat_config=config,
+                                     role_module_pins=(f"{MODULE}={commit}",))) as restarted:
             assert _turn(restarted, alice, chat_id, "After restart").status_code == 200
             assert "First role version." in calls[-1][2]["messages"][0]["content"]
             assert [message["content"] for message in calls[-1][2]["messages"][1:]] == [
@@ -114,3 +122,48 @@ def test_role_chat_refuses_other_providers_before_contacting_the_model(tmp_path)
                 refused = _turn(client, auth, _chat(slot), "Unsent")
                 assert refused.status_code == 409 and refused.json()["detail"] == reason
             assert calls == []
+
+
+@pytest.mark.parametrize("change,status", [("remove", 409), ("delete", 404), ("logout", 401)])
+def test_pending_role_chat_rechecks_after_loading_history(tmp_path, monkeypatch, change, status):
+    pytest.importorskip("miles201_chat")
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    repo, commit = _module(tmp_path)
+    with local_provider() as (config, calls):
+        app = create_app(workspace=tmp_path, gui_chat_config=config, role_module_pins=(f"{MODULE}={commit}",))
+        with local_client(app) as client:
+            owner = device_headers(client)
+            key, slot = _save(client, owner, "Bound role.")
+            chat_id = _chat(slot)
+            assert _turn(client, owner, chat_id, "First").status_code == 200
+            load = app.state.db.read_gui_chat_turns
+            reading, resume = Event(), Event()
+
+            def delayed(*args, **kwargs):
+                reading.set()
+                assert resume.wait(10)
+                return load(*args, **kwargs)
+
+            monkeypatch.setattr(app.state.db, "read_gui_chat_turns", delayed)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                second = pool.submit(_turn, client, owner, chat_id, "Do not send")
+                try:
+                    assert reading.wait(10)
+                    if change == "remove":
+                        repo.rename(tmp_path / "removed")
+                    elif change == "delete":
+                        assert client.delete(f"{BLUEPRINTS}/{key}?expected_version=1", headers=owner).status_code == 200
+                    else:
+                        assert client.post("/api/device-auth/logout", headers=owner).status_code == 204
+                finally:
+                    resume.set()
+                response = second.result()
+            assert response.status_code == status
+            if change == "remove":
+                assert response.json()["detail"] == "agent_role_source_removed"
+            assert len([1 for method, *_ in calls if method == "POST"]) == 1
+            if change != "logout":
+                turns = client.get(HISTORY, headers=owner, params={"chat_id": chat_id}).json()["turns"]
+                assert [turn["prompt"] for turn in turns] == ["First"]

@@ -294,6 +294,14 @@ mile201 export-roles --workspace /path/to/workspace --output roles.json
 mile201 serve --role-library roles.json --role-library-sha256 SHA256
 ```
 
+Each role tied to a module keeps its verified source, including copies. Before
+a model call or a scheduled assignment, the host checks the registered revision
+and the original prompt again. If the source was removed, changed or cannot be
+verified, the role pauses. Its definition and chat history stay readable. Restore
+the same verified version or select a reviewed replacement. For a package without
+Git the verified export supplies the roles. Roles you write from scratch remain
+independent.
+
 **Als Entwurf verwenden** opens a role in the editor. You can also write a role of your own,
 without any module. Saving creates a private,
 versioned definition for the paired device. Earlier versions can be compared and
@@ -478,6 +486,18 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `POST` | `/api/backend`, `/api/model`, `/api/mode`, `/api/think`, `/api/fackel`, `/api/max_tool_rounds` | `:8000`, `:8081` | Local runtime control endpoints |
 
 ---
+
+### Check installed sources
+
+With the built-in `--profile marker`, `GET /api/modules` reports the
+`source_commit` recorded by the installer for this workspace. The host checks
+the verified provider ID, repository and revision in `ocean.install.json` at
+startup. Missing or inconsistent evidence leaves the source unknown. This field
+describes the installed revision. It does not certify local edits to a checkout.
+
+For the GUI, supply the release manifest digest with `--gui-manifest-sha256`.
+Startup and `POST /api/modules/refresh` check the same digest and all files.
+Older manifests may identify the commit without a version number.
 
 ### Install or remove a catalog module locally
 
