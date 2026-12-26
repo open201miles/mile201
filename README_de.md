@@ -287,7 +287,15 @@ mile201 export-roles --workspace /pfad/zum/workspace --output rollen.json
 mile201 serve --role-library rollen.json --role-library-sha256 SHA256
 ```
 
-Mit einer Modulrolle übernimmst du auch ihre geprüfte Herkunft. Das gilt ebenso
+Die Bibliothek zeigt auch Rollen eines Skills, wenn der Installer den Skill
+im Arbeitsbereich aktiviert und seine Herkunft bestätigt hat. Ein Eintrag
+im Katalog allein genügt dafür nicht. Liefern ein Modul und ein Skill etwa
+beide die Rolle PingPong, wählst du die gewünschte Quelle. Jede Vorlage behält
+ihre Komponentenkennung, Version, Modi, Anbieter und Rollenanweisung. Ein
+Anbietername erteilt keine Rechte. Die Anwendung führt kein Startskript aus
+der Rollenbeschreibung aus.
+
+Mit einer Modul- oder Skillrolle übernimmst du auch ihre geprüfte Herkunft. Das gilt ebenso
 für Kopien. Vor dem Modellaufruf oder einem neuen Terminauftrag prüft der Host
 die Version und die ursprüngliche Rollenanweisung. Fehlt die Quelle, hat sie
 sich geändert oder lässt sie sich gerade nicht prüfen, pausiert die Rolle.

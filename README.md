@@ -294,7 +294,14 @@ mile201 export-roles --workspace /path/to/workspace --output roles.json
 mile201 serve --role-library roles.json --role-library-sha256 SHA256
 ```
 
-Each role tied to a module keeps its verified source, including copies. Before
+The library also lists roles from a skill when the installer has activated
+that skill in the workspace and recorded a verified source. A registry entry
+alone does not qualify. A module and a skill can both supply a role called
+PingPong. Choose by source. Each template keeps its own component ID,
+revision, modes, providers and prompt. A provider name grants no permissions
+and the host never invokes a starter from the declaration.
+
+Each role tied to a module or skill keeps its verified source, including copies. Before
 a model call or a scheduled assignment, the host checks the registered revision
 and the original prompt again. If the source was removed, changed or cannot be
 verified, the role pauses. Its definition and chat history stay readable. Restore
