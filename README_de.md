@@ -287,6 +287,15 @@ mile201 export-roles --workspace /pfad/zum/workspace --output rollen.json
 mile201 serve --role-library rollen.json --role-library-sha256 SHA256
 ```
 
+Mit einer Modulrolle übernimmst du auch ihre geprüfte Herkunft. Das gilt ebenso
+für Kopien. Vor dem Modellaufruf oder einem neuen Terminauftrag prüft der Host
+die Version und die ursprüngliche Rollenanweisung. Fehlt die Quelle, hat sie
+sich geändert oder lässt sie sich gerade nicht prüfen, pausiert die Rolle.
+Vorlage und Gesprächsverlauf bleiben lesbar. Stelle dieselbe geprüfte Version
+wieder her oder wähle nach der Prüfung eine neue Vorlage. Im Paket ohne Git
+liefert der geprüfte Export die Rollen. Selbst geschriebene Rollen bleiben
+unabhängig.
+
 **Als Entwurf verwenden** öffnet eine Rolle im Editor. Du kannst auch ohne Modul eine eigene
 Rolle schreiben. Beim Speichern entsteht eine private,
 versionierte Vorlage für das angemeldete Gerät. Frühere Versionen lassen sich vergleichen
@@ -489,6 +498,20 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 | `POST` | `/api/backend`, `/api/model`, `/api/mode`, `/api/think`, `/api/fackel`, `/api/max_tool_rounds` | `:8000`, `:8081` | Lokale Runtime-Steuerung |
 
 ---
+
+### Installierte Quellen prüfen
+
+Mit dem integrierten Profil `--profile marker` zeigt `GET /api/modules` unter
+`source_commit` den vom Installer erfassten Stand dieses Arbeitsbereichs.
+Beim Start gleicht der Host die bestätigte Anbieterkennung, das Repository
+und den Commit in `ocean.install.json` ab. Fehlen Nachweise oder widersprechen
+sie sich, bleibt die Quelle unbekannt. Die Angabe beschreibt den installierten
+Stand. Lokale Änderungen am Quelltext erfordern eine eigene Prüfung.
+
+Übergib für die Oberfläche die Prüfsumme des veröffentlichten Manifests mit
+`--gui-manifest-sha256`. Beim Start und bei `POST /api/modules/refresh` prüft
+der Host dieselbe Summe und sämtliche Dateien. Bei älteren Manifesten kann
+die Versionsnummer fehlen, obwohl der Commit bekannt ist.
 
 ### Ein Katalogmodul lokal installieren oder entfernen
 

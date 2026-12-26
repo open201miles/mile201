@@ -688,3 +688,87 @@ def test_marker_modules_api_includes_optional_module_only_when_installed(
     assert modules[talk_id]["required"] is False
     assert modules[talk_id]["available"] is True
     assert payload["composition"]["all_required_available"] is True
+
+def test_marker_reports_the_launched_release_and_rechecks_files(tmp_path, release_dist):
+    registry = AdapterRegistry(profile="marker", gui_dist_dir=release_dist)
+    gui = f"{adapters_module._LEGACY_NAMESPACE}-system-gui"
+    original = next(s for s in registry.specs if s.module_id == gui)
+    manifest_path = release_dist / "dist-manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest["version"] = "0.9.4"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    digest = sha256(manifest_path.read_bytes()).hexdigest()
+    app = create_app(workspace=tmp_path, gui_dist_dir=release_dist, gui_manifest_sha256=digest, adapters=registry)
+    with local_client(app) as client:
+        client.headers.update(device_headers(client))
+        modules = client.get("/api/modules").json()["modules"]
+        web = next(m for m in modules if m["id"] == gui)
+        assert web["available"] and web["source_commit"] == "a" * 40 and web["version"] == "0.9.4"
+        assert not next(m for m in modules if m["id"] == "mile201")["source_commit"]
+        assert registry.probe_one(gui).available
+        # A self-consistent replacement is still not the release passed at launch.
+        manifest["source_commit"] = "b" * 40
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        assert registry.probe_one(gui).reason == "gui_dist_manifest_pin_mismatch"
+        manifest["source_commit"] = "a" * 40
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        (release_dist / "index.html").write_bytes(b"edited")
+        assert not registry.probe_one(gui).available
+    assert next(s for s in AdapterRegistry(profile="marker").specs if s.module_id == gui) == original
+
+
+def test_marker_does_not_promote_unpinned_or_unrelated_gui(tmp_path, release_dist, monkeypatch):
+    monkeypatch.delenv("MILE201_GUI_MANIFEST_SHA256", raising=False)
+    gui = f"{adapters_module._LEGACY_NAMESPACE}-system-gui"
+    registry = AdapterRegistry(profile="marker", gui_dist_dir=release_dist)
+    create_app(workspace=tmp_path, gui_dist_dir=release_dist, adapters=registry)
+    assert registry.probe_one(gui).reason == "gui_dist_manifest_pin_mismatch"
+    spec = next(s for s in registry.specs if s.module_id == gui)
+    custom = AdapterRegistry(specs=(spec,), profile="marker", gui_dist_dir=release_dist)
+    digest = sha256((release_dist / "dist-manifest.json").read_bytes()).hexdigest()
+    create_app(workspace=tmp_path, gui_dist_dir=release_dist, gui_manifest_sha256=digest, adapters=custom)
+    assert custom.probe_one(gui).reason == "gui_dist_manifest_pin_mismatch"
+
+
+def test_marker_reports_only_checked_installed_provider_bindings(tmp_path):
+    from mile201.roles import INSTALL_SCHEMA, MODULE_MANIFEST, REPORT_SCHEMA
+
+    def provider(name, revision, repository):
+        return {"ref": f"module:{name}", "kind": "module", "status": "resolved", "detail": {"binding": {
+            "catalog_id": name, "placement_id": name, "commit": revision, "repository": repository,
+            "provider_manifest": MODULE_MANIFEST, "provider_verified": True,
+            "verification": {"provider_id": name, "head": revision, "repository": repository},
+        }}}
+
+    core = provider("mile201", "d" * 40, "https://github.com/open201miles/mile201")
+    usmc = provider("USMC", "c" * 40, "https://github.com/open201miles/usmc.git")
+    fake = provider("lock-master", "f" * 40, "https://github.com/elsewhere/lock-master")
+    stale = provider("assistant-core", "b" * 40, "https://github.com/open201miles/assistant-core")
+    stale["detail"]["binding"]["verification"]["head"] = "e" * 40
+    items = [core, usmc, fake, stale]
+    receipt = {"schema": INSTALL_SCHEMA, "workspace": str(tmp_path.resolve()), "plan": {
+        "transaction": {"schema": REPORT_SCHEMA, "apply": True, "components": items}}}
+
+    def sources():
+        (tmp_path / "ocean.install.json").write_text(json.dumps(receipt), encoding="utf-8")
+        app = create_app(workspace=tmp_path, adapters=AdapterRegistry(profile="marker"))
+        with local_client(app) as client:
+            response = client.get("/api/modules", headers=device_headers(client))
+            assert response.status_code == 200
+            return {row["id"]: row["source_commit"] for row in response.json()["modules"] if row["source_commit"]}
+
+    assert sources() == {"mile201": "d" * 40, "USMC": "c" * 40}
+    items.append(core)
+    assert sources() == {}
+    items.pop()
+    receipt["workspace"] = str(tmp_path / "other")
+    assert sources() == {}
+
+def test_verified_release_without_a_version_never_inherits_a_stale_label(tmp_path, release_dist, monkeypatch):
+    manifest = release_dist / "dist-manifest.json"
+    monkeypatch.setenv("MILE201_GUI_MANIFEST_SHA256", sha256(manifest.read_bytes()).hexdigest())
+    registry = AdapterRegistry(profile="marker", gui_dist_dir=release_dist)
+    create_app(workspace=tmp_path, gui_dist_dir=release_dist, adapters=registry)
+    web = next(s for s in registry.specs if s.module_kind == "web_bundle")
+    assert web.source_commit == "a" * 40 and web.version == ""
+    assert registry.probe_one(web.module_id).available

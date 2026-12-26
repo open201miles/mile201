@@ -709,8 +709,14 @@ class Mile201DB:
             if assignee_kind is not None and assignee is None:
                 raise ValidationError("agent_assignment_target_required")
             next_assignee, next_kind = row["assignee"], row["assignee_kind"]
-            if assignee is not None and (assignee_kind is not None or assignee.strip() != next_assignee):
-                next_assignee, next_kind = self._bind_assignee(conn, assignee.strip(), assignee_kind)
+            if assignee is not None:
+                label = assignee.strip()
+                # Legacy editors echo labels. A spelling change cannot grant a task when a
+                # formerly ambiguous name now has one owner or a label resembles an ID.
+                if assignee_kind is not None or label.casefold() != next_assignee.strip().casefold():
+                    next_assignee, next_kind = self._bind_assignee(conn, label, assignee_kind)
+                elif next_kind != "agent":
+                    next_assignee = label
             next_tags = row["tags_json"] if tags is None else json.dumps(list(tags), ensure_ascii=False)
             next_meta = row["metadata_json"] if metadata is None else json.dumps(dict(metadata), ensure_ascii=False)
             now = _utc_now()

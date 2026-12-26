@@ -11,7 +11,7 @@ import re
 import site
 import sys
 import sysconfig
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -582,6 +582,7 @@ class AdapterRegistry:
         if profile is not None and profile not in SUPPORTED_PROFILES:
             supported = ", ".join(SUPPORTED_PROFILES)
             raise ValueError(f"unknown_profile:{profile}; supported_profiles:{supported}")
+        self._default_marker = profile == "marker" and specs is None
         if specs is None:
             specs = MARKER_ADAPTER_SPECS if profile == "marker" else PUBLIC_ADAPTER_SPECS
         self._profile = profile
@@ -591,6 +592,26 @@ class AdapterRegistry:
         self._chat_handler = chat_handler
         self._gui_dist_dir = configured_gui_dist(gui_dist_dir)
         self._just_verified_gui: VerifiedGuiDist | None = None
+
+    def bind_installation(self, sources: Mapping[str, str], root: Path | None, dist: VerifiedGuiDist | None) -> None:
+        """Bind built-in marker metadata to this launch, without changing custom probe contracts."""
+        if not self._default_marker:
+            return
+        for spec in MARKER_ADAPTER_SPECS:
+            if spec.module_kind != "web_bundle":
+                current = replace(spec, source_commit=sources.get(spec.module_id, ""))
+            elif dist is not None and root == self._gui_dist_dir and dist.release_pin_verified is True:
+                # The launcher has verified the operator-supplied digest against these exact bytes.
+                # Subsequent probes must still read and validate the files against that same digest.
+                digest = sha256(dist.manifest).hexdigest()
+                version = json.loads(dist.manifest).get("version")
+                if not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", version):
+                    version = spec.version if digest == spec.expected_manifest_sha256 else ""
+                current = replace(spec, expected_manifest_sha256=digest, source_commit=dist.source_commit, version=version)
+            else:
+                # Keep the catalog integrity requirement. Its source is not proof of an installation.
+                current = replace(spec, source_commit="", version="")
+            self._specs[spec.module_id] = current
 
     def reuse_verified_gui(self, root: Path | None, dist: VerifiedGuiDist | None) -> None:
         """Let the next GUI probe use a check that just ran. Later probes read the files again."""

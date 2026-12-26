@@ -275,6 +275,9 @@ class Routines:
             if _moment(context.scheduled_for) < _moment(current["updated_at"]):
                 return {"skipped": "before_last_change"}
             version = profile["blueprint_version"]
+            revision = self.runs.store.revision(conn, blueprint_id, version)
+            if reason := self.runs.store.source_reason(revision["snapshot"], verify=True):
+                return {"skipped": reason}
             planned = self.runs.planned(conn)
             if conn.execute(f"""SELECT 1 FROM device_agent_appointments a JOIN tasks t ON t.id=a.task_id WHERE a.trigger_id=?
                                AND a.blueprint_id=? AND a.blueprint_version=?

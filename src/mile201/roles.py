@@ -72,7 +72,17 @@ def _declared_pins(pins: tuple[str, ...]) -> dict[str, str]:
     return result
 
 
-def _installed_pins(workspace: Path) -> dict[str, str]:
+def installed_module_sources(workspace: Path | None, repositories: dict[str, str]) -> dict[str, str]:
+    """Report the installer's verified bindings. This metadata never grants access to a role or executable."""
+    if workspace is None:
+        return {}
+    try:
+        return _installed_pins(workspace, repositories=repositories)
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _installed_pins(workspace: Path, *, repositories: dict[str, str] | None = None) -> dict[str, str]:
     receipt = workspace / "ocean.install.json"
     try:
         _plain(receipt, directory=False)
@@ -104,16 +114,27 @@ def _installed_pins(workspace: Path) -> dict[str, str]:
         proof = _object_mapping(binding.get("verification"))
         module_id = binding.get("catalog_id")
         commit = binding.get("commit")
+        if not isinstance(module_id, str):
+            continue
+        if repositories is None:
+            # Role discovery only accepts canonical module IDs. Inventory also knows
+            # about legacy IDs and renamed repositories from the host's own catalog.
+            if not MODULE_ID.fullmatch(module_id):
+                continue
+            repository = _repository(module_id)
+        else:
+            repository = repositories.get(module_id)
+            if not repository:
+                continue
         if (
             component.get("kind") == "module" and component.get("status") == "resolved"
             and binding.get("provider_verified") is True
-            and isinstance(module_id, str) and MODULE_ID.fullmatch(module_id)
             and component.get("ref") == f"module:{module_id}" and binding.get("placement_id") == module_id
             and binding.get("provider_manifest") == MODULE_MANIFEST
             and isinstance(commit, str) and SHA.fullmatch(commit)
-            and _same_repository(binding.get("repository"), module_id)
+            and isinstance(binding.get("repository"), str) and binding["repository"].removesuffix(".git") == repository
             and proof.get("provider_id") == module_id and proof.get("head") == commit
-            and _same_repository(proof.get("repository"), module_id)
+            and isinstance(proof.get("repository"), str) and proof["repository"].removesuffix(".git") == repository
         ):
             if module_id in pins:
                 raise RoleUnavailable("role_binding_invalid")
@@ -266,6 +287,10 @@ class RoleLibrary:
     def __init__(
         self, workspace: Path | None, declared_pins: tuple[str, ...], exported: list[dict] | None = None,
     ) -> None:
+        self.workspace = workspace
+        self.declared_pins = declared_pins
+        self.exported = exported is not None
+        self._stamp = None
         self.roles: list[dict] = exported or []
         self.unavailable: dict[str, str] = {}
         self.reason: str | None = None
@@ -291,8 +316,92 @@ class RoleLibrary:
                 self.unavailable[module_id] = "role_source_unavailable"
         if self.unavailable and not self.roles:
             self.reason = "role_sources_unavailable"
+        self._stamp = self._metadata()
+
+    def current(self, *, verify: bool = False) -> RoleLibrary:
+        """The verified export is the installation for a Git-free host.
+
+        Plain status reads reuse the initial proof while installation metadata is
+        unchanged. Actual dispatch and fresh library selections re-read Git objects.
+        A transient failure never overwrites the owner's saved role or its proof.
+        """
+        if self.workspace is None or self.exported:
+            return self
+        if not verify and self._stamp is not None and self._stamp == self._metadata():
+            return self
+        return RoleLibrary(self.workspace, self.declared_pins)
+
+    def _metadata(self) -> tuple | None:
+        if not self.workspace or self.reason or self.unavailable:
+            return None
+        files = [self.workspace, self.workspace / "modules"]
+        if not self.declared_pins:
+            files.append(self.workspace / "ocean.install.json")
+        for module_id in {role["module_id"] for role in self.roles}:
+            module = self.workspace / "modules" / module_id
+            git = module / ".git"
+            files.extend([module, module / MODULE_MANIFEST, git, git / "config", git / "HEAD"])
+            # HEAD may follow a branch instead of a detached pin.
+            try:
+                _plain(git / "HEAD", directory=False)
+                with (git / "HEAD").open("rb") as stream:
+                    head = stream.read(1024).strip()
+                if head.startswith(b"ref: "):
+                    parts = _literal_parts(head[5:].decode("ascii"))
+                    if parts[:2] != ["refs", "heads"]:
+                        return None
+                    files.append(git.joinpath(*parts))
+            except (OSError, ValueError):
+                return None
+        try:
+            return tuple((s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                         for s in (path.lstat() for path in files))
+        except OSError:
+            return None
+
+    def source_reason(self, snapshot: dict, *, verify: bool = False) -> str | None:
+        """A copied draft can have no origin envelope but still has its verified source."""
+        origin = _object_mapping(snapshot.get("module_role_origin"))
+        proof = _object_mapping(snapshot.get("verified_module_role_source"))
+        if not origin and not proof:
+            return None
+        repository = proof.get("repository")
+        if not isinstance(repository, str) or not proof.get("source_revision"):
+            return "agent_role_source_unavailable"
+        module_id = origin.get("module_id", repository.rsplit("/", 1)[-1])
+        if not isinstance(module_id, str) or not MODULE_ID.fullmatch(module_id) or not _same_repository(repository, module_id):
+            return "agent_role_source_unavailable"
+        now = self.current(verify=verify)
+        issue = now.unavailable.get(module_id)
+        if issue == "role_pin_mismatch":
+            return "agent_role_source_changed"
+        if issue and now.workspace:
+            try:
+                (now.workspace / "modules" / module_id).lstat()
+            except FileNotFoundError:
+                return "agent_role_source_removed"
+            except OSError:
+                pass
+        if issue or now.reason:
+            return "agent_role_source_unavailable"
+        matches = [r for r in now.roles if r["module_id"] == module_id and (
+            r["role_id"] == origin.get("role_id") if origin else r.get("prompt") == proof.get("prompt_path")
+        )]
+        if not matches:
+            return "agent_role_source_removed"
+        if not any(r.get("draft_available") for r in matches):
+            return "agent_role_source_unavailable"
+        for role in matches:
+            if (role.get("repository") == repository and role["source_revision"] == proof["source_revision"]
+                    and role.get("prompt") == proof.get("prompt_path") and role["draft_available"]
+                    and hashlib.sha256(role["prompt_text"].encode()).hexdigest() == proof.get("prompt_sha256")):
+                return None
+        return "agent_role_source_changed"
 
     def resolve(self, draft: dict) -> dict:
+        return self.current(verify=True)._resolve(draft)
+
+    def _resolve(self, draft: dict) -> dict:
         if self.reason:
             raise HTTPException(503, self.reason)
         origin = _object_mapping(draft.get("module_role_origin"))
@@ -353,11 +462,12 @@ def build_role_router(library: RoleLibrary) -> APIRouter:
     @router.get("/api/agenten/library")
     def get_library(request: Request) -> dict:
         require_device(request)
-        if library.reason:
-            raise HTTPException(503, library.reason)
+        current = library.current(verify=True)
+        if current.reason:
+            raise HTTPException(503, current.reason)
         return {
-            "schema": LIBRARY_SCHEMA, "templates": library.roles, "prompt_agents": [], "chains": [],
-            "state": "available", "unavailable_modules": library.unavailable, "draft_only": True,
+            "schema": LIBRARY_SCHEMA, "templates": current.roles, "prompt_agents": [], "chains": [],
+            "state": "available", "unavailable_modules": current.unavailable, "draft_only": True,
             "role_socket_catalog": {"provider_sockets": {}},
         }
 
