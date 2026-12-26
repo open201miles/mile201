@@ -174,20 +174,29 @@ class AgentRuns:
         request_id = payload.get("start_request_id")
         if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
             raise HTTPException(422, "invalid_start_request_id")
-        return self._start(device, blueprint_id, request_id, expected=(expected, payload.get("configuration_version")))
+        # Legacy API clients request the next item without a preview. A preview is all or nothing.
+        preview = None
+        if "expected_task_id" in payload or "expected_task_version" in payload:
+            preview = payload.get("expected_task_id"), payload.get("expected_task_version")
+            if not all(type(value) is int and 1 <= value <= MAX_ID for value in preview):
+                raise HTTPException(422, "invalid_expected_task")
+        return self._start(device, blueprint_id, request_id, expected=(expected, payload.get("configuration_version")),
+                           preview=preview)
 
     def start_task(self, device: str, blueprint_id: int, request_id: str, task_id: int) -> dict:
         """Start the agent on the open task of one appointment."""
         return self._start(device, blueprint_id, request_id, task_id=task_id)
 
     def _start(self, device: str, blueprint_id: int, request_id: str, *, expected: tuple | None = None,
-               task_id: int | None = None) -> dict:
+               task_id: int | None = None, preview: tuple[int, int] | None = None) -> dict:
         active = self.chat.active  # The run keeps this model even if the host's choice changes meanwhile.
         with self.store.transaction(write=True) as conn:
             blueprint = self.store.find(conn, device, blueprint_id=blueprint_id)
             prior = conn.execute("SELECT * FROM device_agent_runs WHERE blueprint_id=? AND start_request_id=?",
                                  (blueprint_id, request_id)).fetchone()
             if prior:
+                if preview and prior["task_id"] != preview[0]:
+                    raise HTTPException(409, "agent_next_task_changed")
                 return self._response(prior)
             if self._closing.is_set() or not self.holds_workspace:
                 raise HTTPException(409, WORKSPACE_BUSY)
@@ -212,6 +221,9 @@ class AgentRuns:
                 scheduled_id = f"{task['occurrence']}:{attempts}" if attempts else task["occurrence"]
                 if scheduled_id != request_id or (attempts and task_id not in self.due(conn)):
                     task = None  # Stopped or changed since the schedule looked.
+            # Compare inside the same write transaction as the claim. Do not select by a client-supplied ID.
+            if preview and (task is None or preview != (task["id"], task["version"])):
+                raise HTTPException(409, "agent_next_task_changed")
             if task is None:
                 raise HTTPException(409, NO_TASK.format(names=f"system-blueprint-{blueprint_id}“ oder „{agent['name']}"))
             if task_id is not None and (not self.scheduler or not self.scheduler.active_trigger(task["trigger_id"], blueprint_id)):
