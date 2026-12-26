@@ -59,6 +59,8 @@ def test_module_manifest_declares_the_public_runtime_package() -> None:
     }
     assert manifest["entrypoints"] == {"cli": manifest["id"], "service": f"{manifest['id']} serve"}
     assert project["scripts"][manifest["entrypoints"]["cli"]] == "mile201.cli:main"
+    assert manifest["languages"] == manifest["docs"]["languages"] == ["en", "de"]
+    assert (manifest["docs"]["readme"], manifest["docs"]["doc_de"]) == ("README.md", "README_de.md")
     for key in ("entry", "readme", "doc_de", "skill_entry"):
         assert (ROOT / manifest["docs"][key]).is_file()
 
