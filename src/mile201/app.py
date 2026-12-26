@@ -619,7 +619,7 @@ def create_app(
     if registry.profile == "marker":
         source_root = installed if workspace is None or installed == Path(workspace).expanduser().resolve() else None
         sources = installed_module_sources(source_root, {spec.module_id: spec.repo_url for spec in registry.specs})
-        registry.bind_installation(sources, dist_path, dist)
+        registry.bind_installation(sources, dist_path, dist, workspace=source_root)
     registry.reuse_verified_gui(dist_path, dist)
     registry.sync_to_db(store)
 
