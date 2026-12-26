@@ -12,12 +12,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-SCHEMA_VERSION = 10
+from mile201.task_identity import AgentDirectory, migrate_assignments
+
+SCHEMA_VERSION = 11
 _MIGRATIONS = {
     1: "initial_core_schema", 2: "isolated_gui_chat_turns", 3: "local_device_auth",
     4: "device_role_blueprints", 5: "device_agent_profiles", 6: "device_agent_runs",
     7: "device_agent_appointments", 8: "agent_auto_work", 9: "device_agent_permissions",
-    10: "appointment_role_versions",
+    10: "appointment_role_versions", 11: "stable_task_assignments",
 }
 _PENDING_TASK_CONTEXT = "device_agent_permissions_pending_task_context"
 _PROFILE_COLUMNS = {"blueprint_id", "profile_version", "blueprint_version", "backend", "model", "configured_at"}
@@ -245,6 +247,7 @@ def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
         "status": row["status"],
         "priority": row["priority"],
         "assignee": row["assignee"],
+        "assignee_kind": row["assignee_kind"],
         "tags": _loads_json(row["tags_json"], []),
         "metadata": _loads_json(row["metadata_json"], {}),
         "version": int(row["version"]),
@@ -360,6 +363,15 @@ class Mile201DB:
             return {row["name"]: (row["type"], row["notnull"], row["dflt_value"], row["hidden"])
                     for row in conn.execute(f"PRAGMA table_xinfo({table})")}
 
+        address = columns("tasks").get("assignee_kind")
+        if version >= 11 and address is None:
+            raise inconsistent
+        if address is not None:
+            if address != ("TEXT", 1, "'text'", 0):
+                raise inconsistent
+            if version < 11 and (version >= 5 or conn.execute("SELECT 1 FROM tasks LIMIT 1").fetchone()):
+                # The pre-profile host can retain empty tables. Never trust unrecorded assignments.
+                raise inconsistent
         profiles = columns("device_agent_profiles")
         appointments = columns("device_agent_appointments")
         role_column = appointments.pop("blueprint_version", None)
@@ -372,12 +384,12 @@ class Mile201DB:
             and profiles["memory_mode"] == ("TEXT", 1, "'none'", 0)
             and profiles["allow_task_context"] == appointments["include_tasks"] == ("INTEGER", 0, None, 0)
         )
-        if version >= 9 or 9 in history or 10 in history:
+        if version >= 9 or any(v >= 9 for v in history):
             expected = {v: name for v, name in _MIGRATIONS.items() if v <= version}
-            if (version not in (9, 10) or history != expected or not complete
-                    or (version == 10) != (role_column is not None)):
+            if (version not in (9, 10, 11) or history != expected or not complete
+                    or (version >= 10) != (role_column is not None)):
                 raise inconsistent
-            if version == 10 and conn.execute(
+            if version >= 10 and conn.execute(
                 """SELECT 1 FROM device_agent_appointments a WHERE a.blueprint_version IS NOT NULL AND
                    (a.blueprint_version < 1 OR NOT EXISTS (SELECT 1 FROM device_blueprint_revisions r
                     WHERE r.blueprint_id=a.blueprint_id AND r.version=a.blueprint_version)) LIMIT 1"""
@@ -478,6 +490,8 @@ class Mile201DB:
                                     ON b.id=p.blueprint_id JOIN device_blueprint_revisions r
                                     ON r.blueprint_id=p.blueprint_id AND r.version=p.blueprint_version
                                     WHERE p.blueprint_version=1 AND b.deleted=0)""")
+            if "assignee_kind" not in {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}:
+                migrate_assignments(conn, _utc_now())
             migrations = _MIGRATIONS.copy()
             if state == "legacy" and conn.execute("SELECT 1 FROM device_agent_profiles LIMIT 1").fetchone():
                 conn.execute("UPDATE device_agent_profiles SET memory_mode='private'")
@@ -586,6 +600,15 @@ class Mile201DB:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
         return _row_to_task(row) if row is not None else None
 
+    @staticmethod
+    def _bind_assignee(conn, value: str, kind: str | None) -> tuple[str, str]:
+        if kind == "text" or (not value and kind is None):
+            return value, "text"
+        try:
+            return AgentDirectory(conn).bind(value, kind)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+
     def create_task(
         self,
         *,
@@ -594,6 +617,7 @@ class Mile201DB:
         status: str = "open",
         priority: str = "normal",
         assignee: str = "",
+        assignee_kind: str | None = None,
         tags: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -606,19 +630,22 @@ class Mile201DB:
             raise ValidationError(f"Unsupported task priority: {priority}")
         now = _utc_now()
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            bound, kind = self._bind_assignee(conn, assignee.strip(), assignee_kind)
             cur = conn.execute(
                 """
                 INSERT INTO tasks (
-                    title, description, status, priority, assignee,
+                    title, description, status, priority, assignee, assignee_kind,
                     tags_json, metadata_json, version, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     clean_title,
                     description,
                     status,
                     priority,
-                    assignee.strip(),
+                    bound,
+                    kind,
                     json.dumps(list(tags or []), ensure_ascii=False),
                     json.dumps(dict(metadata or {}), ensure_ascii=False),
                     now,
@@ -638,6 +665,7 @@ class Mile201DB:
         status: str | None = None,
         priority: str | None = None,
         assignee: str | None = None,
+        assignee_kind: str | None = None,
         tags: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
         expected_version: int | None = None,
@@ -647,6 +675,8 @@ class Mile201DB:
         with (self._lock if _connection is None else nullcontext()), (
             self._connect() if _connection is None else nullcontext(_connection)
         ) as conn:
+            if _connection is None:
+                conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
             if row is None:
                 return None
@@ -665,14 +695,18 @@ class Mile201DB:
             if next_priority not in VALID_TASK_PRIORITIES:
                 raise ValidationError(f"Unsupported task priority: {next_priority}")
             next_desc = row["description"] if description is None else description
-            next_assignee = row["assignee"] if assignee is None else assignee.strip()
+            if assignee_kind is not None and assignee is None:
+                raise ValidationError("agent_assignment_target_required")
+            next_assignee, next_kind = row["assignee"], row["assignee_kind"]
+            if assignee is not None and (assignee_kind is not None or assignee.strip() != next_assignee):
+                next_assignee, next_kind = self._bind_assignee(conn, assignee.strip(), assignee_kind)
             next_tags = row["tags_json"] if tags is None else json.dumps(list(tags), ensure_ascii=False)
             next_meta = row["metadata_json"] if metadata is None else json.dumps(dict(metadata), ensure_ascii=False)
             now = _utc_now()
             conn.execute(
                 """
                 UPDATE tasks
-                SET title = ?, description = ?, status = ?, priority = ?, assignee = ?,
+                SET title = ?, description = ?, status = ?, priority = ?, assignee = ?, assignee_kind = ?,
                     tags_json = ?, metadata_json = ?, version = ?, updated_at = ?
                 WHERE id = ?
                 """,
@@ -682,6 +716,7 @@ class Mile201DB:
                     next_status,
                     next_priority,
                     next_assignee,
+                    next_kind,
                     next_tags,
                     next_meta,
                     current_version + 1,

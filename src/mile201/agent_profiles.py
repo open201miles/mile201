@@ -125,11 +125,12 @@ def build_agent_profile_router(store: BlueprintStore, chat: ChatProvider) -> API
     def listing(device: DeviceID) -> dict:
         with store.transaction() as conn:
             agents = store.agents(conn, device)
+            slot = store.runner.slot_status(conn) if store.runner else "unavailable"
         reason = chat.active.unavailable if store.runner else RUNTIME_UNAVAILABLE
         return {"schema": AGENTS_SCHEMA, "agents": agents, "configuration_version": _configuration_version(device, agents),
                 "runtime_verified": reason is None, "runtime_reason_code": reason,
                 "memory_modes": store.runner.memory.modes, "memory_unavailable_reason": store.runner.memory.context_reason,
-                "task_context_supported": True}
+                "task_context_supported": True, "run_slot": slot}
 
     @router.post("/api/agent-studio/blueprints/{blueprint_id}/materialize")
     async def materialize(blueprint_id: PathID, request: Request, device: DeviceID) -> dict:

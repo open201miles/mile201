@@ -330,8 +330,17 @@ schedules if you switched roles before the upgrade. Back up both databases befor
 
 **Agent runs:** An agent works on one task at a time with the local chat model, without any tools.
 `Lokal starten` (`POST /api/agent-studio/blueprints/{id}/start`) takes the oldest open task of the
-highest priority whose assignee is the agent's ID (`system-blueprint-<id>`) or the name or title of its
-role (case and surrounding spaces ignored). A name that two agents of the device share names neither.
+highest priority bound to the agent's permanent ID (`system-blueprint-<id>`).
+With schema 11, set `assignee_kind` to `agent` with that ID, or `text` for a person, team or label.
+Text stays text even if an agent later takes that name. For old clients and unfinished legacy tasks the
+host resolves a name or title once across all devices, ignoring case and surrounding whitespace.
+Conflicting labels stay `ambiguous` until someone explicitly selects an ID. A change to the stored
+assignee during migration increments the task version. A rename never moves an assigned task.
+
+The owner sees the current host choice (`next_execution`) and the model actually receiving the current
+request (`active_execution`) separately at `GET /api/system/core-agents`. The shared logical `run_slot`
+can be free after a stop while the host still awaits a discarded reply (`pending_replies`). A stop
+cannot guarantee that a model server has stopped computing. A late reply cannot complete a stopped run.
 The model answers once with the saved role prompt. The task moves to `review`.
 If the prompt included notes or the scheduled task list, the answer stays in the owner's run receipt.
 Otherwise the host appends it below the agent name and time on the task. A person accepts
