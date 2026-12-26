@@ -500,3 +500,14 @@ def test_ambiguous_historical_list_keeps_the_original_and_never_reaches_the_mode
         blocked = _ended(client, task["id"])
         assert calls == [] and blocked["status"] == "blocked" and blocked["description"] == original
         assert blocked["metadata"]["agent_run"]["error_code"] == "agent_run_legacy_task_list_ambiguous"
+
+def test_a_schedule_whose_role_disappeared_produces_no_new_task(workspace):
+    from test_roles import MODULE
+
+    with _host(workspace) as (client, owner, calls, _):
+        agent = _agent(client, owner)
+        _schedule(client, owner, agent)
+        (workspace / "modules" / MODULE).rename(workspace / "removed")
+        _round(client, seconds=901)
+        assert _tasks(client) == [] and not calls
+        assert _last(client)["reason_code"] == "agent_role_source_removed"

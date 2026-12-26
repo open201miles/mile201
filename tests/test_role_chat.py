@@ -81,8 +81,16 @@ def test_role_chat_keeps_version_device_and_general_chat_apart(tmp_path):
             assert client.get(past, headers=bob, params={"agent_id": blueprint_id}).json()["sessions"] == []
             assert "role version." not in calls[-1][2]["messages"][0]["content"]
 
-        # The saved version still answers after its module source is gone.
-        with local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as restarted:
+        # A missing receipt is not a new grant. History survives and the same verified pin can resume.
+        previous = len(calls)
+        with local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as unbound:
+            denied = _turn(unbound, alice, chat_id, "No verified source")
+            assert denied.status_code == 409 and denied.json()["detail"] == "agent_role_source_unavailable"
+            assert len(calls) == previous
+            turns = unbound.get(HISTORY, headers=alice, params={"chat_id": chat_id}).json()["turns"]
+            assert [turn["prompt"] for turn in turns] == ["Role dialogue"]
+        with local_client(create_app(workspace=tmp_path, gui_chat_config=config,
+                                     role_module_pins=(f"{MODULE}={commit}",))) as restarted:
             assert _turn(restarted, alice, chat_id, "After restart").status_code == 200
             assert "First role version." in calls[-1][2]["messages"][0]["content"]
             assert [message["content"] for message in calls[-1][2]["messages"][1:]] == [

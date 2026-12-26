@@ -270,6 +270,10 @@ class Routines:
                                    JOIN device_credentials d ON d.id=b.device_id
                                    WHERE b.id=? AND b.deleted=0 AND d.revoked_at IS NULL""", (blueprint_id,)).fetchone():
                 return {"failed": "agent_missing"}
+            profile = self.runs.store.active_profile(conn, blueprint_id)
+            revision = self.runs.store.revision(conn, blueprint_id, profile["blueprint_version"])
+            if reason := self.runs.store.source_reason(revision["snapshot"], verify=True):
+                return {"skipped": reason}
             planned = self.runs.planned(conn)
             if conn.execute(f"""SELECT 1 FROM device_agent_appointments a JOIN tasks t ON t.id=a.task_id WHERE a.trigger_id=?
                                AND (EXISTS (SELECT 1 FROM device_agent_runs r WHERE r.task_id=t.id AND r.state='running')

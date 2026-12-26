@@ -287,6 +287,15 @@ mile201 export-roles --workspace /pfad/zum/workspace --output rollen.json
 mile201 serve --role-library rollen.json --role-library-sha256 SHA256
 ```
 
+Mit einer Modulrolle übernimmst du auch ihre geprüfte Herkunft. Das gilt ebenso
+für Kopien. Vor dem Modellaufruf oder einem neuen Terminauftrag prüft der Host
+die Version und die ursprüngliche Rollenanweisung. Fehlt die Quelle, hat sie
+sich geändert oder lässt sie sich gerade nicht prüfen, pausiert die Rolle.
+Vorlage und Gesprächsverlauf bleiben lesbar. Stelle dieselbe geprüfte Version
+wieder her oder wähle nach der Prüfung eine neue Vorlage. Im Paket ohne Git
+liefert der geprüfte Export die Rollen. Selbst geschriebene Rollen bleiben
+unabhängig.
+
 **Als Entwurf verwenden** öffnet eine Rolle im Editor. Du kannst auch ohne Modul eine eigene
 Rolle schreiben. Beim Speichern entsteht eine private,
 versionierte Vorlage für das angemeldete Gerät. Frühere Versionen lassen sich vergleichen

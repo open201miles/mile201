@@ -335,6 +335,8 @@ def build_gui_chat_router(
         if role is None:
             return None
         snapshot = role["snapshot"]
+        if reason := blueprints.source_reason(snapshot, verify=True):
+            return reason
         execution = snapshot["contractus"].get("execution", {})
         return model_reason(execution, snapshot["persona_prompt"], active.config, active.module)
 
@@ -425,7 +427,7 @@ def build_gui_chat_router(
             raise HTTPException(422, "gui_chat_invalid_readiness_parameters")
         role = await run_in_threadpool(resolve_role, request, _chat_slot(chat_id, agent_id))
         active = chat_provider.active
-        reason = active.unavailable or role_model_reason(role, active)
+        reason = active.unavailable or await run_in_threadpool(role_model_reason, role, active)
         if reason is None:
             await run_in_threadpool(read_history, device_session_id(request, chat_id), binding_for(active.config))
             if not await active.provider.probe():
@@ -449,7 +451,7 @@ def build_gui_chat_router(
         active = chat_provider.active
         if active.unavailable:
             raise HTTPException(503, active.unavailable)
-        if reason := role_model_reason(role, active):
+        if reason := await run_in_threadpool(role_model_reason, role, active):
             raise HTTPException(409, reason)
 
         stored_id = device_session_id(request, body.chat_id)

@@ -524,3 +524,66 @@ def test_a_role_titled_like_another_agents_id_does_not_take_its_tasks(workspace)
         _task(client, owner, "Mine", f"system-blueprint-{victim}")
         assert _start(client, other, thief).json()["detail"].startswith("agent_run_no_task_assigned")
         assert _start(client, owner, victim, "v" * 32).status_code == 200
+
+def test_running_host_rechecks_role_source_without_erasing_the_agent(workspace):
+    with model_server() as (config, calls, _), local_client(_app(workspace, config)) as client:
+        owner = device_headers(client)
+        client.headers.update(owner)
+        agent = _agent(client, owner)
+        before, = client.get(AGENTS).json()["agents"]
+        assert before["enabled"]
+        task = _task(client, owner, "Keep this task", before["id"])
+        repo = workspace / "modules" / MODULE
+        moved = workspace / "removed"
+        repo.rename(moved)
+        unavailable, = client.get(AGENTS).json()["agents"]
+        assert not unavailable["enabled"]
+        assert unavailable["runtime_reason_code"] == "agent_role_source_removed"
+        assert _start(client, owner, agent).status_code == 409
+        assert _task_now(client, task)["status"] == "open" and not calls
+        assert not client.get("/api/agenten/library").json().get("templates")
+        moved.rename(repo)
+        assert client.get(AGENTS).json()["agents"][0]["enabled"]
+        assert _finished(client, owner, agent, _start(client, owner, agent))["execution"]["terminal"]
+        assert len(calls) == 1 and _task_now(client, task)["status"] == "review"
+
+def test_changed_role_pin_stops_chats_workers_and_preserves_a_handwritten_role(workspace):
+    from test_gui_chat import CHAT, READY
+
+    with model_server() as (config, calls, _), local_client(_app(workspace, config)) as client:
+        owner = device_headers(client)
+        client.headers.update(owner)
+        agent = _agent(client, owner)
+        own = _payload(name="personal", title="Personal", persona_role="task_worker", module_role_origin=None)
+        personal = client.post(BLUEPRINTS, json=own).json()["id"]
+        assert _setup(client, owner, personal).status_code == 200
+        repo = workspace / "modules" / MODULE
+        _git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+             "commit", "--allow-empty", "-qm", "A different source revision")
+        agents = {row["blueprint_id"]: row for row in client.get(AGENTS).json()["agents"]}
+        assert agents[personal]["enabled"] and not agents[agent]["enabled"]
+        assert agents[agent]["runtime_reason_code"] == "agent_role_source_changed"
+        chat_id = f"slot:module-role-{agent}-v1:" + "e" * 32
+        assert "agent_role_source_changed" in client.get(READY, params={"chat_id": chat_id}).text
+        rejected = client.post(CHAT, json={"chat_id": chat_id, "prompt": "Do not send"})
+        assert rejected.status_code == 409 and rejected.json()["detail"] == "agent_role_source_changed"
+        assert not calls
+        assert client.get(f"{BLUEPRINTS}/{agent}").json()["version"] == 1
+
+
+def test_removing_role_after_claim_prevents_inference(workspace, monkeypatch):
+    launch = AgentRuns._launch
+
+    def remove_source(self, *args):
+        (workspace / "modules" / MODULE).rename(workspace / "removed")
+        return launch(self, *args)
+
+    monkeypatch.setattr(AgentRuns, "_launch", remove_source)
+    with model_server() as (config, calls, _), local_client(_app(workspace, config)) as client:
+        owner = device_headers(client)
+        client.headers.update(owner)
+        agent = _agent(client, owner)
+        task = _task(client, owner, "Waiting", f"system-blueprint-{agent}")
+        run = _finished(client, owner, agent, _start(client, owner, agent))["execution"]
+        assert run["state"] == "blocked" and run["error_code"] == "agent_role_source_removed"
+        assert not calls and _task_now(client, task)["status"] == "blocked"
