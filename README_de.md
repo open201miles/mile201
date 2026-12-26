@@ -266,6 +266,29 @@ Gerät zeigen, wie viele Kontakte, Abos und Steuerbelege die Kopie enthält. Leg
 Geräts (`GET /api/device-auth/me`). `GET /api/personal/counts` liefert dann drei Anzahlen und keine Inhalte.
 Andere Geräte erhalten `404`. Die Kopie muss ruhen: Bei Journal, WAL-Datei oder Sperre lautet die Antwort `503`.
 
+**Kontakte und Abos** brauchen eine eigene Freigabe. Setze `MILE201_PERSONAL_DEVICE_ID` auf
+die ID eines gekoppelten Geräts und starte den Host neu. Die Freigabe für Anzahlen allein erlaubt
+keinen Zugriff auf die Einträge. Entferne die Einstellung und starte den Host neu, um den Zugriff
+zu entziehen. Nur das ausgewählte Gerät sieht die beiden GET-Routen in `/api/gui/capabilities`.
+Sie lesen dieselbe ruhende Kopie und lassen sie unverändert.
+
+- `/api/personal/contacts` liefert `id`, `name`, `organization`, `email` und `phone` (Mobilnummer zuerst).
+  Wie die ursprüngliche Kontaktliste zeigt die Ansicht nur Kontakte mit `is_active = 1`.
+  Daher kann die Anzahl kleiner sein als die Zahl aller kopierten Kontakte.
+- `/api/personal/subscriptions` liefert `id`, `name`, `provider`, `amount` (erfasster Monatsbetrag),
+  `currency` (in dieser Quelle null), `interval` (Zahlungsintervall) und `status`.
+  Alle Einträge bleiben sichtbar. Deaktivierte Einträge haben den Status `inactive`.
+  Bei aktiven Zeilen gibt das Bestätigungsfeld `confirmed` oder `unconfirmed` vor.
+  Unbekannter Status und fehlende Werte ergeben null. Ein unbestätigter Eintrag kann ein
+  Einzelkauf sein. Der Host leitet daraus keine Verträge oder Summen ab.
+
+Beide Routen akzeptieren `limit` (1–100, Vorgabe 50) und `offset` (0–9999999999, Vorgabe 0).
+Die Antwort enthält `items` nach aufsteigender ganzzahliger ID, `total`, `limit`, `offset` und
+`next_offset` (null auf der letzten Seite). Leere Seiten liefern 200, ungültige Parameter 400,
+fehlende oder widerrufene Anmeldung 401, andere Geräte oder fehlende Freigabe 404 und eine
+fehlende oder ungeeignete Kopie 503. Verwirf Einträge bei Sitzungswechsel oder Fehlern.
+Steuerinhalte und Belegzuordnung bleiben außerhalb dieser Freigabe.
+
 ## Rollen, Rollenchat und Agentenprofile
 
 Der Reiter **Rollen** (`/agenten/blueprints?tab=roles`) zeigt die Rollen, die installierte

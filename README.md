@@ -273,6 +273,27 @@ how many contacts, subscriptions and tax documents the copy holds. Place the SQL
 that device (`GET /api/device-auth/me`). `GET /api/personal/counts` then returns three numbers and no contents.
 Other devices get `404`. The copy must be at rest: with a journal, a WAL file or a lock on it, the answer is `503`.
 
+**Contact and subscription pages** use a separate grant. Set `MILE201_PERSONAL_DEVICE_ID`
+to one paired device ID and restart the host. A counts grant alone does not grant access to rows.
+Removing the setting and restarting withdraws the grant. Only that device sees the two GET routes
+in `/api/gui/capabilities`. They read the same static copy without changing it.
+
+- `/api/personal/contacts` returns `id`, `name`, `organization`, `email` and `phone` (mobile first).
+  As in the source contact list, only `is_active = 1` is visible. Its total may be smaller than the
+  count of all copied contacts.
+- `/api/personal/subscriptions` returns `id`, `name`, `provider`, `amount` (recorded monthly amount),
+  `currency` (null in this source), `interval` (billing interval) and `status`.
+  All rows are included. Inactive records are `inactive`. Active rows are `confirmed` or
+  `unconfirmed` according to the source flag. Unknown status and unavailable fields are null.
+  An unconfirmed entry may be a single purchase. The host infers no contracts or totals.
+
+Both routes accept `limit` (1–100, default 50) and `offset` (0–9999999999, default 0).
+The response contains `items` ordered by ascending integer ID, `total`, `limit`, `offset` and
+`next_offset` (null on the last page). Empty pages return 200. Invalid parameters return 400,
+missing or revoked authentication 401, a different device or no grant 404, and an unavailable
+or incompatible copy 503. Discard rows when the session changes or a request fails.
+Tax document contents and receipt matching are outside this grant.
+
 ## Roles, role chat and agent profiles
 
 The **Rollen** tab (`/agenten/blueprints?tab=roles`) lists the roles that installed
