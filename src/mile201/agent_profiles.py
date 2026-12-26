@@ -51,6 +51,8 @@ def build_agent_profile_router(store: BlueprintStore, chat: ChatProvider) -> API
             if conn.execute("SELECT 1 FROM device_agent_runs WHERE blueprint_id=? AND state='running'",
                             (blueprint_id,)).fetchone():
                 raise HTTPException(409, "agent_run_active")
+        if row is not None and not same:
+            store.runner.scheduler.require_paused(blueprint_id)
         return mode, allow
 
     def response(conn, device: str, blueprint_id: int) -> dict:
@@ -109,7 +111,10 @@ def build_agent_profile_router(store: BlueprintStore, chat: ChatProvider) -> API
                    VALUES (?, 1, ?, ?, ?, ?, COALESCE(?, 0), ?, ?)
                    ON CONFLICT(blueprint_id) DO UPDATE SET profile_version=profile_version+1,
                    blueprint_version=excluded.blueprint_version, backend=excluded.backend, model=excluded.model,
-                   configured_at=excluded.configured_at, auto_work=COALESCE(?, device_agent_profiles.auto_work),
+                   configured_at=excluded.configured_at,
+                   auto_work=CASE WHEN device_agent_profiles.blueprint_version=excluded.blueprint_version
+                                       AND ? IS NULL THEN device_agent_profiles.auto_work
+                                  ELSE excluded.auto_work END,
                    memory_mode=excluded.memory_mode, allow_task_context=excluded.allow_task_context""",
                 (blueprint_id, expected, config.backend, config.model, _utc_now(), auto_work, mode, allow, auto_work),
             )
