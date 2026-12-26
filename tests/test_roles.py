@@ -1,13 +1,23 @@
 import hashlib
+import io
 import json
 import subprocess
 
+import pytest
 import uvicorn
 from test_app import device_headers, local_client
 
 from mile201.app import create_app
 from mile201.cli import main
-from mile201.roles import INSTALL_SCHEMA, MODULE_SCHEMA, REPORT_SCHEMA, ROLE_FILE_SCHEMA, RoleLibrary
+from mile201.roles import (
+    INSTALL_SCHEMA,
+    MODULE_SCHEMA,
+    REPORT_SCHEMA,
+    ROLE_FILE_SCHEMA,
+    RoleLibrary,
+    RoleUnavailable,
+    _PinnedGit,
+)
 from mile201.roles import MODULE_MANIFEST as MANIFEST
 
 LIBRARY = "/api/agenten/library"
@@ -38,6 +48,71 @@ def _module(workspace, *, reference="prompts/review.md", visibility="public"):
     _git(repo, "add", ".")
     _git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture")
     return repo, _git(repo, "rev-parse", "HEAD")
+
+
+def test_one_bounded_reader_per_source_check(tmp_path, monkeypatch):
+    repo, commit = _module(tmp_path)
+    processes = []
+    real = subprocess.Popen
+
+    def observe(*args, **kwargs):
+        child = real(*args, **kwargs)
+        processes.append(child)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", observe)
+    library = RoleLibrary(tmp_path, (f"{MODULE}={commit}",))
+    assert library.roles[0]["prompt_text"] == PROMPT
+    assert len(processes) <= 3  # origin, HEAD and one object reader
+    assert all(process.poll() == 0 for process in processes)
+    processes.clear()
+    fresh = library.current(verify=True)
+    assert fresh.roles == library.roles and 0 < len(processes) <= 3
+    assert all(process.poll() == 0 for process in processes)
+    # The next verification must still see a changed binding.
+    _git(repo, "remote", "set-url", "origin", "https://github.com/example/mismatched")
+    assert library.current(verify=True).unavailable == {MODULE: "role_origin_mismatch"}
+
+
+def test_oversized_prompt_does_not_consume_or_hide_the_following_role(tmp_path):
+    repo, _ = _module(tmp_path)
+    doc = json.loads((repo / MANIFEST).read_text(encoding="utf-8"))
+    roles = doc["roles"]
+    roles.insert(0, {**roles[0], "id": "large", "prompt": "prompts/large.md"})
+    (repo / MANIFEST).write_text(json.dumps(doc), encoding="utf-8")
+    (repo / "prompts/large.md").write_bytes(b"a" * (512 * 1024))
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Two roles")
+    commit = _git(repo, "rev-parse", "HEAD")
+    result = RoleLibrary(tmp_path, (f"{MODULE}={commit}",))
+    by_id = {entry["role_id"]: entry for entry in result.roles}
+    assert not by_id["large"]["draft_available"]
+    assert by_id["reviewer"]["prompt_text"] == PROMPT
+
+
+@pytest.mark.parametrize("line", [
+    b"missing\n",
+    b"{oid} commit 5\nhello\n",
+    b"{oid} blob -1\n",
+    b"{oid} blob 5\nhell",
+    b"{oid} blob 5\nhello!",
+    b"{oid} blob 5\nwrong\n",
+    b"{oid} blob 5" + b"0" * 140,
+])
+def test_role_object_requires_identity_type_size_complete_bytes_and_separator(line):
+    oid = "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0"  # Git blob for 'hello'
+    with pytest.raises(RoleUnavailable, match="role_git_object_invalid"):
+        _PinnedGit._checked_object(io.BytesIO(line.replace(b"{oid}", oid.encode())), oid, "blob", 5)
+
+
+def test_batch_preserves_line_breaks_and_rejects_excess_before_reading_contents():
+    oid = "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0"
+    header = f"{oid} blob 5\n".encode()
+    stream = io.BytesIO((header + b"hello\n") * 2)
+    assert _PinnedGit._checked_object(stream, oid, "blob", 5) == b"hello"
+    with pytest.raises(RoleUnavailable, match="role_git_object_too_large"):
+        _PinnedGit._checked_object(stream, oid, "blob", 4)
+    assert stream.read() == b"hello\n"
 
 
 def _draft(**changes):

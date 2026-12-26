@@ -15,7 +15,8 @@ from starlette.concurrency import run_in_threadpool
 
 from mile201.db import Mile201DB, _utc_now
 from mile201.device_auth import request_device_id
-from mile201.roles import MAX_PROMPT_BYTES, ORIGIN_SCHEMA, RoleLibrary
+from mile201.role_composition import bind, preview_choices, proof, source_reason
+from mile201.roles import MAX_PROMPT_BYTES, RoleLibrary
 
 REVISION_SCHEMA = "bach.blueprint-revisions.v1"
 NAME = re.compile(r"[a-z0-9._-]{1,80}")
@@ -126,19 +127,8 @@ def _role_source(library: RoleLibrary, payload: dict) -> dict:
     if payload.get("module_role_origin") is None:  # The user wrote this role. It may do no more than a module role.
         return {"module_role_origin": None, "verified_module_role_source": None}
     role = library.resolve(payload)
-    source = {
-        "source_revision": role["source_revision"], "repository": role["repository"],
-        "prompt_path": role["prompt"], "prompt_sha256": _sha256(role["prompt_text"]),
-    }
-    if "skill_id" in role:
-        source.update({key: role[key] for key in ("skill_id", "component_id", "skill_sha256", "role_id")})
     # The shipped editor checks this envelope including its literal null revision.
-    origin = {
-        "schema": ORIGIN_SCHEMA, "source": role.get("source", "module_manifest_role"),
-        "module_id": role["module_id"], "role_id": role["role_id"],
-        "source_revision": payload["module_role_origin"].get("source_revision"),
-    }
-    return {"module_role_origin": origin, "verified_module_role_source": source}
+    return proof(role, payload["module_role_origin"].get("source_revision"))
 
 
 class BlueprintStore:
@@ -148,11 +138,12 @@ class BlueprintStore:
         self.runner = None  # Set where agents can run. Without it every agent reports that it cannot.
 
     def source_reason(self, snapshot: dict, *, verify: bool = False) -> str | None:
-        if not (snapshot.get("module_role_origin") or snapshot.get("verified_module_role_source")):
+        if not (snapshot.get("module_role_origin") or snapshot.get("verified_module_role_source")
+                or "role_bindings" in snapshot):
             return None
         if not self.library:
             return "agent_role_source_unavailable"
-        return self.library.source_reason(snapshot, verify=verify)
+        return source_reason(self.library, snapshot, verify=verify)
 
     @contextmanager
     def transaction(self, *, write: bool = False):
@@ -209,6 +200,30 @@ class BlueprintStore:
                 "snapshot": snapshot, "snapshot_sha256": row["snapshot_sha256"], "recorded_at": row["recorded_at"],
                 "restored_from_version": row["restored_from_version"]}
 
+    def execution_snapshot(self, conn, device: str, blueprint_id: int, version: int) -> dict:
+        """Recover the exact origin for execution only. The copy keeps its own text and permissions."""
+        snapshot = self.revision(conn, blueprint_id, version)["snapshot"]
+        proof = snapshot.get("verified_module_role_source")
+        if proof is None or snapshot.get("module_role_origin"):
+            return snapshot
+        current = snapshot
+        # Copies reference earlier, immutable, device-owned revisions. A parent can have
+        # been renamed, edited or deleted without changing the saved role of its copy.
+        while not current.get("module_role_origin"):
+            link = current.get("derived_from")
+            if (not isinstance(link, dict) or type(link.get("blueprint_id")) is not int
+                    or not 0 < link["blueprint_id"] < current["id"]
+                    or type(link.get("version")) is not int or not 0 < link["version"] <= MAX_ID):
+                raise HTTPException(409, "agent_role_source_unavailable")
+            parent = link["blueprint_id"]
+            self.find(conn, device, blueprint_id=parent, include_deleted=True)
+            revision = self.revision(conn, parent, link["version"])
+            current = revision["snapshot"]
+            if (revision["snapshot_sha256"] != link.get("sha256")
+                    or current.get("verified_module_role_source") != proof):
+                raise HTTPException(409, "agent_role_source_changed")
+        return {**snapshot, "module_role_origin": current["module_role_origin"]}
+
     def agents(self, conn, device: str) -> list[dict]:
         """Agents this device set up from a role, with what the host can really say about running them."""
         rows = conn.execute(
@@ -232,9 +247,10 @@ class BlueprintStore:
             agents.append({
                 **dict(row), **({"backend": config.backend, "model": config.model} if config else {}),
                 "auto_work": bool(row["auto_work"]), "allow_task_context": row["allow_task_context"] == 1,
-                "id": f"system-blueprint-{row['blueprint_id']}", "name": snapshot["title"],
+                "id": f"system-blueprint-{row['blueprint_id']}", "name": row["display_name"] or snapshot["title"],
                 "description": snapshot["description"], "persona_role": snapshot["persona_role"],
                 "chat_slot_id": chat_slot_id(snapshot), "model_fallbacks": [], "mode": "safe",
+                **({"role_bindings": snapshot["role_bindings"]} if "role_bindings" in snapshot else {}),
                 "status": "running" if running else "ready" if reason is None else "configured",
                 "enabled": reason is None, "running": running if reason is None else None,
                 "living": reason is None and not running or None, "deletable": not running,
@@ -269,6 +285,8 @@ class BlueprintStore:
         if "module_role_origin" in payload and payload["module_role_origin"] != origin:
             raise HTTPException(409, "module_role_origin_invalid")
         source = {"module_role_origin": origin, "verified_module_role_source": verified}
+        if "role_bindings" in snapshot:
+            source.update({key: snapshot[key] for key in ("role_bindings", "verified_role_sources")})
         if "derived_from" in snapshot:
             source["derived_from"] = snapshot["derived_from"]
         return source
@@ -299,7 +317,11 @@ class BlueprintStore:
                 if row["version"] != expected:
                     raise HTTPException(409, "blueprint_version_conflict")
                 blueprint_id = row["id"]
-                current = self.revision(conn, blueprint_id, expected)["snapshot"]
+                revision = self.revision(conn, blueprint_id, expected)
+                current = revision["snapshot"]
+                if ("role_bindings" in payload and payload["role_bindings"] != current.get("role_bindings")
+                        and payload.get("confirm_role_change") != revision["snapshot_sha256"]):
+                    raise HTTPException(409, "agent_role_change_unconfirmed")
                 source = self.source_from_existing(payload, current)
                 if "derived_from" in payload and payload["derived_from"] != source.get("derived_from"):
                     raise HTTPException(409, "invalid_blueprint_lineage")
@@ -312,6 +334,16 @@ class BlueprintStore:
                 if cursor.rowcount != 1:
                     raise HTTPException(409, "blueprint_name_conflict")
                 blueprint_id = cursor.lastrowid
+            if "role_bindings" in payload:
+                if source["verified_module_role_source"] or source["module_role_origin"]:
+                    raise HTTPException(422, "invalid_role_bindings")
+                if "derived_from" in payload and payload["role_bindings"] != source.get("role_bindings"):
+                    raise HTTPException(409, "invalid_blueprint_lineage")
+                verified = bind(self.library, payload["role_bindings"])
+                if (source.get("role_bindings") == payload["role_bindings"]
+                        and source["verified_role_sources"] != verified["verified_role_sources"]):
+                    raise HTTPException(409, "agent_role_source_changed")
+                source.update(verified)
             digest = self.record(conn, blueprint_id, expected + 1, {**definition, **source})
         return {"success": True, "id": blueprint_id, "version": expected + 1, "status": "saved",
                 "snapshot_sha256": digest}
@@ -356,6 +388,10 @@ def build_blueprint_router(store: BlueprintStore) -> APIRouter:
         result = {**snapshot, "content_sha256": revision["snapshot_sha256"], "chat_slot_id": chat_slot_id(snapshot)}
         agent = next((item for item in agents if item["blueprint_id"] == snapshot["id"]), None)
         return {**result, "instance": agent} if agent else result
+
+    @router.post("/route-preview")
+    async def route_preview(request: Request, device: DeviceID) -> dict:
+        return await run_in_threadpool(preview_choices, store.library, await _body(request))
 
     @router.post("/synthesize-prompt")
     async def preview(request: Request, device: DeviceID) -> dict:

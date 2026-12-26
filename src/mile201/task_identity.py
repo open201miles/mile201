@@ -18,7 +18,7 @@ class AgentDirectory:
         self.aliases: dict[str, set[str]] = {}
         self.complete = True
         for row in conn.execute(
-            """SELECT p.blueprint_id, p.blueprint_version, r.snapshot_json, r.snapshot_sha256
+            """SELECT p.blueprint_id, p.blueprint_version, p.display_name, r.snapshot_json, r.snapshot_sha256
                FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
                JOIN device_credentials d ON d.id=b.device_id
                LEFT JOIN device_blueprint_revisions r
@@ -39,8 +39,9 @@ class AgentDirectory:
             except (ValueError, RecursionError):
                 self.complete = False
                 continue
-            for field in ("name", "title"):
-                alias = data[field].strip().casefold()
+            labels = (row["display_name"],) if row["display_name"] else (data["name"], data["title"])
+            for label in labels:
+                alias = label.strip().casefold()
                 if not AGENT_ID.fullmatch(alias):
                     self.aliases.setdefault(alias, set()).add(key)
 

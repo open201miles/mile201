@@ -18,10 +18,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
+from mile201 import role_dispatch
 from mile201.adapters import AdapterRegistry
 from mile201.blueprints import ROLE_SLOT, BlueprintStore
 from mile201.db import Mile201DB
 from mile201.device_auth import LOOPBACK_HOSTS, authenticate_device, device_session_id, request_device_id
+from mile201.role_composition import DYNAMIC_SLOT, compose, dynamic_chat
 
 SLOT = "buddha_chat"  # Default slot in the shared GUI's chat page.
 CHAT_ID_PATTERN = re.compile(r"slot:([A-Za-z0-9_-]{1,80}):[a-f0-9]{32}")
@@ -323,13 +325,19 @@ def build_gui_chat_router(
         """Load the saved role version a chat slot names. The default slot has no role."""
         if slot == SLOT:
             return None
+        if DYNAMIC_SLOT.fullmatch(slot) and blueprints is not None:
+            # Completed turns are addressed by the owning device and original slot, even after removal.
+            return None if include_deleted else dynamic_chat(blueprints.library, slot)
         role = ROLE_SLOT.fullmatch(slot)
         if role is None or blueprints is None:
             raise HTTPException(422, "gui_chat_slot_not_configured")
         blueprint_id, version = map(int, role.groups())
-        return blueprints.owned_revision(
-            request_device_id(request), blueprint_id, version, include_deleted=include_deleted,
-        )
+        device = request_device_id(request)
+        if include_deleted:
+            return blueprints.owned_revision(device, blueprint_id, version, include_deleted=True)
+        with blueprints.transaction() as conn:
+            blueprints.find(conn, device, blueprint_id=blueprint_id)
+            return {"snapshot": blueprints.execution_snapshot(conn, device, blueprint_id, version)}
 
     def role_model_reason(role: dict[str, Any] | None, active: ActiveChat) -> str | None:
         if role is None:
@@ -342,13 +350,15 @@ def build_gui_chat_router(
 
     def confirm_access(request: Request, slot: str, role: dict[str, Any] | None) -> None:
         # History may have blocked on a concurrent writer. An initial read is not a lasting grant.
-        if device_auth and authenticate_device(db, request)["id"] != request_device_id(request):
-            raise HTTPException(401, "device_credential_invalid")
         if role:
-            if resolve_role(request, slot) != role:
-                raise HTTPException(409, "agent_role_source_changed")
             if reason := blueprints.source_reason(role["snapshot"], verify=True):
                 raise HTTPException(409, reason)
+            # A saved chat can disappear during the last source lookup. Read its owned
+            # revision afterwards and finish with the live credential for both slot kinds.
+            if resolve_role(request, slot) != role:
+                raise HTTPException(409, "agent_role_source_changed")
+        if device_auth and authenticate_device(db, request)["id"] != request_device_id(request):
+            raise HTTPException(401, "device_credential_invalid")
 
     def require_local_gui_chat_access(request: Request) -> None:
         if request.client is None or request.client.host not in LOOPBACK_HOSTS:
@@ -442,7 +452,15 @@ def build_gui_chat_router(
             await run_in_threadpool(read_history, device_session_id(request, chat_id), binding_for(active.config))
             if not await active.provider.probe():
                 reason = "gui_chat_model_unavailable"
+        context = {}
+        if role:
+            snapshot = role["snapshot"]
+            sources = [item["id"] for item in snapshot.get("role_bindings", [])]
+            if direct := snapshot.get("direct_source"):
+                sources.append(direct)
+            context = {"role_context": {"title": snapshot["title"], "sources": sources}}
         return {
+            **context,
             "ok": reason is None,
             "chat_id": chat_id,
             "readiness_state": "ready" if reason is None else "unavailable",
@@ -472,9 +490,29 @@ def build_gui_chat_router(
             for turn in turns
             for speaker, column in (("user", "prompt"), ("assistant", "answer"))
         ]
-        persona = role["snapshot"]["persona_prompt"] if role else ""
-        await run_in_threadpool(confirm_access, request, slot, role)
-        result = await ask_model(active.module, active.provider, persona, body.prompt, body.chat_id, history)
+        persona, route = "", None
+        if role:
+            persona, route = await run_in_threadpool(compose, blueprints.library, role["snapshot"], body.prompt)
+            if reason := model_reason({}, persona, active.config, active.module):
+                raise HTTPException(409, reason)
+        assignment = None
+        if role:
+            assignment = await run_in_threadpool(
+                role_dispatch.appoint, role["snapshot"], route, active.config, body.prompt,
+                agent=slot, task="chat", session=body.chat_id,
+            )
+        ending = "interrupted"
+        try:
+            await run_in_threadpool(confirm_access, request, slot, role)
+            ending = "error"
+            result = await ask_model(active.module, active.provider, persona, body.prompt, body.chat_id, history)
+            ending = "completed" if result.ok else "error"
+        except asyncio.CancelledError:
+            ending = "interrupted"
+            raise
+        finally:
+            if assignment:
+                assignment.close(ending)
         if not result.ok:
             if result.status == "tool_limit":
                 raise HTTPException(502, "gui_chat_model_requested_tools")
@@ -487,6 +525,7 @@ def build_gui_chat_router(
             raise HTTPException(503, "gui_chat_store_unavailable") from exc
         if not saved:
             raise HTTPException(409, "gui_chat_concurrent_turn")
-        return {"ok": True, "chat_id": body.chat_id, "answer": result.answer}
+        return {"ok": True, "chat_id": body.chat_id, "answer": result.answer, **({"route": route} if route else {}),
+                **({"role_assignment": assignment.evidence} if assignment else {})}
 
     return router
