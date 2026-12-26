@@ -125,7 +125,10 @@ def skill_roles(workspace: Path, transaction: dict) -> tuple[list[dict], dict[st
             actions = [item["action"] for item in transaction["activate"] if item.get("ref") == ref]
             _check(len(actions) == 1 and actions[0] in ("activated", "skipped-already-present", "skipped-exists"))
             detail = entries[0]["detail"]
-            if "role_binding" not in detail and detail.get("role_binding_status") != "unavailable":
+            # The installer only emits a separate status on failure. A stale
+            # binding must not override that marker, even if its files survive.
+            _check(isinstance(detail, dict) and "role_binding_status" not in detail)
+            if "role_binding" not in detail:
                 continue
             templates.extend(_templates(workspace, entries[0], name, match[1]))
         except FileNotFoundError:
