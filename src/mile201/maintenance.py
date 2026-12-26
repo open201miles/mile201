@@ -7,6 +7,7 @@ import os
 import sqlite3
 import stat
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -15,13 +16,14 @@ from mile201.agent_memory import AgentMemory
 from mile201.db import _utc_now
 from mile201.routines import Routines
 from mile201.scheduler import SchedulerConfiguration, SchedulerUnavailable
+from mile201.snapshot_status import BACKUP_MISSING as BACKUP_MISSING
+from mile201.snapshot_status import snapshot_status
 
 log = logging.getLogger(__name__)
 
 MEMORY_SCHEMA = "mile201.cognitive-state.v1"
 DAEMON_SCHEMA = "mile201.daemon-status.v1"
 WARTUNG_SCHEMA = "mile201.wartung-status.v1"
-BACKUP_MISSING = "backup_provider_not_configured"
 _SAFE_RUN_STATUSES = frozenset({
     "succeeded", "failed", "running", "claimed", "pending", "cancelled", "skipped",
 })
@@ -41,10 +43,12 @@ class Maintenance:
         memory: AgentMemory,
         scheduler: SchedulerConfiguration,
         routines: Routines | None = None,
+        database: Path | None = None,
     ) -> None:
         self.memory = memory
         self.scheduler = scheduler
         self.routines = routines
+        self.database = database
 
     def _memory_client_class(self) -> Any:
         client = self.memory.client
@@ -179,13 +183,14 @@ class Maintenance:
         }
 
     def wartung_status(self) -> dict[str, Any]:
-        """Honestly report that mile201 does not have a backup provider configured yet."""
+        """Read only explicitly configured snapshot receipts, without exposing local paths."""
+        backup, error = snapshot_status(self.database)
         return {
             "schema": WARTUNG_SCHEMA,
-            "availability": "unavailable",
+            "availability": "available" if backup is not None else "unavailable",
             "observed_at": _utc_now(),
-            "error": BACKUP_MISSING,
-            "backup": None,
+            "error": error,
+            "backup": backup,
         }
 
 

@@ -618,3 +618,9 @@ Veröffentlicht unter der **MIT-Lizenz** ([`LICENSE`](LICENSE)).
 ---
 
 <sub>Idee & Abnahme: Geiger · Textassistenz: LLM-gestützt</sub>
+
+### Lokale Sicherungsbelege anzeigen
+
+Setze `MILE201_BACKUP_DIR` auf das absolute, aufgelöste lokale Verzeichnis des Sicherungsdienstes. Ohne weitere Angabe prüft der Host den Beleg seiner eigenen Datenbank. Mit `MILE201_BACKUP_DATABASES=mile201.db,mile201.scheduler.db` fordert er beide Belege an. Die Liste enthält höchstens 16 verschiedene Datenbanknamen aus demselben Verzeichnis einschließlich der Hostdatenbank. Ohne Verzeichnis bleibt die Leseprüfung ausgeschaltet.
+
+Der Sicherungsdienst prüft zunächst die Integrität der Kopie. Sein Beleg `<Stamm>.heartbeat.json` enthält genau `db` (absoluter Ursprungspfad), `name` (Dateistamm), `snapshot` (`<Stamm>.20261226T022505Z.db` als Beispiel), `bytes` (positive ganze Zahl), `integrity` (`ok`) und `utc` (Abschluss sekundengenau mit UTC-Versatz `+00:00`). Die Größe der Kopie muss stimmen. Nach 48 Stunden verfällt der Beleg. Fehlt ein Beleg, ist er widersprüchlich, veraltet oder umgeleitet, bleibt die gesamte Gruppe unbestätigt. Angemeldete Geräte sehen nur die Zahl der Quellen und den ältesten und neuesten Bestätigungszeitpunkt. Der Host öffnet keine Sicherungskopie. Die Wiederherstellung wird separat geprüft.

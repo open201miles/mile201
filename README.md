@@ -608,3 +608,9 @@ Released under the **MIT License** ([`LICENSE`](LICENSE)).
 ---
 
 <sub>Idea & review: Geiger · Text assistance: LLM-assisted</sub>
+
+### Showing local snapshot receipts
+
+Set `MILE201_BACKUP_DIR` to an absolute, resolved local directory owned by your backup service. The default source is the current host database. With `MILE201_BACKUP_DATABASES=mile201.db,mile201.scheduler.db` the host requires both receipts. List at most 16 distinct sibling database names including the current host. Leave the directory unset to disable this read-only check.
+
+The snapshot writer must first check the integrity of each copy. Its `<stem>.heartbeat.json` contains exactly `db` (absolute original path), `name` (stem), `snapshot` (`<stem>.YYYYMMDDTHHMMSSZ.db`), `bytes` (positive integer), `integrity` (`ok`) and `utc` (completion time in seconds, UTC offset `+00:00`). The copy must have the recorded size. A receipt expires after 48 hours. A missing, conflicting, stale or redirected receipt keeps the complete set unconfirmed. The authenticated maintenance endpoint returns only the number of sources and the oldest and newest confirmation times. It neither opens the copies nor performs a restore test. Keep that test separate.
