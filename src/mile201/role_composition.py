@@ -31,7 +31,7 @@ def proof(role: dict, revision: str | None) -> dict:
         "prompt_path": role["prompt"], "prompt_sha256": _digest(role["prompt_text"]),
     }
     if "skill_id" in role:
-        source.update({key: role[key] for key in ("skill_id", "component_id", "skill_sha256")})
+        source.update({key: role[key] for key in ("skill_id", "component_id", "skill_sha256", "role_id")})
     origin = {
         "schema": ORIGIN_SCHEMA, "source": role.get("source", "module_manifest_role"),
         "module_id": role["module_id"], "role_id": role["role_id"], "source_revision": revision,

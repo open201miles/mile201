@@ -153,3 +153,104 @@ def test_bad_skills_do_not_hide_independent_modules(tmp_path, defect):
     assert [r["module_id"] for r in library.roles] == [MODULE]
     if defect != "activation-only":
         assert "skill:sample" in library.unavailable
+
+@pytest.mark.parametrize("defect", ["withdrawn", "unknown", "pins", "activation", "duplicate-apply"])
+def test_conflicting_receipts_block_an_existing_skill_chat_and_export(tmp_path, defect):
+    from test_gui_chat import local_provider
+    from test_role_chat import _chat, _turn
+
+    from mile201.roles import RoleUnavailable
+
+    pytest.importorskip("miles201_chat")
+    tx = _prepare(tmp_path)
+    _write(tmp_path, tx)
+    library = RoleLibrary(tmp_path, ())
+    skill = library.roles[0]
+    draft = _draft(skill)
+    draft["contractus"] = {"execution": {"backend": "ollama", "model": "test-model"}}
+    with local_provider() as (config, calls), local_client(
+        create_app(workspace=tmp_path, gui_chat_config=config)
+    ) as client:
+        auth = device_headers(client)
+        saved = client.post(BLUEPRINTS, headers=auth, json=draft)
+        assert saved.status_code == 200
+        url = f"{BLUEPRINTS}/{saved.json()['id']}"
+        chat = _chat(client.get(url, headers=auth).json()["chat_slot_id"])
+        assert _turn(client, auth, chat, "First message").status_code == 200
+        receipt = tmp_path / "ocean.install.json"
+        old = receipt.read_text(encoding="utf-8")
+        if defect in {"withdrawn", "unknown"}:
+            tx["components"][0]["detail"]["role_binding_status"] = "unavailable" if defect == "withdrawn" else "new"
+            _write(tmp_path, tx)
+        else:
+            marker, denied = {
+                "pins": ('"status": "verified"', '"status": "failed"'),
+                "activation": ('"action": "activated"', '"action": "planned"'),
+                "duplicate-apply": ('"apply": true', '"apply": false'),
+            }[defect]
+            assert old.count(marker) == 1
+            receipt.write_text(old.replace(marker, denied + ", " + marker), encoding="utf-8")
+        rejected = _turn(client, auth, chat, "Do not send")
+        assert rejected.status_code == 409 and rejected.json()["detail"] == "agent_role_source_unavailable"
+        assert len(calls) == 1
+        assert client.get(url, headers=auth).status_code == 200
+        if defect in {"withdrawn", "unknown"}:
+            assert [r["module_id"] for r in library.current(verify=True).roles] == [MODULE]
+        with pytest.raises(RoleUnavailable):
+            export_roles(library, tmp_path / "stale.json")
+        assert not (tmp_path / "stale.json").exists()
+        receipt.write_text(old, encoding="utf-8")
+        assert _turn(client, auth, chat, "Resumed").status_code == 200
+        assert len(calls) == 2
+
+
+def test_export_rechecks_removed_skill_and_rejects_duplicate_fields(tmp_path):
+    from mile201.roles import RoleUnavailable
+
+    _write(tmp_path, _prepare(tmp_path))
+    lib = RoleLibrary(tmp_path, ())
+    dest = tmp_path / "roles.json"
+    export_roles(lib, dest)
+    raw = dest.read_bytes()
+    (tmp_path / "skills/sample/SKILL.en.md").unlink()
+    with pytest.raises(RoleUnavailable):
+        export_roles(lib, dest)
+    assert dest.read_bytes() == raw
+    altered = b'{"roles": [], ' + raw[1:]
+    dest.write_bytes(altered)
+    with pytest.raises(RoleUnavailable, match="role_file_invalid"):
+        read_role_file(dest, hashlib.sha256(altered).hexdigest())
+
+def test_copy_stays_bound_to_the_exact_role_when_a_second_role_reuses_its_prompt(tmp_path):
+    from test_gui_chat import local_provider
+    from test_role_chat import _chat, _turn
+
+    pytest.importorskip("miles201_chat")
+    tx = _prepare(tmp_path)
+    roles = tx["components"][0]["detail"]["role_binding"]["roles"]
+    roles.append({**roles[0], "id": "other"})
+    _write(tmp_path, tx)
+    draft = _draft(next(r for r in RoleLibrary(tmp_path, ()).roles if r["id"] == "skill:sample:reviewer"))
+    draft["contractus"] = {"execution": {"backend": "ollama", "model": "test-model"}}
+    with local_provider() as (config, calls), local_client(
+        create_app(workspace=tmp_path, gui_chat_config=config)
+    ) as client:
+        auth = device_headers(client)
+        first = client.post(BLUEPRINTS, headers=auth, json=draft).json()["id"]
+        original = client.get(f"{BLUEPRINTS}/{first}", headers=auth).json()
+        copy = dict(draft, name="second", derived_from={
+            "blueprint_id": first, "version": 1, "sha256": original["content_sha256"],
+        })
+        copy.pop("module_role_origin")
+        second = client.post(BLUEPRINTS, headers=auth, json=copy).json()["id"]
+        copied = client.get(f"{BLUEPRINTS}/{second}", headers=auth).json()
+        assert copied["module_role_origin"] is None
+        chat = _chat(copied["chat_slot_id"])
+        assert _turn(client, auth, chat, "Before").status_code == 200
+        del roles[0]
+        _write(tmp_path, tx)
+        for slot in (original, copied):
+            rejected = _turn(client, auth, _chat(slot["chat_slot_id"]), "After")
+            assert rejected.status_code == 409 and rejected.json()["detail"] == "agent_role_source_removed"
+        assert len(calls) == 1
+        assert copied["verified_module_role_source"]["role_id"] == "reviewer"
