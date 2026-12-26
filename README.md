@@ -428,6 +428,23 @@ a newer host.
 The agents page of the GUI lists the profiles through `GET /api/slots`, by ID.
 GUI 0.2.45 has no button for the role chat yet.
 
+## Check a local service
+
+On a paired device open `/connectors`, choose one service and select **Check locally**.
+The equivalent read is `GET /api/connections/check?service=mail`. Replace `mail` with
+`calendar`, `telegram` or `briefing` as needed. This requires device sign-in.
+The result describes local support only. No account is verified, no credentials are
+read and no message, agent or schedule is started.
+
+- Mail has no account provider in this host. The calendar module supports the internal
+  calendar at `/life`. Neither option links an external account.
+- A messaging module in the local inventory does not enable Telegram delivery.
+  The host still needs private credential storage, destination approval and revocation.
+- For a morning briefing open `/routinen`, choose the morning briefing template and
+  review the agent, local time, time zone and days. The agent needs task access and
+  the schedule must include the task list. Saving can activate execution. Close the
+  dialog without saving to preview only. Review results in the workspace.
+
 ## HTTP & Control APIs
 
 When running `mile201 serve`, the runtime exposes real, database-backed read and write endpoints:

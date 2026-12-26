@@ -25,6 +25,8 @@ from mile201.agent_memory import AgentMemory, build_agent_memory_router
 from mile201.agent_profiles import MODEL_MISSING, build_agent_profile_router
 from mile201.agent_runs import AgentRuns, build_agent_run_router
 from mile201.blueprints import BlueprintStore, build_blueprint_router
+from mile201.connection_check import PATH as CONNECTION_CHECK
+from mile201.connection_check import build_connection_router
 from mile201.db import (
     SCHEMA_VERSION,
     TASK_DESCRIPTION_LIMIT,
@@ -680,6 +682,7 @@ def create_app(
         app.include_router(build_governance_router(rules, locks))
         scheduler = SchedulerConfiguration(store.path, registry)
         app.include_router(build_scheduler_router(scheduler))
+        app.include_router(build_connection_router(store.list_modules, life, scheduler))
         roles = RoleLibrary(workspace or installed, role_module_pins, exported_roles)
         app.include_router(build_role_router(roles))
         app.state.blueprints = blueprints = BlueprintStore(store, roles)
@@ -991,6 +994,8 @@ def create_app(
             {"id": "settings", "path": "/settings", "status": "configured", "missing": []},
         ]
         if device_auth:
+            endpoints.append({"method": "GET", "path": CONNECTION_CHECK, "kind": "read",
+                              "available": True, "auth": auth_mode})
             scheduler_reason = scheduler.status()["reason_code"]
             for page_id, page_path, reason, routes in (
                 ("notes", "/notizen", notes.reason_code, (

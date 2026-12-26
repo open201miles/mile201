@@ -430,6 +430,23 @@ eine passende Sicherung wieder her. Eine neuere Datenbank erfordert einen neuere
 Die Agentenseite der GUI führt die Profile über `GET /api/slots` auf, mit ihrer ID.
 Die GUI 0.2.45 hat noch keine Schaltfläche für den Rollenchat.
 
+## Einen lokalen Dienst prüfen
+
+Öffne auf einem gekoppelten Gerät `/connectors`, wähle einen Dienst und drücke
+**Lokal prüfen**. Die entsprechende Leseabfrage lautet `GET /api/connections/check?service=mail`.
+Ersetze `mail` bei Bedarf durch `calendar`, `telegram` oder `briefing`. Die Prüfung
+setzt eine Geräteanmeldung voraus und zeigt nur die lokale Unterstützung. Sie liest
+keine Zugangsdaten, prüft kein Konto und startet weder Versand noch Agent oder Zeitplan.
+
+- Ein Anbieter für E-Mail-Konten fehlt im Host. Das Kalendermodul unterstützt den
+  internen Kalender unter `/life`. Beide Optionen verknüpfen kein externes Konto.
+- Ein Nachrichtenmodul im lokalen Bestand aktiviert keinen Telegram-Versand.
+  Dafür fehlen noch die sichere Ablage der Zugangsdaten sowie Freigabe und Widerruf des Ziels.
+- Öffne für die Tagesübersicht `/routinen`, wähle die Vorlage Morgenbriefing und
+  prüfe Agent, lokale Uhrzeit, Zeitzone und Tage. Der Agent braucht Zugriff auf Aufgaben.
+  Gib auch im Zeitplan die Aufgabenliste frei. Speichern kann die Ausführung aktivieren.
+  Für die Vorschau schließe den Dialog ohne Speichern. Ergebnisse bleiben im Arbeitsbereich.
+
 ## HTTP- und Control-APIs
 
 Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte Lese- und Schreib-Endpunkte bereit:
