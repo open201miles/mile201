@@ -329,19 +329,46 @@ agent uses. It accepts only the model of the local GUI chat and the mode `safe`.
 chat model later, the agent uses that one. An edited role
 leaves the agent on its old version until you update it. Deleting the role removes the agent.
 
+Before switching an agent to a different role version, pause its active schedules in **Routinen**.
+If a schedule is still active, `/materialize` returns `409 agent_schedule_active` and keeps the old
+version. Let an appointment already being saved finish, then retry. Completed one-time schedules
+need no pause. If the host cannot verify an existing schedule store, it returns
+`503 agent_schedule_check_unavailable`. Restore access to the matching scheduler and its database
+before trying again. After the switch, the agent's owner can resume the schedules they want.
+Changing `auto_work` alone never transfers a schedule.
+
+Schema 10 binds each appointment to the role version in use when the task was created. Older tasks
+stay available for manual review and cannot run automatically under another version. On upgrade,
+only verified appointments for agents still bound to role version 1 retain automatic pickup.
+Earlier databases do not record which previous versions used a schedule. Check existing active
+schedules if you switched roles before the upgrade. Back up both databases before updating.
+
 **Agent runs:** An agent works on one task at a time with the local chat model, without any tools.
 `Lokal starten` (`POST /api/agent-studio/blueprints/{id}/start`) takes the oldest open task of the
-highest priority whose assignee is the agent's ID (`system-blueprint-<id>`) or the name or title of its
-role (case and surrounding spaces ignored). A name that two agents of the device share names neither.
+highest priority bound to the agent's permanent ID (`system-blueprint-<id>`).
+With schema 11, set `assignee_kind` to `agent` with that ID, or `text` for a person, team or label.
+Text stays text even if an agent later takes that name. For old clients and unfinished legacy tasks the
+host resolves a name or title once across all devices, ignoring case and surrounding whitespace.
+Conflicting labels stay `ambiguous` until someone explicitly selects an ID. A change to the stored
+assignee during migration increments the task version. A rename never moves an assigned task.
+
+The owner sees the current host choice (`next_execution`) and the model actually receiving the current
+request (`active_execution`) separately at `GET /api/system/core-agents`. The shared logical `run_slot`
+can be free after a stop while the host still awaits a discarded reply (`pending_replies`). A stop
+cannot guarantee that a model server has stopped computing. A late reply cannot complete a stopped run.
 The model answers once with the saved role prompt. The task moves to `review`.
 If the prompt included notes or the scheduled task list, the answer stays in the owner's run receipt.
 Otherwise the host appends it below the agent name and time on the task. A person accepts
 it, the agent never sets `done`. Unassigned tasks and tasks assigned to someone else are never touched.
 
 Automatic work is off by default. To enable it for an agent, its paired device sets
-`execution.auto_work: true` on the existing `/materialize` request. The worker checks for assigned open
-tasks every ten seconds. Priority is critical, high, normal, then low, with oldest first within each
-priority. Shared names across the workspace require an unambiguous assignee such as the agent ID.
+`execution.auto_work: true` on the existing `/materialize` request. If you omit the field when saving
+the same role version, the setting stays unchanged. When you switch the agent to another version,
+automatic work turns off unless you explicitly set it to `true` for that version.
+
+The worker checks for assigned open tasks every ten seconds. Priority is critical, high, normal,
+then low, with oldest first within each priority. Shared names across the workspace require an
+unambiguous assignee such as the agent ID.
 Setting `execution.auto_work: false` stops new claims. The existing stop action can end the current
 run. Scheduled tasks stay with their triggers, and open tasks with a run receipt can be started manually at any time.
 Tasks are shared across paired devices, so any paired device can assign one to an enabled agent, and interrupted tasks stay open for manual restart.
@@ -484,6 +511,18 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `POST` | `/api/backend`, `/api/model`, `/api/mode`, `/api/think`, `/api/fackel`, `/api/max_tool_rounds` | `:8000`, `:8081` | Local runtime control endpoints |
 
 ---
+
+### Check installed sources
+
+With the built-in `--profile marker`, `GET /api/modules` reports the
+`source_commit` recorded by the installer for this workspace. The host checks
+the verified provider ID, repository and revision in `ocean.install.json` at
+startup. Missing or inconsistent evidence leaves the source unknown. This field
+describes the installed revision. It does not certify local edits to a checkout.
+
+For the GUI, supply the release manifest digest with `--gui-manifest-sha256`.
+Startup and `POST /api/modules/refresh` check the same digest and all files.
+Older manifests may identify the commit without a version number.
 
 ### Install or remove a catalog module locally
 

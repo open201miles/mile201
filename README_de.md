@@ -322,11 +322,38 @@ verwendet. Erlaubt sind nur das Modell des lokalen GUI-Chats und der Modus `safe
 anderes Chatmodell, verwendet der Agent dieses. Eine geänderte Rolle lässt den Agenten auf seiner alten Version, bis du ihn
 aktualisierst. Wird die Rolle gelöscht, verschwindet auch der Agent.
 
+Pausiere vor dem Wechsel der Rollenversion die aktiven Zeitpläne des Agenten unter **Routinen**.
+Ist noch ein Zeitplan aktiv, meldet `/materialize` den Fehler `409 agent_schedule_active`.
+Die bisherige Version bleibt eingerichtet. Wird gerade ein Termin gespeichert, warte den Vorgang
+ab und versuche es erneut. Abgeschlossene Einzeltermine musst du nicht pausieren. Kann der Host
+eine vorhandene Zeitplandatenbank nicht prüfen, meldet er `503 agent_schedule_check_unavailable`.
+Stelle vor dem nächsten Versuch den Zugriff auf den passenden Scheduler und seine Datenbank wieder her.
+Nach dem Wechsel kannst du am Gerät, das den Agenten eingerichtet hat, die gewünschten Zeitpläne
+wieder einschalten. Eine Änderung von `auto_work` allein überträgt keinen Zeitplan.
+
+Ab Schema 10 ist jede Terminaufgabe an die Rollenversion bei ihrer Erstellung gebunden. Ältere
+Aufgaben bleiben zur manuellen Prüfung erhalten. Eine andere Version übernimmt sie nicht automatisch.
+Beim Update bleiben nur verifizierte frühere Termine von Agenten mit Rollenversion 1 für den
+automatischen Start freigegeben. Ältere Datenbanken belegen nicht, welche früheren Rollenversionen
+einen Zeitplan verwendet haben. Prüfe deshalb bestehende aktive Zeitpläne, wenn du schon vor dem
+Update die Rolle gewechselt hast. Sichere vor dem Update beide Datenbanken.
+
 **Agentenläufe:** Ein Agent bearbeitet mit dem lokalen Chatmodell eine Aufgabe nach der anderen,
 ohne Werkzeuge. `Lokal starten` (`POST /api/agent-studio/blueprints/{id}/start`) nimmt die älteste
-offene Aufgabe der höchsten Priorität, bei der als Zuständiger die ID des Agenten
-(`system-blueprint-<id>`) oder Name bzw. Titel seiner Rolle steht (Groß-/Kleinschreibung und
-Randleerzeichen zählen nicht). Ein Name, den zwei Agenten des Geräts teilen, gilt für keinen.
+offene Aufgabe der höchsten Priorität, die fest an die Agenten-ID (`system-blueprint-<id>`) gebunden ist.
+Ab Schema 11 sendest du für einen Agenten die ID und `assignee_kind` mit dem Wert `agent`. Für Menschen,
+Teams oder eigene Bezeichnungen nimmst du `text`. Freitext bleibt auch bei späterer Namensgleichheit
+Freitext. Bei älteren Anwendungen und unerledigten Altaufgaben ordnet der Host einen Namen oder Titel
+einmalig über alle Geräte hinweg zu. Großschreibung und äußere Leerzeichen spielen dabei keine Rolle.
+Bei Mehrdeutigkeit bleibt die Aufgabe als `ambiguous` stehen, bis jemand die ID auswählt. Ändert sich
+die gespeicherte Zuweisung bei der Umstellung, steigt die Aufgabenversion. Eine Umbenennung verschiebt
+keine Aufträge.
+
+Das eigene Gerät sieht unter `GET /api/system/core-agents` das gewählte Modell für die nächste Anfrage
+(`next_execution`) und das tatsächlich angefragte Modell (`active_execution`) getrennt. Der gemeinsame
+Laufplatz (`run_slot`) kann nach dem Anhalten schon frei sein, während der Host noch auf eine zu
+verwerfende Antwort wartet (`pending_replies`). Der Modellserver kann weiterrechnen. Eine verspätete
+Antwort schließt den angehaltenen Lauf nicht ab.
 Das Modell antwortet einmal mit dem gespeicherten Rollenprompt. Die Aufgabe steht danach auf `review`.
 Enthielt die Eingabe Merksätze oder die zusätzliche Aufgabenliste, bleibt die Antwort im Laufbeleg des
 Eigentümergeräts. Sonst ergänzt der Host die Aufgabe um die Antwort mit Agentenname und Zeit.
@@ -334,10 +361,15 @@ Ein Mensch nimmt sie ab, der Agent setzt nie `done`. Nicht zugewiesene und
 anderen zugewiesene Aufgaben rührt er nie an.
 
 Die automatische Bearbeitung ist standardmäßig aus. Das gekoppelte Gerät schaltet sie je Agent mit
-`execution.auto_work: true` im bestehenden `/materialize`-Aufruf ein. Der Worker prüft alle zehn Sekunden
-auf zugewiesene offene Aufgaben. Die Reihenfolge ist kritisch, hoch, normal und niedrig, innerhalb jeder
-Priorität zuerst die älteste Aufgabe. Bei gleichen Namen im Arbeitsbereich ist eine eindeutige Zuweisung
-nötig, etwa über die Agenten-ID. Mit `execution.auto_work: false` übernimmt der Worker keine weiteren
+`execution.auto_work: true` im bestehenden `/materialize`-Aufruf ein. Lässt du das Feld beim erneuten
+Speichern derselben Rollenversion weg, bleibt die Einstellung erhalten. Wechselst du zu einer
+anderen Rollenversion, ist die automatische Bearbeitung aus, bis du sie für diese Version
+ausdrücklich mit `true` einschaltest.
+
+Der Worker prüft alle zehn Sekunden auf zugewiesene offene Aufgaben. Die Reihenfolge ist kritisch,
+hoch, normal und niedrig, innerhalb jeder Priorität zuerst die älteste Aufgabe. Bei gleichen Namen
+im Arbeitsbereich ist eine eindeutige Zuweisung nötig, etwa über die Agenten-ID.
+Mit `execution.auto_work: false` übernimmt der Worker keine weiteren
 Aufgaben. Den laufenden Durchgang kannst du über die vorhandene Stoppfunktion beenden.
 Geplante Aufgaben bleiben bei ihren Routinen. Offene Aufgaben mit Laufbeleg kannst du jederzeit manuell starten.
 Von jedem gekoppelten Gerät aus kannst du gemeinsame Aufgaben einem eingeschalteten Agenten zuweisen und unterbrochene, weiterhin offene Aufgaben von Hand neu starten.
@@ -487,6 +519,20 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 | `POST` | `/api/backend`, `/api/model`, `/api/mode`, `/api/think`, `/api/fackel`, `/api/max_tool_rounds` | `:8000`, `:8081` | Lokale Runtime-Steuerung |
 
 ---
+
+### Installierte Quellen prüfen
+
+Mit dem integrierten Profil `--profile marker` zeigt `GET /api/modules` unter
+`source_commit` den vom Installer erfassten Stand dieses Arbeitsbereichs.
+Beim Start gleicht der Host die bestätigte Anbieterkennung, das Repository
+und den Commit in `ocean.install.json` ab. Fehlen Nachweise oder widersprechen
+sie sich, bleibt die Quelle unbekannt. Die Angabe beschreibt den installierten
+Stand. Lokale Änderungen am Quelltext erfordern eine eigene Prüfung.
+
+Übergib für die Oberfläche die Prüfsumme des veröffentlichten Manifests mit
+`--gui-manifest-sha256`. Beim Start und bei `POST /api/modules/refresh` prüft
+der Host dieselbe Summe und sämtliche Dateien. Bei älteren Manifesten kann
+die Versionsnummer fehlen, obwohl der Commit bekannt ist.
 
 ### Ein Katalogmodul lokal installieren oder entfernen
 

@@ -113,7 +113,8 @@ def test_worker_opt_in_keeps_unassigned_and_wrong_assignee_idle(worker_host):
         _round(client)
         assert [_read(client, task_id) for task_id in [task, *others]] == before and not calls
 
-        assert _setup(client, None, agent, auto_work="true").status_code == 422
+        for invalid in ("true", 1, None):
+            assert _setup(client, None, agent, auto_work=invalid).status_code == 422
         peer = device_headers(client)
         assert _setup(client, peer, agent, auto_work=True).status_code == 404
         assert _setup(client, None, agent, auto_work=True).json()["auto_work"] is True
@@ -124,6 +125,35 @@ def test_worker_opt_in_keeps_unassigned_and_wrong_assignee_idle(worker_host):
         assert _read(client, task)["description"].endswith(run["result"])
         assert [_read(client, task_id) for task_id in others] == before[1:]
         assert calls == [("Summarize the assigned task.", "Assigned")]
+
+
+@pytest.mark.parametrize(("previous", "execution", "enabled"), [
+    (True, {}, False),
+    (True, {"auto_work": False}, False),
+    (False, {"auto_work": True}, True),
+])
+def test_worker_opt_in_is_bound_to_the_role_revision(worker_host, previous, execution, enabled):
+    app, calls, _ = worker_host
+    with local_client(app()) as client:
+        client.headers.update(device_headers(client))
+        agent = _agent(client, auto_work=previous)
+        edit = _payload(expected_version=1, module_role_origin=None, persona_role="task_worker",
+                        persona_prompt="Review the assigned task.")
+        assert client.post(BLUEPRINTS, json=edit).json()["version"] == 2
+        assert client.get(AGENTS).json()["agents"][0]["auto_work"] is previous
+
+        updated = _setup(client, None, agent, expected=2, **execution).json()
+        task = _task(client, "Assigned", assignee=f"system-blueprint-{agent}")
+        before = _read(client, task)
+        _round(client)
+        if enabled:
+            _run(client, agent, task, state="completed")
+            assert _read(client, task)["status"] == "review"
+            assert calls == [("Review the assigned task.", "Assigned")]
+        else:
+            assert _read(client, task) == before and not calls
+        assert updated["auto_work"] is enabled
+        assert _setup(client, None, agent, expected=2).json()["auto_work"] is enabled
 
 
 @pytest.mark.parametrize("damaged_works", [False, True])

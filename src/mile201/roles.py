@@ -73,6 +73,16 @@ def _declared_pins(pins: tuple[str, ...]) -> dict[str, str]:
     return result
 
 
+def installed_module_sources(workspace: Path | None, repositories: dict[str, str]) -> dict[str, str]:
+    """Report the installer's verified bindings. This metadata never grants access to a role or executable."""
+    if workspace is None:
+        return {}
+    try:
+        return _installed_pins(workspace, repositories=repositories)
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
 def _installed_transaction(workspace: Path) -> dict:
     receipt = workspace / "ocean.install.json"
     try:
@@ -100,7 +110,9 @@ def _installed_transaction(workspace: Path) -> dict:
     return transaction
 
 
-def _installed_pins(workspace: Path, *, transaction: dict | None = None) -> dict[str, str]:
+def _installed_pins(
+    workspace: Path, *, transaction: dict | None = None, repositories: dict[str, str] | None = None,
+) -> dict[str, str]:
     components = (transaction if transaction is not None else _installed_transaction(workspace))["components"]
     pins: dict[str, str] = {}
     for item in components:
@@ -110,16 +122,27 @@ def _installed_pins(workspace: Path, *, transaction: dict | None = None) -> dict
         proof = _object_mapping(binding.get("verification"))
         module_id = binding.get("catalog_id")
         commit = binding.get("commit")
+        if not isinstance(module_id, str):
+            continue
+        if repositories is None:
+            # Role discovery only accepts canonical module IDs. Inventory also knows
+            # about legacy IDs and renamed repositories from the host's own catalog.
+            if not MODULE_ID.fullmatch(module_id):
+                continue
+            repository = _repository(module_id)
+        else:
+            repository = repositories.get(module_id)
+            if not repository:
+                continue
         if (
             component.get("kind") == "module" and component.get("status") == "resolved"
             and binding.get("provider_verified") is True
-            and isinstance(module_id, str) and MODULE_ID.fullmatch(module_id)
             and component.get("ref") == f"module:{module_id}" and binding.get("placement_id") == module_id
             and binding.get("provider_manifest") == MODULE_MANIFEST
             and isinstance(commit, str) and SHA.fullmatch(commit)
-            and _same_repository(binding.get("repository"), module_id)
+            and isinstance(binding.get("repository"), str) and binding["repository"].removesuffix(".git") == repository
             and proof.get("provider_id") == module_id and proof.get("head") == commit
-            and _same_repository(proof.get("repository"), module_id)
+            and isinstance(proof.get("repository"), str) and proof["repository"].removesuffix(".git") == repository
         ):
             if module_id in pins:
                 raise RoleUnavailable("role_binding_invalid")

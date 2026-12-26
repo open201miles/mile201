@@ -389,7 +389,7 @@ def test_the_agent_list_names_the_current_the_last_and_the_next_task_and_a_run_c
             assert (listed()["last_run"], listed()["next_task"]) == (None, None)
             later = _task(client, owner, "Later", f"system-blueprint-{agent}")
             hung = _task(client, owner, "HANG first", "Review documentation", priority="high")
-            assert listed()["next_task"] == {"id": hung, "title": "HANG first"}
+            assert listed()["next_task"] == {"id": hung, "title": "HANG first", "version": 1}
             generation = _start(client, owner, agent).json()["execution"]["generation"]
             _model_busy(calls, 1)
             assert (listed()["last_run"]["state"], listed()["last_run"]["task_title"]) == ("running", "HANG first")
@@ -524,6 +524,67 @@ def test_a_role_titled_like_another_agents_id_does_not_take_its_tasks(workspace)
         _task(client, owner, "Mine", f"system-blueprint-{victim}")
         assert _start(client, other, thief).json()["detail"].startswith("agent_run_no_task_assigned")
         assert _start(client, owner, victim, "v" * 32).status_code == 200
+
+def test_manual_start_claims_only_the_previewed_task_revision(workspace):
+    with model_server() as (config, calls, _):
+        with local_client(_app(workspace, config)) as client:
+            owner = device_headers(client)
+            client.headers.update(owner)
+            agent = _agent(client, owner)
+            url = f"{BLUEPRINTS}/{agent}/start"
+            assignee = f"system-blueprint-{agent}"
+            first = _task(client, owner, "First", assignee, priority="low")
+            core = client.get(AGENTS).json()
+            body = {"expected_version": 1, "configuration_version": core["configuration_version"],
+                    "start_request_id": "s" * 32, "expected_task_id": first, "expected_task_version": 1}
+            urgent = _task(client, owner, "Urgent", assignee, priority="critical")
+
+            def assert_conflict():
+                response = client.post(url, json=body)
+                assert response.status_code == 409 and response.json()["detail"] == "agent_next_task_changed"
+                assert not calls
+
+            assert_conflict()  # A more urgent task appeared.
+            assert _task_now(client, urgent)["status"] == _task_now(client, first)["status"] == "open"
+            assert client.patch(f"{TASKS}/{urgent}", json={"status": "cancelled"}).status_code == 200
+            assert client.patch(f"{TASKS}/{first}", json={"title": "Changed"}).status_code == 200
+            assert_conflict()  # The same task no longer has the displayed content.
+            assert client.patch(f"{TASKS}/{first}", json={"assignee": ""}).status_code == 200
+            assert_conflict()  # No task left.
+            assert client.patch(f"{TASKS}/{first}", json={"assignee": assignee}).status_code == 200
+            current = client.get(AGENTS).json()["agents"][0]["next_task"]
+            assert current == {"id": first, "title": "Changed", "version": _task_now(client, first)["version"]}
+            body["expected_task_version"] = current["version"]
+            started = client.post(url, json=body)
+            assert started.status_code == 200 and started.json()["execution"]["task_id"] == first
+            receipt = _finished(client, owner, agent, started)["execution"]
+            assert receipt["state"] == "completed"
+            # Retrying the same request replays the receipt, even with a new queue head.
+            other = _task(client, owner, "Next", assignee)
+            assert client.post(url, json=body).json()["execution"] == receipt
+            reused = client.post(url, json={**body, "expected_task_id": other, "expected_task_version": 1})
+            assert reused.status_code == 409 and reused.json()["detail"] == "agent_next_task_changed"
+            assert len(calls) == 1
+
+
+def test_partial_or_malformed_manual_task_guards_never_start_a_run(workspace):
+    with model_server() as (config, calls, _):
+        with local_client(_app(workspace, config)) as client:
+            owner = device_headers(client)
+            client.headers.update(owner)
+            agent = _agent(client, owner)
+            task = _task(client, owner, "First", f"system-blueprint-{agent}")
+            args = {"expected_version": 1, "configuration_version": client.get(AGENTS).json()["configuration_version"],
+                    "start_request_id": "s" * 32, "expected_task_id": task, "expected_task_version": 1}
+            for field in ("expected_task_id", "expected_task_version"):
+                for bad in (None, True, 0, -1, 1.0, "1", [], 2**64, "absent"):
+                    payload = dict(args, **{field: bad})
+                    if bad == "absent":
+                        del payload[field]
+                    result = client.post(f"{BLUEPRINTS}/{agent}/start", json=payload)
+                    assert result.status_code == 422 and result.json()["detail"] == "invalid_expected_task"
+            assert _task_now(client, task)["status"] == "open"
+            assert calls == []
 
 def test_running_host_rechecks_role_source_without_erasing_the_agent(workspace):
     with model_server() as (config, calls, _), local_client(_app(workspace, config)) as client:
