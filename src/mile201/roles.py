@@ -83,6 +83,21 @@ def installed_module_sources(workspace: Path | None, repositories: dict[str, str
         return {}
 
 
+def _read_document(data: bytes | str) -> dict:
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate role document key")
+            result[key] = value
+        return result
+
+    def reject_constant(_value):
+        raise ValueError("invalid JSON value")
+
+    return _object_mapping(json.loads(data, object_pairs_hook=unique, parse_constant=reject_constant))
+
+
 def _installed_transaction(workspace: Path) -> dict:
     receipt = workspace / "ocean.install.json"
     try:
@@ -93,7 +108,7 @@ def _installed_transaction(workspace: Path) -> dict:
         raw = stream.read(16 * 1024 * 1024 + 1)
     if len(raw) > 16 * 1024 * 1024:
         raise RoleUnavailable("role_binding_invalid")
-    document = _object_mapping(json.loads(raw))
+    document = _read_document(raw)
     expected_workspace = os.path.normcase(os.path.normpath(str(workspace)))
     recorded_workspace = document.get("workspace")
     transaction = _object_mapping(_object_mapping(document.get("plan")).get("transaction"))
@@ -238,7 +253,7 @@ def _declares_no_roles(manifest: Path) -> bool:
     """Skip the slow Git check for modules without roles. An edited file can hide roles, never add any."""
     try:
         with manifest.open("rb") as stream:
-            return not _object_mapping(json.loads(stream.read(256 * 1024))).get("roles")
+            return not _read_document(stream.read(256 * 1024)).get("roles")
     except (OSError, ValueError):
         return False
 
@@ -247,7 +262,7 @@ def _module_roles(workspace: Path, module_id: str, commit: str) -> list[dict]:
     if _declares_no_roles(workspace / "modules" / module_id / MODULE_MANIFEST):
         return []
     source = _PinnedGit(workspace / "modules" / module_id, module_id, commit)
-    manifest = _object_mapping(json.loads(source.text(MODULE_MANIFEST, limit=256 * 1024)))
+    manifest = _read_document(source.text(MODULE_MANIFEST, limit=256 * 1024))
     authority = _object_mapping(manifest.get("source_of_truth"))
     if (
         manifest.get("schema") != MODULE_SCHEMA or manifest.get("id") != module_id
@@ -404,7 +419,13 @@ class RoleLibrary:
             if not isinstance(skill, str) or not SKILL_ID.fullmatch(skill) or repository != SKILL_REPOSITORY:
                 return "agent_role_source_unavailable"
             module_id = f"skill:{skill}"
-            if origin and (origin.get("module_id") != module_id or origin.get("source") != SKILL_SOURCE):
+            # A derived blueprint can omit its display origin. A shared prompt is
+            # never evidence that a different role may take over its assignment.
+            role_id = proof.get("role_id", origin.get("role_id"))
+            if not isinstance(role_id, str) or not ROLE_ID.fullmatch(role_id):
+                return "agent_role_source_unavailable"
+            if origin and (origin.get("module_id") != module_id or origin.get("source") != SKILL_SOURCE
+                           or origin.get("role_id") != role_id):
                 return "agent_role_source_unavailable"
         else:
             module_id = origin.get("module_id", repository.rsplit("/", 1)[-1])
@@ -426,8 +447,9 @@ class RoleLibrary:
                 pass
         if issue or now.reason:
             return "agent_role_source_unavailable"
+        expected_role = role_id if skill is not None else origin.get("role_id")
         matches = [r for r in now.roles if r["module_id"] == module_id and (
-            r["role_id"] == origin.get("role_id") if origin else r.get("prompt") == proof.get("prompt_path")
+            r["role_id"] == expected_role if skill is not None or origin else r.get("prompt") == proof.get("prompt_path")
         )]
         if not matches:
             return "agent_role_source_removed"
@@ -467,6 +489,7 @@ class RoleLibrary:
 
 def export_roles(library: RoleLibrary, output: Path) -> str:
     """Write the verified roles for a package without module checkouts. Return the SHA-256 of the file."""
+    library = library.current(verify=True)
     if library.reason or library.unavailable or not library.roles:
         failed = ", ".join(f"{module_id}: {reason}" for module_id, reason in library.unavailable.items())
         raise RoleUnavailable(failed or library.reason or "role_library_empty")
@@ -488,7 +511,7 @@ def read_role_file(path: Path | str, sha256: str) -> list[dict]:
     if hashlib.sha256(raw).hexdigest() != sha256.strip().lower():
         raise RoleUnavailable("role_file_hash_mismatch")
     try:
-        document = _object_mapping(json.loads(raw))
+        document = _read_document(raw)
     except (ValueError, RecursionError) as exc:
         raise RoleUnavailable("role_file_invalid") from exc
     roles = document.get("roles")
