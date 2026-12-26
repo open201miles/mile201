@@ -42,18 +42,13 @@ TEMPORARY = frozenset({"agent_run_model_failed", "agent_run_timeout", "agent_run
 MAX_RESULT_CHARS = 100_000
 PRIORITY_RANK = {"critical": 0, "high": 1, "normal": 2, "low": 3}
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
-AGENT_ID = re.compile(r"system-blueprint-[0-9]+")
 WORKSPACE_BUSY = "agent_run_workspace_busy: Dieser Host hält die Arbeitsbereichssperre nicht."
 # The title of the version the agent runs with. A newer draft of the role stays with its owner.
 AGENT_NAME = """COALESCE((SELECT json_extract(v.snapshot_json, '$.title') FROM device_blueprint_revisions v
     WHERE v.blueprint_id=p.blueprint_id AND v.version=p.blueprint_version AND json_valid(v.snapshot_json)), b.name)"""
-NO_TASK = ("agent_run_no_task_assigned: Keine offene Aufgabe zugewiesen. Trage im Taskboard bei einer offenen "
-           "Aufgabe als Zuständigen „{names}“ ein.")  # The shared GUI shows this text as it is.
+NO_TASK = ("agent_run_no_task_assigned: Keine offene Aufgabe zugewiesen. Wähle im Aufgabenbereich "
+           "den Agenten mit der Kennung „{names}“ aus.")
 log = logging.getLogger(__name__)
-
-
-def _norm(value: str) -> str:
-    return value.strip().casefold()
 
 
 def _metadata(task: dict) -> dict:
@@ -94,6 +89,8 @@ class AgentRuns:
         self._closed = threading.Event()
         self._handoff = threading.RLock()  # Never take _settling while holding a database write lock.
         self._settling = threading.Lock()  # A run ends once: by its own result or by a person who stops it.
+        self._calls_lock = threading.Lock()
+        self._calls: dict[str, tuple[int, str, str]] = {}
         self._storing = threading.Condition()
         self._unstored = 0  # Finished answers that wait to be stored. A stopped run may still have one.
 
@@ -164,6 +161,8 @@ class AgentRuns:
         active = active or self.chat.active
         if active.unavailable:
             return active.unavailable
+        if reason := self.store.source_reason(snapshot):
+            return reason
         if snapshot["persona_role"] not in ROLES:
             return "agent_run_role_not_permitted"
         return model_reason({}, snapshot["persona_prompt"], active.config, active.module)
@@ -213,7 +212,7 @@ class AgentRuns:
                           (SELECT count(*) FROM device_agent_runs r WHERE r.task_id=a.task_id) AS attempts
                    FROM tasks t JOIN device_agent_appointments a ON a.task_id=t.id
                    WHERE t.id=? AND t.status='open' AND a.blueprint_id=?
-                   AND a.blueprint_version=? AND t.assignee='system-blueprint-' || a.blueprint_id""",
+                   AND a.blueprint_version=? AND t.assignee_kind='agent' AND t.assignee='system-blueprint-' || a.blueprint_id""",
                 (task_id, blueprint_id, agent["blueprint_version"]),
             ).fetchone()
             if task_id is not None and task is not None:
@@ -225,13 +224,40 @@ class AgentRuns:
             if preview and (task is None or preview != (task["id"], task["version"])):
                 raise HTTPException(409, "agent_next_task_changed")
             if task is None:
-                raise HTTPException(409, NO_TASK.format(names=f"system-blueprint-{blueprint_id}“ oder „{agent['name']}"))
+                raise HTTPException(409, NO_TASK.format(names=f"system-blueprint-{blueprint_id}"))
             if task_id is not None and (not self.scheduler or not self.scheduler.active_trigger(task["trigger_id"], blueprint_id)):
                 raise HTTPException(409, "agent_schedule_inactive")
             run = self._claim_run(conn, blueprint_id, request_id, task)
             if not self._commit_if_owner(conn):
                 raise HTTPException(409, WORKSPACE_BUSY)
         return self._launch(run, active, agent["blueprint_version"])
+
+    def attach_model_calls(self, conn: sqlite3.Connection, agents: list[dict]) -> None:
+        """Expose only this device's outstanding model calls."""
+        with self._calls_lock:
+            calls = self._calls.copy()
+        config = self.chat.active.config
+        own = {item["blueprint_id"]: item for item in agents}
+        for item in agents:
+            item["active_execution"] = None
+            item["next_execution"] = {"backend": config.backend, "model": config.model} if config else None
+            item["model_source"] = "host"
+            item["pending_replies"] = 0
+        for generation, (agent, backend, model) in calls.items():
+            item = own.get(agent)
+            if item is None:
+                continue
+            latest = item["last_run"]
+            if latest and latest["state"] == "running" and latest["generation"] == generation:
+                item["active_execution"] = {"backend": backend, "model": model}
+            elif conn.execute("SELECT 1 FROM device_agent_runs WHERE generation=? AND state='interrupted'",
+                              (generation,)).fetchone():
+                item["pending_replies"] += 1
+
+    def slot_status(self, conn: sqlite3.Connection) -> str:
+        if conn.execute("SELECT 1 FROM device_agent_runs WHERE state='running'").fetchone():
+            return "running"
+        return "free" if self.holds_workspace else "standby"
 
     def work_once(self, closing: threading.Event) -> None:
         """Claim one assigned task using the current profiles and the shared run slot."""
@@ -326,17 +352,6 @@ class AgentRuns:
             self._finish(run["generation"], "blocked", "agent_run_not_started", "Der Lauf konnte nicht gestartet werden.")
         return self._response(run)
 
-    def _owners(self, conn, agents: list[dict]) -> dict[str, set[int]]:
-        """Which agents each assignee name stands for."""
-        owners: dict[str, set[int]] = {}
-        for item in agents:
-            snapshot = self.store.revision(conn, item["blueprint_id"], item["blueprint_version"])["snapshot"]
-            # A title that looks like an ID must not take the tasks of the agent with that ID.
-            names = [name for name in (_norm(snapshot["title"]), _norm(snapshot["name"])) if not AGENT_ID.fullmatch(name)]
-            for alias in (item["id"], *names):
-                owners.setdefault(alias, set()).add(item["blueprint_id"])
-        return owners
-
     def _repeatable(self, conn, agents: list[dict] | None = None, *, ending: int | None = None) -> dict[int, sqlite3.Row]:
         """The last receipt of each open task the host may start again by itself, whatever their number and age.
 
@@ -352,13 +367,13 @@ class AgentRuns:
                                              WHERE n.trigger_id=a.trigger_id) AS latest
                FROM tasks t JOIN device_agent_runs r ON r.task_id=t.id
                LEFT JOIN device_agent_appointments a ON a.task_id=t.id
-               WHERE t.status='open' OR (t.id=? AND t.status='in_progress') GROUP BY t.id""", (ending,),
+               WHERE t.assignee_kind='agent' AND (t.status='open' OR (t.id=? AND t.status='in_progress'))
+               GROUP BY t.id""", (ending,),
         ).fetchall()
         rows = [row for row in rows if row["error_code"] in TEMPORARY]
         if not rows:
             return {}
         agents = self._workers(conn) if agents is None else agents
-        owners = self._owners(conn, agents)
         auto_work = {agent["blueprint_id"]: agent["auto_work"] for agent in agents}
         repeatable = {}
         for row in rows:
@@ -366,7 +381,7 @@ class AgentRuns:
             if agent not in auto_work:
                 continue
             if row["trigger_id"] is None:
-                allowed = auto_work[agent] and owners.get(_norm(row["assignee"])) == {agent}
+                allowed = auto_work[agent] and row["assignee"] == f"system-blueprint-{agent}"
             else:
                 allowed = (row["same_role"] and row["latest"] and row["assignee"] == f"system-blueprint-{agent}"
                            and row["trigger_id"] in self.enabled_triggers())
@@ -447,10 +462,11 @@ class AgentRuns:
                 if datetime.fromisoformat(plan["next_attempt_at"]) <= now}
 
     def next_tasks(self, conn, agents: list[dict], *, autonomous: bool = False) -> dict[int, sqlite3.Row]:
-        """Per agent the oldest open task of the highest priority that names it. A name two agents share names neither."""
-        owners = self._owners(conn, agents)
+        """Per agent the oldest open task of the highest priority bound to its stable ID."""
+        owners = {item["id"]: item["blueprint_id"] for item in agents}
         held: set[int] = set()
-        query = "SELECT id, version, title, priority, created_at, assignee FROM tasks WHERE status='open'"
+        query = ("SELECT id, version, title, priority, created_at, assignee FROM tasks "
+                 "WHERE status='open' AND assignee_kind='agent'")
         if autonomous:
             # Schedules start their own tasks. A task with a receipt only starts again if that is planned and due.
             query += " AND id NOT IN (SELECT task_id FROM device_agent_appointments)"
@@ -458,9 +474,9 @@ class AgentRuns:
         rows = conn.execute(query).fetchall()
         tasks: dict[int, sqlite3.Row] = {}
         for row in sorted(rows, key=lambda row: (PRIORITY_RANK[row["priority"]], row["created_at"], row["id"])):
-            ids = owners.get(_norm(row["assignee"]), ())
-            if len(ids) == 1 and row["id"] not in held:
-                tasks.setdefault(*ids, row)
+            owner = owners.get(row["assignee"])
+            if owner is not None and row["id"] not in held:
+                tasks.setdefault(owner, row)
         return tasks
 
     # -- the run -------------------------------------------------------------------------------------------
@@ -503,7 +519,15 @@ class AgentRuns:
                                 if current[key] != profile[key]:
                                     raise HTTPException(409, "agent_profile_configuration_conflict")
                     if running and not self._closing.is_set():
-                        return await ask_model(active.module, LoopbackModel(active.config, None), persona, prompt, generation)
+                        if reason := self.store.source_reason(snapshot, verify=True):
+                            raise HTTPException(409, reason)
+                        with self._calls_lock:
+                            self._calls[generation] = (run["blueprint_id"], active.config.backend, active.config.model)
+                        try:
+                            return await ask_model(active.module, LoopbackModel(active.config, None), persona, prompt, generation)
+                        finally:
+                            with self._calls_lock:
+                                self._calls.pop(generation, None)
                     return None
 
                 result = asyncio.run(asyncio.wait_for(ask_if_running(), RUN_TIMEOUT_SECONDS))
@@ -523,6 +547,8 @@ class AgentRuns:
         except asyncio.TimeoutError:
             code, text = "agent_run_timeout", "Das lokale Modell hat nicht rechtzeitig geantwortet."
         except HTTPException as exc:
+            if str(exc.detail).startswith("agent_role_source_"):
+                code, text = exc.detail, "Prüfe die Quelle und Version der Rolle, bevor du den Agenten erneut startest."
             if str(exc.detail).startswith("agent_memory_"):
                 code, text = "agent_run_memory_unavailable", "Die Merksätze des Agenten waren nicht lesbar."
         except Exception:  # The run must end in a state a person can see, whatever went wrong.

@@ -67,7 +67,7 @@ from mile201.module_actions import build_module_actions_router
 from mile201.notes import DeviceNotes, build_notes_router
 from mile201.personal_views import ROUTES as PERSONAL_ROUTES
 from mile201.personal_views import build_personal_router
-from mile201.roles import RoleLibrary, build_role_router
+from mile201.roles import RoleLibrary, build_role_router, installed_module_sources
 from mile201.routines import Routines
 from mile201.scheduler import SchedulerConfiguration, build_scheduler_router
 
@@ -89,6 +89,7 @@ class TaskCreateRequest(BaseModel):
     status: str = Field(default="open")
     priority: str = Field(default="normal")
     assignee: str = Field(default="", max_length=200)
+    assignee_kind: str | None = None
     tags: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -99,6 +100,7 @@ class TaskUpdateRequest(BaseModel):
     status: str | None = Field(default=None)
     priority: str | None = Field(default=None)
     assignee: str | None = Field(default=None, max_length=200)
+    assignee_kind: str | None = None
     tags: list[str] | None = Field(default=None)
     metadata: dict[str, Any] | None = Field(default=None)
     expected_version: int | None = Field(default=None, ge=1)
@@ -615,6 +617,11 @@ def create_app(
     store = db or Mile201DB(db_path=db_path, workspace=workspace)
     store.init()
     registry = adapters or AdapterRegistry(gui_dist_dir=dist_path)
+    installed = store.path.parent.parent if store.path.parent.name == "state" else None
+    if registry.profile == "marker":
+        source_root = installed if workspace is None or installed == Path(workspace).expanduser().resolve() else None
+        sources = installed_module_sources(source_root, {spec.module_id: spec.repo_url for spec in registry.specs})
+        registry.bind_installation(sources, dist_path, dist)
     registry.reuse_verified_gui(dist_path, dist)
     registry.sync_to_db(store)
 
@@ -653,7 +660,6 @@ def create_app(
             build_control_router(store, registry, gui_info_fn=gui_info, require_auth=require_auth, chat=chat)
         )
     blueprints = None
-    installed = store.path.parent.parent if store.path.parent.name == "state" else None
     counts_device = None
     personal_device = None
     if device_auth:
@@ -736,6 +742,7 @@ def create_app(
                 status=body.status,
                 priority=body.priority,
                 assignee=body.assignee,
+                assignee_kind=body.assignee_kind,
                 tags=body.tags,
                 metadata=body.metadata,
             )
@@ -765,6 +772,7 @@ def create_app(
                 status=body.status,
                 priority=body.priority,
                 assignee=body.assignee,
+                assignee_kind=body.assignee_kind,
                 tags=body.tags,
                 metadata=body.metadata,
                 expected_version=body.expected_version,
@@ -954,8 +962,10 @@ def create_app(
             {"method": "GET", "path": "/health", "kind": "read", "available": True, "auth": "none"},
             {"method": "GET", "path": "/api/status", "kind": "read", "available": True, "auth": "none"},
             {"method": "GET", "path": "/api/tasks", "kind": "read", "available": True, "auth": "none"},
-            {"method": "POST", "path": "/api/tasks", "kind": "write", "available": True, "auth": auth_mode},
-            {"method": "PATCH", "path": "/api/tasks/{id}", "kind": "write", "available": True, "auth": auth_mode},
+            {"method": "POST", "path": "/api/tasks", "kind": "write", "available": True, "auth": auth_mode,
+             "assignee_kinds": ["text", "agent"]},
+            {"method": "PATCH", "path": "/api/tasks/{id}", "kind": "write", "available": True, "auth": auth_mode,
+             "assignee_kinds": ["text", "agent"]},
             {"method": "GET", "path": "/api/modules", "kind": "read", "available": True, "auth": "none"},
             {"method": "GET", "path": "/api/modules/catalog", "kind": "read",
              "available": device_auth and module_actions_configured, "auth": "device-bearer"},
