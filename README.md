@@ -294,6 +294,14 @@ mile201 export-roles --workspace /path/to/workspace --output roles.json
 mile201 serve --role-library roles.json --role-library-sha256 SHA256
 ```
 
+Each role tied to a module keeps its verified source, including copies. Before
+a model call or a scheduled assignment, the host checks the registered revision
+and the original prompt again. If the source was removed, changed or cannot be
+verified, the role pauses. Its definition and chat history stay readable. Restore
+the same verified version or select a reviewed replacement. For a package without
+Git the verified export supplies the roles. Roles you write from scratch remain
+independent.
+
 **Als Entwurf verwenden** opens a role in the editor. You can also write a role of your own,
 without any module. Saving creates a private,
 versioned definition for the paired device. Earlier versions can be compared and
@@ -330,8 +338,17 @@ schedules if you switched roles before the upgrade. Back up both databases befor
 
 **Agent runs:** An agent works on one task at a time with the local chat model, without any tools.
 `Lokal starten` (`POST /api/agent-studio/blueprints/{id}/start`) takes the oldest open task of the
-highest priority whose assignee is the agent's ID (`system-blueprint-<id>`) or the name or title of its
-role (case and surrounding spaces ignored). A name that two agents of the device share names neither.
+highest priority bound to the agent's permanent ID (`system-blueprint-<id>`).
+With schema 11, set `assignee_kind` to `agent` with that ID, or `text` for a person, team or label.
+Text stays text even if an agent later takes that name. For old clients and unfinished legacy tasks the
+host resolves a name or title once across all devices, ignoring case and surrounding whitespace.
+Conflicting labels stay `ambiguous` until someone explicitly selects an ID. A change to the stored
+assignee during migration increments the task version. A rename never moves an assigned task.
+
+The owner sees the current host choice (`next_execution`) and the model actually receiving the current
+request (`active_execution`) separately at `GET /api/system/core-agents`. The shared logical `run_slot`
+can be free after a stop while the host still awaits a discarded reply (`pending_replies`). A stop
+cannot guarantee that a model server has stopped computing. A late reply cannot complete a stopped run.
 The model answers once with the saved role prompt. The task moves to `review`.
 If the prompt included notes or the scheduled task list, the answer stays in the owner's run receipt.
 Otherwise the host appends it below the agent name and time on the task. A person accepts
@@ -486,6 +503,18 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 | `POST` | `/api/backend`, `/api/model`, `/api/mode`, `/api/think`, `/api/fackel`, `/api/max_tool_rounds` | `:8000`, `:8081` | Local runtime control endpoints |
 
 ---
+
+### Check installed sources
+
+With the built-in `--profile marker`, `GET /api/modules` reports the
+`source_commit` recorded by the installer for this workspace. The host checks
+the verified provider ID, repository and revision in `ocean.install.json` at
+startup. Missing or inconsistent evidence leaves the source unknown. This field
+describes the installed revision. It does not certify local edits to a checkout.
+
+For the GUI, supply the release manifest digest with `--gui-manifest-sha256`.
+Startup and `POST /api/modules/refresh` check the same digest and all files.
+Older manifests may identify the commit without a version number.
 
 ### Install or remove a catalog module locally
 
