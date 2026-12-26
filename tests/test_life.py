@@ -205,3 +205,38 @@ def test_event_status_endpoints_are_separate_from_delete(tmp_path, monkeypatch):
         assert holder["life"].deleted == [event_id]
         assert client.post(f"/api/calendar/events/{event_id}/reopen").status_code == 404
 
+
+@pytest.mark.parametrize("disappears, expected", [(True, 404), (False, 503)])
+def test_status_open_never_creates_a_database(tmp_path, monkeypatch, disappears, expected):
+    """Simulate a move or a permissions error just as the calendar opens."""
+    from mile201 import life
+
+    workspace = tmp_path / "calendar #1"
+    workspace.mkdir()
+    target = workspace / "state" / "termine-routinen.db"
+    monkeypatch.setattr(
+        AdapterRegistry, "get_loaded_module",
+        lambda self, mod_id: SimpleNamespace(Life=_FakeLife) if mod_id == "assistant-core" else None,
+    )
+    original = sqlite3.connect
+    with local_client(create_app(workspace=workspace)) as client:
+        client.headers.update(device_headers(client))
+        event = client.post("/api/calendar/events", json=EVENT).json()["id"]
+        snapshot = target.read_bytes()
+        moved = target.with_suffix(".moved")
+
+        def open_during_change(database, *args, **kwargs):
+            if disappears:
+                target.rename(moved)
+                return original(database, *args, **kwargs)
+            raise sqlite3.OperationalError("access denied")
+
+        # Limit the injected fault to the calendar adapter. Device auth uses the same sqlite module.
+        with monkeypatch.context() as patch:
+            patch.setattr(life, "sqlite3", SimpleNamespace(
+                connect=open_during_change, Error=sqlite3.Error, OperationalError=sqlite3.OperationalError,
+            ))
+            response = client.post(f"/api/calendar/events/{event}/complete")
+        assert response.status_code == expected
+        assert target.exists() == (not disappears)
+        assert (moved if disappears else target).read_bytes() == snapshot

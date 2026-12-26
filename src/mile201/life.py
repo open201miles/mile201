@@ -82,10 +82,18 @@ class LifeStore:
         if hasattr(self._life, "set_event_status"):
             return str(self._life.set_event_status(event_id, status))
         path = Path(getattr(self._life, "path", self._db_path))
-        if not path.is_file():
-            raise KeyError(event_id)
+        # A calendar can disappear between checking its path and opening it.
+        # Let SQLite atomically require an existing file, even during a rotation.
+        try:
+            database = sqlite3.connect(f"{path.absolute().as_uri()}?mode=rw", uri=True)
+        except sqlite3.OperationalError as exc:
+            try:
+                path.stat()
+            except FileNotFoundError:
+                raise KeyError(event_id) from exc
+            raise
         now = datetime.now(timezone.utc).isoformat()
-        with closing(sqlite3.connect(path)) as conn, conn:
+        with closing(database) as conn, conn:
             if conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
             ).fetchone() is None:
