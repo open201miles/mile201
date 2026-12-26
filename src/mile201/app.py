@@ -6,6 +6,7 @@ import hmac
 import mimetypes
 import os
 import sqlite3
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -632,18 +633,43 @@ def create_app(
     require_auth = _make_auth_dependency(token)
 
     runs = routines = None
+    lifecycle = threading.Lock()
+    active = 0
+    started = False
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if runs:
-            runs.open()
-            routines.open()
+        nonlocal active, started
+        if runs is None:
+            yield
+            return
+        # The same ASGI app can serve multiple overlapping lifespan contexts
+        # on different threads. Never hold the lock across yield.
+        with lifecycle:
+            if active == 0:
+                if started:
+                    # Closed workers may still finish an old call. Never clear
+                    # their shutdown events or reuse their service identity.
+                    prepare_workers()
+                    maintenance.routines = routines
+                started = True
+                try:
+                    runs.open()
+                    routines.open()
+                except BaseException:
+                    runs.close()
+                    raise
+            active += 1
         try:
             yield
         finally:
-            if runs:
-                routines.close()
-                runs.close()
+            with lifecycle:
+                active -= 1
+                if active == 0:
+                    try:
+                        routines.close()
+                    finally:
+                        runs.close()
 
     app = FastAPI(title=title, version=RUNTIME_VERSION, lifespan=lifespan)
     _configure_common_middleware(
@@ -715,11 +741,16 @@ def create_app(
     app.include_router(build_agent_history_router(store))
     if blueprints is not None:
         memory = AgentMemory(store.path, registry)
-        runs = AgentRuns(store, blueprints, chat, memory)
-        blueprints.runner = runs
-        app.state.routines = routines = Routines(scheduler, runs)
+
+        def prepare_workers():
+            nonlocal routines, runs
+            runner = AgentRuns(store, blueprints, chat, memory)
+            app.state.routines = routines = Routines(scheduler, runner)
+            blueprints.runner = runs = runner
+
+        prepare_workers()
         maintenance = Maintenance(memory, scheduler, routines, database=store.path)
-        app.include_router(build_agent_run_router(runs))
+        app.include_router(build_agent_run_router(lambda: runs))
         app.include_router(build_agent_memory_router(blueprints, memory))
         app.include_router(build_maintenance_router(maintenance))
 

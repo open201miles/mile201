@@ -19,7 +19,7 @@ import sqlite3
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Annotated
+from typing import Annotated, Callable
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from starlette.concurrency import run_in_threadpool
@@ -819,26 +819,30 @@ class AgentRuns:
                 "finished_at": run["finished_at"], **role_dispatch.receipt(run["assignment_json"])}
 
 
-def build_agent_run_router(runs: AgentRuns) -> APIRouter:
+def build_agent_run_router(runs: AgentRuns | Callable[[], AgentRuns]) -> APIRouter:
+    # A restarted app supplies a fresh worker to its existing routes.
+    def current() -> AgentRuns:
+        return runs() if callable(runs) else runs
+
     router = APIRouter(prefix="/api/agent-studio")
 
     @router.post("/blueprints/{blueprint_id}/start")
     async def start(blueprint_id: PathID, request: Request, device: DeviceID) -> dict:
-        return await run_in_threadpool(runs.start, device, blueprint_id, await _body(request))
+        return await run_in_threadpool(current().start, device, blueprint_id, await _body(request))
 
     @router.get("/runs")
     def overview(device: DeviceID, limit: Annotated[int, Query(ge=1, le=50)] = 20,
                  offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
                  before: Annotated[str | None, Query(pattern="^[a-f0-9]{32}$")] = None,
                  task_id: Annotated[int | None, Query(ge=1, le=MAX_ID)] = None) -> dict:
-        return runs.overview(device, limit, offset, before, task_id)
+        return current().overview(device, limit, offset, before, task_id)
 
     @router.get("/blueprints/{blueprint_id}/runs/{generation}")
     def read(blueprint_id: PathID, generation: Annotated[str, Path(pattern="^[a-f0-9]{32}$")], device: DeviceID) -> dict:
-        return runs.read(device, blueprint_id, generation)
+        return current().read(device, blueprint_id, generation)
 
     @router.post("/blueprints/{blueprint_id}/runs/{generation}/stop")
     def stop(blueprint_id: PathID, generation: Annotated[str, Path(pattern="^[a-f0-9]{32}$")], device: DeviceID) -> dict:
-        return runs.stop(device, blueprint_id, generation)
+        return current().stop(device, blueprint_id, generation)
 
     return router

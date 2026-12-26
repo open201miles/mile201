@@ -2,6 +2,7 @@ import re
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
@@ -105,6 +106,72 @@ def test_pairing_code_expires_and_is_claimed_atomically(tmp_path, monkeypatch):
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(claim, ("First", "Second"))) == [201, 403]
     assert len(db.list_devices()) == 1
+
+
+@pytest.mark.parametrize("first_leaves", [True, False])
+def test_overlapping_clients_share_one_live_worker_until_last_shutdown(tmp_path, first_leaves, monkeypatch):
+    app = create_app(workspace=tmp_path)
+    entered, leave = Event(), Event()
+
+    def other_client():
+        with local_client(app) as client:
+            entered.set()
+            assert leave.wait(10)
+            assert client.get("/health").status_code == 200
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with local_client(app) as client:
+                headers = device_headers(client)
+                service = app.state.routines
+                thread = service._thread
+                assert thread.is_alive() and service.runs.holds_workspace
+                second = pool.submit(other_client)
+                assert entered.wait(10)
+                if not first_leaves:
+                    leave.set()
+                    second.result(timeout=10)
+                assert service._thread is thread and thread.is_alive()
+                assert service.runs.holds_workspace and not service._closed.is_set()
+                assert not service.runs._closing.is_set()
+            if first_leaves:
+                assert service._thread is thread and thread.is_alive()
+                assert service.runs.holds_workspace and not service._closed.is_set()
+                assert not service.runs._closing.is_set()
+        finally:
+            leave.set()
+        second.result(timeout=10)
+    assert not thread.is_alive() and not service.runs.holds_workspace
+
+    # Re-entering the same app must not revive closed workers or reuse their stop flags.
+    def stale(*_args):
+        pytest.fail("the router still targets the previous worker")
+
+    monkeypatch.setattr(service.runs, "overview", stale)
+    with local_client(app) as again:
+        current = app.state.routines
+        assert current._thread.is_alive() and current.runs.holds_workspace
+        assert current.runs is app.state.blueprints.runner
+        assert current.runs is not service.runs and service._closed.is_set()
+        assert current.scheduler.routines is current
+        assert again.get("/api/agent-studio/runs", headers=headers).status_code == 200
+    assert not current._thread.is_alive() and not current.runs.holds_workspace
+
+
+def test_failed_routine_start_releases_workspace_and_can_be_retried(tmp_path, monkeypatch):
+    app = create_app(workspace=tmp_path)
+    service = app.state.routines
+
+    def fail():
+        raise RuntimeError("fixture failed to start")
+
+    monkeypatch.setattr(service, "open", fail)
+    with pytest.raises(RuntimeError, match="fixture failed to start"), local_client(app):
+        pytest.fail("startup should not succeed")
+    assert not service.runs.holds_workspace
+    with local_client(app):
+        assert app.state.routines.runs.holds_workspace
+        assert app.state.routines._thread.is_alive()
 
 
 def test_device_ids_partition_native_and_legacy_chat_even_after_restart(tmp_path):
