@@ -130,9 +130,11 @@ def _role_source(library: RoleLibrary, payload: dict) -> dict:
         "source_revision": role["source_revision"], "repository": role["repository"],
         "prompt_path": role["prompt"], "prompt_sha256": _sha256(role["prompt_text"]),
     }
+    if "skill_id" in role:
+        source.update({key: role[key] for key in ("skill_id", "component_id", "skill_sha256")})
     # The shipped editor checks this envelope including its literal null revision.
     origin = {
-        "schema": ORIGIN_SCHEMA, "source": "module_manifest_role",
+        "schema": ORIGIN_SCHEMA, "source": role.get("source", "module_manifest_role"),
         "module_id": role["module_id"], "role_id": role["role_id"],
         "source_revision": payload["module_role_origin"].get("source_revision"),
     }
