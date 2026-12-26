@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
+from mile201 import role_dispatch
 from mile201.adapters import AdapterRegistry
 from mile201.blueprints import ROLE_SLOT, BlueprintStore
 from mile201.db import Mile201DB
@@ -489,8 +490,23 @@ def build_gui_chat_router(
             persona, route = await run_in_threadpool(compose, blueprints.library, role["snapshot"], body.prompt)
             if reason := model_reason({}, persona, active.config, active.module):
                 raise HTTPException(409, reason)
-        await run_in_threadpool(confirm_access, request, slot, role)
-        result = await ask_model(active.module, active.provider, persona, body.prompt, body.chat_id, history)
+        assignment = None
+        if role:
+            assignment = await run_in_threadpool(
+                role_dispatch.appoint, role["snapshot"], route, active.config, body.prompt,
+                agent=slot, task="chat", session=body.chat_id,
+            )
+        ending = "error"
+        try:
+            await run_in_threadpool(confirm_access, request, slot, role)
+            result = await ask_model(active.module, active.provider, persona, body.prompt, body.chat_id, history)
+            ending = "completed" if result.ok else "error"
+        except asyncio.CancelledError:
+            ending = "interrupted"
+            raise
+        finally:
+            if assignment:
+                assignment.close(ending)
         if not result.ok:
             if result.status == "tool_limit":
                 raise HTTPException(502, "gui_chat_model_requested_tools")
@@ -503,6 +519,7 @@ def build_gui_chat_router(
             raise HTTPException(503, "gui_chat_store_unavailable") from exc
         if not saved:
             raise HTTPException(409, "gui_chat_concurrent_turn")
-        return {"ok": True, "chat_id": body.chat_id, "answer": result.answer, **({"route": route} if route else {})}
+        return {"ok": True, "chat_id": body.chat_id, "answer": result.answer, **({"route": route} if route else {}),
+                **({"role_assignment": assignment.evidence} if assignment else {})}
 
     return router

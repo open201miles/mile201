@@ -465,6 +465,26 @@ eine passende Sicherung wieder her. Eine neuere Datenbank erfordert einen neuere
 Die Agentenseite liest die Profile über `GET /api/system/core-agents`. Die stabile ID
 `system-blueprint-{Nummer}` bezeichnet einen Agenten auf seinem gekoppelten Gerät.
 
+### Nachsehen, welche Rolle den Auftrag übernommen hat
+
+Bei einer installierten Rolle erhält das zugehörige Gerät mit der Chatantwort den Beleg
+`role_assignment`. Bei Aufgaben findest du den Beleg im einzelnen Lauf und im Verlauf unter
+`GET /api/agent-studio/runs`. Ab Schema 13 speichert der Host für den Lauf die Quelle, ihre
+Git-Revision, den Auswahlgrund, die Kennung der Besetzung, den Anbieter, das Modell und die
+Komponenten für Besetzung und Modellwahl. Gespräch, Anweisungen und private Merksätze bleiben
+außerhalb des Belegs. Ältere Läufe haben keinen Beleg. Andere gekoppelte Geräte sehen weiter
+den gemeinsamen Laufstatus.
+
+Die Voreinstellung `MILE201_ROLE_DISPATCH=host` verwendet direkt das ausgewählte lokale Modell.
+Für die zusätzliche Prüfung installierst du vertrauenswürdige Fassungen von `agents-heart` und
+`clutch-router` in der Hostumgebung mit Python ab 3.11 und startest den Host mit
+`MILE201_ROLE_DISPATCH=installed`. Geprüft wurden agents-heart 0.2.0 und clutch-router 0.6.3.
+Der Importname von clutch-router ist `clutch`. Die Modellwahl erhält die aktuelle Anfrage ohne
+Merksätze, Gesprächsverlauf oder ergänzende Terminangaben. Zur Auswahl steht ausschließlich das
+bereits am Host eingestellte Modell. Bei einer fehlenden Komponente oder einer ungültigen
+Besetzung bricht der Auftrag mit `agent_role_dispatch_unavailable` ab. Prüfe dann die Installation
+und starte den Host neu. Die Einstellung erteilt keine Werkzeugrechte.
+
 ### Einen einzelnen Lesezugriff anbieten
 
 Ein vertrauenswürdiger Host kann über `app.state.skill_actions.approve(...)` eine feste Leseaktion

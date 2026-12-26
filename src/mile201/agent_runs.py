@@ -12,6 +12,7 @@ through the task. A stop by the owner ends it, and a run that began too long ago
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import sqlite3
@@ -23,6 +24,7 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from starlette.concurrency import run_in_threadpool
 
+from mile201 import role_dispatch
 from mile201.agent_memory import AgentMemory
 from mile201.agent_profiles import _configuration_version
 from mile201.blueprints import MAX_ID, BlueprintStore, DeviceID, PathID, _body, _expected
@@ -333,7 +335,7 @@ class AgentRuns:
     def _claim_run(self, conn, blueprint_id: int, request_id: str, task) -> dict:
         run = {"generation": uuid.uuid4().hex, "service_instance": self.instance, "blueprint_id": blueprint_id,
                "start_request_id": request_id, "task_id": task["id"], "state": "running", "error_code": None,
-               "result": None, "started_at": _utc_now(), "finished_at": None}
+               "result": None, "started_at": _utc_now(), "finished_at": None, "assignment_json": None}
         try:
             conn.execute(f"INSERT INTO device_agent_runs VALUES ({','.join('?' * len(run))})", tuple(run.values()))
         except sqlite3.IntegrityError as exc:
@@ -505,33 +507,62 @@ class AgentRuns:
                 protected = bool(notes or extra)
             prompt = f"{task['title']}\n\n{description}{extra}".strip()
             # Private context must never steer the choice of specialist or installed skill.
-            persona, _ = compose(self.store.library, snapshot, f"{task['title']}\n\n{description}")
+            dispatch_text = f"{task['title']}\n\n{description}"
+            persona, route = compose(self.store.library, snapshot, dispatch_text)
             persona += notes
             runtime = active.module.ChatRuntime  # The task text is never cut to fit: too long is a reason to block.
             if len(prompt) > getattr(runtime, "MAX_MESSAGE_CHARS", 16_000) or len(persona) + len(prompt) + 2_000 > runtime.MAX_CONTEXT_CHARS:
                 code, text = "agent_run_task_too_long", "Die Aufgabe ist für das Modell zu lang. Kürze den Text oder teile die Aufgabe."
             else:
                 async def ask_if_running():
-                    with self.store.transaction() as conn:
-                        running = conn.execute(
-                            "SELECT 1 FROM device_agent_runs WHERE generation=? AND state='running'", (generation,),
-                        ).fetchone()
-                        if running:
+                    if self._closing.is_set():
+                        return None
+                    assignment = role_dispatch.appoint(
+                        snapshot, route, active.config, dispatch_text, agent=f"system-blueprint-{run['blueprint_id']}",
+                        task=run["task_id"], session=generation,
+                    )
+                    ending = "error"
+                    try:
+                        # Provider selection can take time. A stopped run or a revoked source must not reach the model.
+                        if reason := self.store.source_reason(snapshot, verify=True):
+                            raise HTTPException(409, reason)
+                        with self.store.transaction() as conn:
+                            if self._closing.is_set() or not conn.execute(
+                                "SELECT 1 FROM device_agent_runs WHERE generation=? AND state='running'", (generation,),
+                            ).fetchone():
+                                ending = "interrupted"
+                                return None
                             current = self.store.active_profile(conn, run["blueprint_id"])
                             for key in ("device_id", "blueprint_version", "memory_mode", "allow_task_context"):
                                 if current[key] != profile[key]:
                                     raise HTTPException(409, "agent_profile_configuration_conflict")
-                    if running and not self._closing.is_set():
-                        if reason := self.store.source_reason(snapshot, verify=True):
-                            raise HTTPException(409, reason)
+                            if assignment:
+                                conn.execute(
+                                    "UPDATE device_agent_runs SET assignment_json=? WHERE generation=? AND state='running'",
+                                    (json.dumps(assignment.evidence), generation),
+                                )
                         with self._calls_lock:
                             self._calls[generation] = (run["blueprint_id"], active.config.backend, active.config.model)
                         try:
-                            return await ask_model(active.module, LoopbackModel(active.config, None), persona, prompt, generation)
+                            reply = await ask_model(active.module, LoopbackModel(active.config, None), persona, prompt, generation)
                         finally:
                             with self._calls_lock:
                                 self._calls.pop(generation, None)
-                    return None
+                        if assignment:
+                            with self.store.transaction() as conn:
+                                if self._closing.is_set() or not conn.execute(
+                                    "SELECT 1 FROM device_agent_runs WHERE generation=? AND state='running'", (generation,),
+                                ).fetchone():
+                                    ending = "interrupted"
+                                    return None
+                        ending = "completed" if reply.ok else "error"
+                        return reply
+                    except asyncio.CancelledError:
+                        ending = "interrupted"
+                        raise
+                    finally:
+                        if assignment:
+                            assignment.close(ending)
 
                 result = asyncio.run(asyncio.wait_for(ask_if_running(), RUN_TIMEOUT_SECONDS))
                 if result is None:
@@ -552,6 +583,8 @@ class AgentRuns:
         except HTTPException as exc:
             if str(exc.detail).startswith("agent_role_source_"):
                 code, text = exc.detail, "Prüfe die Quelle und Version der Rolle, bevor du den Agenten erneut startest."
+            if exc.detail == "agent_role_dispatch_unavailable":
+                code, text = exc.detail, "Die Rollensteuerung ist nicht verfügbar. Prüfe die installierten Komponenten."
             if str(exc.detail).startswith("agent_route_"):
                 code, text = exc.detail, "Wähle die Fachrolle ausdrücklich oder teile die Aufgabe auf."
             if str(exc.detail).startswith("agent_memory_"):
@@ -730,6 +763,7 @@ class AgentRuns:
                     WHERE b.deleted=0 AND d.revoked_at IS NULL ORDER BY b.id""", (device,)).fetchall()
             rows = conn.execute(
                 f"""SELECT r.generation, r.blueprint_id, r.task_id, r.state, r.error_code, r.started_at, r.finished_at,
+                           r.assignment_json,
                            {AGENT_NAME} AS agent_name, b.device_id=? AS own, t.title AS task_title, t.status AS task_status,
                            (SELECT count(*) FROM device_agent_runs e WHERE e.task_id=r.task_id AND e.rowid<=r.rowid) AS attempt
                     FROM device_agent_runs r JOIN device_blueprints b ON b.id=r.blueprint_id
@@ -751,6 +785,7 @@ class AgentRuns:
             "task_title": row["task_title"], "task_status": row["task_status"], "state": row["state"],
             "reason_code": row["error_code"], "started_at": row["started_at"], "ended_at": row["finished_at"],
             "attempt": row["attempt"], "next_attempt_at": next_attempt(row),
+            **(role_dispatch.receipt(row["assignment_json"]) if row["own"] else {}),
         } for row in rows[:limit]], "has_more": len(rows) > limit}
 
     def _agent_entry(self, conn, row, active: ActiveChat) -> dict:
@@ -781,7 +816,7 @@ class AgentRuns:
         if run is None:
             raise HTTPException(404, "agent_run_not_found")
         return {**self._response(run), "result": run["result"], "started_at": run["started_at"],
-                "finished_at": run["finished_at"]}
+                "finished_at": run["finished_at"], **role_dispatch.receipt(run["assignment_json"])}
 
 
 def build_agent_run_router(runs: AgentRuns) -> APIRouter:

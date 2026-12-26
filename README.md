@@ -458,6 +458,23 @@ a newer host.
 The agents page reads profiles from `GET /api/system/core-agents`. Use the stable ID
 `system-blueprint-{number}` to address one agent on its paired device.
 
+### Check which role handled a request
+
+When an installed role answers, its owning device gets a `role_assignment` in the chat response.
+For a task, read the run or its entry in `GET /api/agent-studio/runs`. Schema 13 keeps the
+source reference, Git revision, choice reason, assignment ID, backend, model, controller and
+selector with the run. The receipt excludes the conversation, instructions and private notes.
+Older runs have no receipt. Other paired devices still see the shared run status.
+
+The default `MILE201_ROLE_DISPATCH=host` uses the selected local model directly. To require
+the external libraries, install trusted builds of `agents-heart` and `clutch-router` in the
+host environment on Python 3.11 or newer and start with `MILE201_ROLE_DISPATCH=installed`.
+Tested with agents-heart 0.2.0 and clutch-router 0.6.3. The latter imports as `clutch`.
+The selector receives the current request without private memory, conversation history or
+scheduled context. Its only candidate is the model already selected on the host. A missing
+provider or invalid assignment stops the request with `agent_role_dispatch_unavailable`.
+Check the installation and restart the host. Changing the setting grants no tool access.
+
 ### Offer a single skill read
 
 A trusted native host can offer a preconfigured read for a bound skill role via
