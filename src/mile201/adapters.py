@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import unquote, urlsplit
 
-from mile201.db import Mile201DB
+from mile201.db import Mile201DB, ModuleUpdate
 from mile201.gui_dist import GuiDistError, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
 
 _LEGACY_NAMESPACE = "ell" + "mos"
@@ -946,7 +946,7 @@ class AdapterRegistry:
 
     def sync_to_db(self, db: Mile201DB) -> list[dict[str, Any]]:
         statuses = self.probe_all()
-        persisted: list[dict[str, Any]] = []
+        updates = []
         for item in statuses:
             spec = self._specs[item.module_id]
             package_name = item.package_name
@@ -954,7 +954,7 @@ class AdapterRegistry:
                 package_name = item.import_name or (
                     spec.dist_candidates[0] if spec.dist_candidates else spec.module_id
                 )
-            row = db.upsert_module(
+            update = ModuleUpdate(
                 module_id=item.module_id,
                 kind=spec.module_kind,
                 package_name=package_name,
@@ -976,8 +976,8 @@ class AdapterRegistry:
                     "source_commit": spec.source_commit or None,
                 },
             )
-            persisted.append(row)
-        return persisted
+            updates.append(update)
+        return db.upsert_modules(updates)
 
     def run_chat_turn(
         self,

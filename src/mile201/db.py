@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -298,6 +299,18 @@ def _row_to_module(row: sqlite3.Row) -> dict[str, Any]:
         "detail": _loads_json(row["detail_json"], {}),
         "updated_at": row["updated_at"],
     }
+
+
+@dataclass(frozen=True)
+class ModuleUpdate:
+    module_id: str
+    kind: str
+    package_name: str
+    version: str
+    enabled: bool
+    status: str
+    capabilities: list[str] | None
+    detail: dict[str, Any] | None
 
 
 class DatabaseSchemaError(RuntimeError):
@@ -1036,39 +1049,45 @@ class Mile201DB:
         capabilities: list[str] | None = None,
         detail: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        now = _utc_now()
+        update = ModuleUpdate(module_id, kind, package_name, version, enabled, status, capabilities, detail)
+        return self.upsert_modules([update])[0]
+
+    def upsert_modules(self, updates: list[ModuleUpdate]) -> list[dict[str, Any]]:
+        """Publish one completed probe set atomically, retaining registry order."""
+        if not updates:
+            return []
+        values = [
+            (item.module_id, item.kind, item.package_name, item.version, int(bool(item.enabled)), item.status,
+             json.dumps(list(item.capabilities or []), ensure_ascii=False),
+             json.dumps(dict(item.detail or {}), ensure_ascii=False))
+            for item in updates
+        ]
+        rows = []
         with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO modules (
-                    id, kind, package_name, version, enabled, status,
-                    capabilities_json, detail_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    kind = excluded.kind,
-                    package_name = excluded.package_name,
-                    version = excluded.version,
-                    enabled = excluded.enabled,
-                    status = excluded.status,
-                    capabilities_json = excluded.capabilities_json,
-                    detail_json = excluded.detail_json,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    module_id,
-                    kind,
-                    package_name,
-                    version,
-                    1 if enabled else 0,
-                    status,
-                    json.dumps(list(capabilities or []), ensure_ascii=False),
-                    json.dumps(dict(detail or {}), ensure_ascii=False),
-                    now,
-                ),
-            )
-            row = conn.execute("SELECT * FROM modules WHERE id = ?", (module_id,)).fetchone()
-        assert row is not None
-        return _row_to_module(row)
+            now = _utc_now()
+            for params in values:
+                conn.execute(
+                    """
+                    INSERT INTO modules (
+                        id, kind, package_name, version, enabled, status,
+                        capabilities_json, detail_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        kind = excluded.kind,
+                        package_name = excluded.package_name,
+                        version = excluded.version,
+                        enabled = excluded.enabled,
+                        status = excluded.status,
+                        capabilities_json = excluded.capabilities_json,
+                        detail_json = excluded.detail_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (*params, now),
+                )
+                row = conn.execute("SELECT * FROM modules WHERE id = ?", (params[0],)).fetchone()
+                assert row is not None
+                rows.append(_row_to_module(row))
+        return rows
 
     def list_modules(self) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
