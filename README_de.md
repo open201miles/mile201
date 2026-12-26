@@ -481,6 +481,20 @@ Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte
 
 ---
 
+### Installierte Quellen prüfen
+
+Mit dem integrierten Profil `--profile marker` zeigt `GET /api/modules` unter
+`source_commit` den vom Installer erfassten Stand dieses Arbeitsbereichs.
+Beim Start gleicht der Host die bestätigte Anbieterkennung, das Repository
+und den Commit in `ocean.install.json` ab. Fehlen Nachweise oder widersprechen
+sie sich, bleibt die Quelle unbekannt. Die Angabe beschreibt den installierten
+Stand. Lokale Änderungen am Quelltext erfordern eine eigene Prüfung.
+
+Übergib für die Oberfläche die Prüfsumme des veröffentlichten Manifests mit
+`--gui-manifest-sha256`. Beim Start und bei `POST /api/modules/refresh` prüft
+der Host dieselbe Summe und sämtliche Dateien. Bei älteren Manifesten kann
+die Versionsnummer fehlen, obwohl der Commit bekannt ist.
+
 ### Ein Katalogmodul lokal installieren oder entfernen
 
 Setze `MILE201_MODULE_INSTALLER_CONFIG` auf eine lokale UTF-8-JSON-Datei mit

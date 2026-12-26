@@ -478,6 +478,18 @@ When running `mile201 serve`, the runtime exposes real, database-backed read and
 
 ---
 
+### Check installed sources
+
+With the built-in `--profile marker`, `GET /api/modules` reports the
+`source_commit` recorded by the installer for this workspace. The host checks
+the verified provider ID, repository and revision in `ocean.install.json` at
+startup. Missing or inconsistent evidence leaves the source unknown. This field
+describes the installed revision. It does not certify local edits to a checkout.
+
+For the GUI, supply the release manifest digest with `--gui-manifest-sha256`.
+Startup and `POST /api/modules/refresh` check the same digest and all files.
+Older manifests may identify the commit without a version number.
+
 ### Install or remove a catalog module locally
 
 Set `MILE201_MODULE_INSTALLER_CONFIG` to a local UTF-8 JSON file with three
