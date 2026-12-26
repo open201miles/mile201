@@ -212,6 +212,36 @@ Existing API-only clients can use an explicitly enabled
 This mode requires the shared Bearer on reads and writes and starts only
 without a GUI distribution.
 
+## Calendar and routine exchange
+
+On a paired device, use the signed-in workspace origin. Save the downloads locally and
+protect them like the calendar itself. These are manual transfers, without background sync.
+
+- For UpToday, save `/api/calendar/export?format=ics&view=month&date=2027-03-01`
+  as an ICS file and use its calendar import. Choose your own date. Appointments
+  keep their local wall time. A due routine is an all-day entry with a stable UID per
+  routine and local due date. Repeating an import updates matching UIDs. Older random
+  UIDs cannot be matched retrospectively. Check old imports first.
+- For Routinika Desktop, save `/api/routines/export` as `routinika-bundle-v1.json`.
+  Back up the destination before importing. A repeat import replaces matching library
+  entries **and their steps**. It does not merge local edits. The file contains names,
+  descriptions, recurrence and active flags. It omits agent assignments, completion
+  history, next due dates, steps, settings and attachments. Quarters and half years
+  use monthly intervals of three and six. Unsupported fixed days or multipliers outside
+  the desktop range 1–365 return HTTP 422 instead of silently changing the schedule.
+
+Use an assistant-core revision with `Life.prepare_exchange` for both transfers.
+Older libraries retain their old calendar behavior and the bundle route returns 503.
+For an existing routine database, stop the host, back up `state/termine-routinen.db`
+and run the following in the host environment, from the workspace directory.
+Then restart the host. This explicit transaction adds missing anonymous routine IDs
+and can be repeated. Exports never run it. Missing preparation returns HTTP 409.
+
+```python
+from assistant_core import Life
+print(Life("state/termine-routinen.db").prepare_exchange())
+```
+
 ## Notes and schedules
 
 Two pages of the shared GUI use optional libraries. Install the tested versions
