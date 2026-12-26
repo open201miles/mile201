@@ -22,6 +22,7 @@ from mile201.adapters import AdapterRegistry
 from mile201.blueprints import ROLE_SLOT, BlueprintStore
 from mile201.db import Mile201DB
 from mile201.device_auth import LOOPBACK_HOSTS, device_session_id, request_device_id
+from mile201.role_composition import DYNAMIC_SLOT, compose, dynamic_chat
 
 SLOT = "buddha_chat"  # Default slot in the shared GUI's chat page.
 CHAT_ID_PATTERN = re.compile(r"slot:([A-Za-z0-9_-]{1,80}):[a-f0-9]{32}")
@@ -323,6 +324,9 @@ def build_gui_chat_router(
         """Load the saved role version a chat slot names. The default slot has no role."""
         if slot == SLOT:
             return None
+        if DYNAMIC_SLOT.fullmatch(slot) and blueprints is not None:
+            # Completed turns are addressed by the owning device and original slot, even after removal.
+            return None if include_deleted else dynamic_chat(blueprints.library, slot)
         role = ROLE_SLOT.fullmatch(slot)
         if role is None or blueprints is None:
             raise HTTPException(422, "gui_chat_slot_not_configured")
@@ -432,7 +436,15 @@ def build_gui_chat_router(
             await run_in_threadpool(read_history, device_session_id(request, chat_id), binding_for(active.config))
             if not await active.provider.probe():
                 reason = "gui_chat_model_unavailable"
+        context = {}
+        if role:
+            snapshot = role["snapshot"]
+            sources = [item["id"] for item in snapshot.get("role_bindings", [])]
+            if direct := snapshot.get("direct_source"):
+                sources.append(direct)
+            context = {"role_context": {"title": snapshot["title"], "sources": sources}}
         return {
+            **context,
             "ok": reason is None,
             "chat_id": chat_id,
             "readiness_state": "ready" if reason is None else "unavailable",
@@ -462,7 +474,13 @@ def build_gui_chat_router(
             for turn in turns
             for speaker, column in (("user", "prompt"), ("assistant", "answer"))
         ]
-        persona = role["snapshot"]["persona_prompt"] if role else ""
+        persona, route = "", None
+        if role:
+            persona, route = await run_in_threadpool(compose, blueprints.library, role["snapshot"], body.prompt)
+            if reason := model_reason({}, persona, active.config, active.module):
+                raise HTTPException(409, reason)
+            if reason := await run_in_threadpool(blueprints.source_reason, role["snapshot"], verify=True):
+                raise HTTPException(409, reason)
         result = await ask_model(active.module, active.provider, persona, body.prompt, body.chat_id, history)
         if not result.ok:
             if result.status == "tool_limit":
@@ -476,6 +494,6 @@ def build_gui_chat_router(
             raise HTTPException(503, "gui_chat_store_unavailable") from exc
         if not saved:
             raise HTTPException(409, "gui_chat_concurrent_turn")
-        return {"ok": True, "chat_id": body.chat_id, "answer": result.answer}
+        return {"ok": True, "chat_id": body.chat_id, "answer": result.answer, **({"route": route} if route else {})}
 
     return router

@@ -28,6 +28,7 @@ from mile201.agent_profiles import _configuration_version
 from mile201.blueprints import MAX_ID, BlueprintStore, DeviceID, PathID, _body, _expected
 from mile201.db import TASK_DESCRIPTION_LIMIT, Mile201DB, _row_to_task, _utc_now
 from mile201.gui_chat import ActiveChat, ChatProvider, LoopbackModel, ask_model, model_reason
+from mile201.role_composition import compose
 
 RUN_SCHEMA = "bach.worker-execution.v1"
 RUNS_SCHEMA = "mile201.agent-runs.v1"
@@ -468,7 +469,9 @@ class AgentRuns:
                     notes = self.memory.prompt(run["blueprint_id"], device=profile["device_id"], mode=profile["memory_mode"])
                 protected = bool(notes or extra)
             prompt = f"{task['title']}\n\n{description}{extra}".strip()
-            persona = snapshot["persona_prompt"] + notes
+            # Private context must never steer the choice of specialist or installed skill.
+            persona, _ = compose(self.store.library, snapshot, f"{task['title']}\n\n{description}")
+            persona += notes
             runtime = active.module.ChatRuntime  # The task text is never cut to fit: too long is a reason to block.
             if len(prompt) > getattr(runtime, "MAX_MESSAGE_CHARS", 16_000) or len(persona) + len(prompt) + 2_000 > runtime.MAX_CONTEXT_CHARS:
                 code, text = "agent_run_task_too_long", "Die Aufgabe ist für das Modell zu lang. Kürze den Text oder teile die Aufgabe."
@@ -508,6 +511,8 @@ class AgentRuns:
         except HTTPException as exc:
             if str(exc.detail).startswith("agent_role_source_"):
                 code, text = exc.detail, "Prüfe die Quelle und Version der Rolle, bevor du den Agenten erneut startest."
+            if str(exc.detail).startswith("agent_route_"):
+                code, text = exc.detail, "Wähle die Fachrolle ausdrücklich oder teile die Aufgabe auf."
             if str(exc.detail).startswith("agent_memory_"):
                 code, text = "agent_run_memory_unavailable", "Die Merksätze des Agenten waren nicht lesbar."
         except Exception:  # The run must end in a state a person can see, whatever went wrong.
