@@ -217,6 +217,23 @@ def test_confirmation_binding_and_expiry(api, monkeypatch):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("action", ["install", "remove"])
+def test_new_placement_guard_invalidates_preview_without_disclosing_paths(api, action):
+    client, headers, calls, state, refreshes = api
+    base = f"/api/modules/{action}"
+    payload = _preview(client, headers, action)
+    state["exit"] = 7
+    changed = client.post(base + "/apply", json=payload, headers=headers)
+    assert changed.status_code == 409 and changed.json()["detail"] == "module_placement_protected"
+    replay = client.post(base + "/apply", json=payload, headers=headers)
+    assert replay.status_code == 409 and replay.json()["detail"] == "module_preview_invalid_or_expired"
+    assert len(calls) == 2 and not refreshes
+    state["preview_exit"] = 7
+    denied = client.post(base + "/preview", json={"catalog_id": CATALOG_ID}, headers=headers)
+    assert denied.status_code == 422 and denied.json()["detail"] == "module_placement_protected"
+    assert len(calls) == 3 and not refreshes
+
+
 def test_pin_changed_before_apply(api):
     client, headers, calls, state, refreshes = api
     payload = _preview(client, headers)

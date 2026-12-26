@@ -160,6 +160,9 @@ def _run_installer(
                 422 if returncode in (2, 3) else 500,
                 message or "module_installer_failed",
             )
+        if returncode == 7:
+            # A required placement or changed workspace can invalidate a previously valid preview.
+            raise HTTPException(409 if expected_commit is not None else 422, "module_placement_protected")
         code = {2: 400, 3: 422, 6: 423, 10: 409}.get(returncode, 500)
         raise HTTPException(code, report if isinstance(report, dict) else "module_installer_failed")
     if action == "list":
