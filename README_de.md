@@ -423,8 +423,28 @@ eine passende Sicherung wieder her. Eine neuere Datenbank erfordert einen neuere
 - Eine Rolle mit laufendem Agenten lässt sich nicht löschen (`409 agent_run_active`). Solange kein Lauf
   aktiv ist, meldet der Agent `deletable: true`. `POST /api/slots` lehnt Agenten-IDs ab (`422`).
 
-Die Agentenseite der GUI führt die Profile über `GET /api/slots` auf, mit ihrer ID.
-Die GUI 0.2.45 hat noch keine Schaltfläche für den Rollenchat.
+Die Agentenseite liest die Profile über `GET /api/system/core-agents`. Die stabile ID
+`system-blueprint-{Nummer}` bezeichnet einen Agenten auf seinem gekoppelten Gerät.
+
+### Einen einzelnen Lesezugriff anbieten
+
+Ein vertrauenswürdiger Host kann über `app.state.skill_actions.approve(...)` eine feste Leseaktion
+für eine gebundene Skill-Rolle anbieten. Dazu übergibt er die ID des berechtigten Geräts, die ID
+der Vorlage, Profil- und Vorlagenversion, Quelle, Revision, zulässigen Modus und Anbieter,
+eine kurze Bezeichnung und eine geprüfte Python-Funktion. Die Funktion erhält nur die geprüfte
+Anleitung dieser Rolle. Sie muss die Laufzeit begrenzen, sich auf den benannten Lesezugriff
+beschränken und einen der Werte `idle`, `ready`, `pending`, `available`, `unavailable` oder `ok`
+zurückgeben. Die Besetzung benötigt eine vertrauenswürdige Installation von `agents-heart`.
+Der Server bietet von sich aus keine Leseaktionen an. Modelle, Rollentexte und HTTP-Clients
+können keine Funktionen registrieren. Die Funktion läuft im Hostprozess mit dessen Rechten.
+
+Auf dem berechtigten Gerät liefert `GET /api/agents/{id}/skill-actions` Angebote und letzte Belege.
+Bestätige die gewählte Aktion einmal per `POST` an dieselbe Adresse mit
+`{"approval_id":"<ID aus pending>","confirm":true}`. Angebote verfallen nach fünf Minuten.
+Solange ein Angebot offen ist, kann der Host es über `revoke(approval_id)` zurückziehen.
+Prüfe bei einer verlorenen Antwort zuerst den Beleg. Auch bei unbestätigtem Abschluss kann
+die Leseaktion bereits erfolgt sein. Der Prozess hält alle Angebote und geräteübergreifend
+die letzten 256 Belege im Arbeitsspeicher. Beim Neustart verfallen sie.
 
 ## HTTP- und Control-APIs
 

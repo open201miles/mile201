@@ -422,8 +422,26 @@ a newer host.
 - A role with a running agent cannot be deleted (`409 agent_run_active`). While no run is active the
   agent reports `deletable: true`. `POST /api/slots` refuses agent IDs (`422`).
 
-The agents page of the GUI lists the profiles through `GET /api/slots`, by ID.
-GUI 0.2.45 has no button for the role chat yet.
+The agents page reads profiles from `GET /api/system/core-agents`. Use the stable ID
+`system-blueprint-{number}` to address one agent on its paired device.
+
+### Offer a single skill read
+
+A trusted native host can offer a preconfigured read for a bound skill role via
+`app.state.skill_actions.approve(...)`. The host supplies the owner device ID, blueprint ID,
+profile and blueprint versions, source reference, revision, allowed mode and provider, a short label,
+and a reviewed Python reader. The reader receives only the verified instructions for that role.
+It must implement its own timeout, restrict the operation to the named read and return one of
+`idle`, `ready`, `pending`, `available`, `unavailable` or `ok`. Run with a trusted installation of
+`agents-heart` for the assignment. The built-in server registers no readers. Models, prompts and
+HTTP clients cannot register them. A reader runs in the host process with its privileges.
+
+On the owner device, `GET /api/agents/{id}/skill-actions` lists pending offers and recent receipts.
+Confirm the exact offer once using `POST` to the same path with
+`{"approval_id":"<id from pending>","confirm":true}`. Offers expire in five minutes.
+The host can call `revoke(approval_id)` while an offer is pending. Recheck the receipt after a
+lost reply. An unconfirmed completion may already have performed the read. All offers and the
+last 256 receipts across devices live in this process only. Restarting clears them.
 
 ## HTTP & Control APIs
 
