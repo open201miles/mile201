@@ -64,7 +64,7 @@ from mile201.gui_chat import SLOT as CHAT_SLOT
 from mile201.gui_dist import MANIFEST, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
 from mile201.life import ROUTES as LIFE_ROUTES
 from mile201.life import LifeStore, build_life_router
-from mile201.maintenance import BACKUP_MISSING, Maintenance, build_maintenance_router
+from mile201.maintenance import Maintenance, build_maintenance_router
 from mile201.module_actions import build_module_actions_router
 from mile201.notes import DeviceNotes, build_notes_router
 from mile201.personal_summaries import build_summary_router, summary_grants, summary_reason
@@ -625,7 +625,7 @@ def create_app(
     if registry.profile == "marker":
         source_root = installed if workspace is None or installed == Path(workspace).expanduser().resolve() else None
         sources = installed_module_sources(source_root, {spec.module_id: spec.repo_url for spec in registry.specs})
-        registry.bind_installation(sources, dist_path, dist)
+        registry.bind_installation(sources, dist_path, dist, workspace=source_root)
     registry.reuse_verified_gui(dist_path, dist)
     registry.sync_to_db(store)
 
@@ -718,7 +718,7 @@ def create_app(
         runs = AgentRuns(store, blueprints, chat, memory)
         blueprints.runner = runs
         app.state.routines = routines = Routines(scheduler, runs)
-        maintenance = Maintenance(memory, scheduler, routines)
+        maintenance = Maintenance(memory, scheduler, routines, database=store.path)
         app.include_router(build_agent_run_router(runs))
         app.include_router(build_agent_memory_router(blueprints, memory))
         app.include_router(build_maintenance_router(maintenance))
@@ -1060,13 +1060,14 @@ def create_app(
                               "available": life.bundle_reason is None, "auth": auth_mode,
                               "reason_code": life.bundle_reason})
             memory_reason = maintenance.memory_reason
+            backup_reason = maintenance.wartung_status()["error"]
             maintenance_missing = [
-                item for item in (memory_reason, scheduler_reason, BACKUP_MISSING) if item
+                item for item in (memory_reason, scheduler_reason, backup_reason) if item
             ]
             pages.append({
                 "id": "maintenance",
                 "path": "/maintenance",
-                "status": "configured" if memory_reason is None or scheduler_reason is None else "unavailable",
+                "status": "configured" if len(maintenance_missing) < 3 else "unavailable",
                 "missing": maintenance_missing,
             })
             endpoints.extend((
@@ -1075,7 +1076,7 @@ def create_app(
                 {"method": "GET", "path": "/api/daemon/status", "kind": "read",
                  "available": scheduler_reason is None, "auth": auth_mode, "reason_code": scheduler_reason},
                 {"method": "GET", "path": "/api/wartung/status", "kind": "read",
-                 "available": False, "auth": auth_mode, "reason_code": BACKUP_MISSING},
+                 "available": backup_reason is None, "auth": auth_mode, "reason_code": backup_reason},
             ))
             endpoints.extend(
                 {"method": method, "path": path, "kind": kind, "available": True, "auth": auth_mode}

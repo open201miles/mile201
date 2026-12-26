@@ -650,6 +650,13 @@ the verified provider ID, repository and revision in `ocean.install.json` at
 startup. Missing or inconsistent evidence leaves the source unknown. This field
 describes the installed revision. It does not certify local edits to a checkout.
 
+With a verified receipt, `installation_kind` is `git`. At launch the host checks
+the installed commit for nonempty README files in English (`README.md`) and
+German (`README_de.md`). Only the available codes appear in `readme_languages`.
+If the local Git objects are missing, the revision can still be known, but no
+help link is offered. A verified GUI archive is marked `gui_archive` separately.
+The inventory sends no README content or local paths and makes no network requests.
+
 For the GUI, supply the release manifest digest with `--gui-manifest-sha256`.
 Startup and `POST /api/modules/refresh` check the same digest and all files.
 Older manifests may identify the commit without a version number.
@@ -763,3 +770,9 @@ Released under the **MIT License** ([`LICENSE`](LICENSE)).
 ---
 
 <sub>Idea & review: Geiger · Text assistance: LLM-assisted</sub>
+
+### Showing local snapshot receipts
+
+Set `MILE201_BACKUP_DIR` to an absolute, resolved local directory owned by your backup service. The default source is the current host database. With `MILE201_BACKUP_DATABASES=mile201.db,mile201.scheduler.db` the host requires both receipts. List at most 16 distinct sibling database names including the current host. Leave the directory unset to disable this read-only check.
+
+The snapshot writer must first check the integrity of each copy. Its `<stem>.heartbeat.json` contains exactly `db` (absolute original path), `name` (stem), `snapshot` (`<stem>.YYYYMMDDTHHMMSSZ.db`), `bytes` (positive integer), `integrity` (`ok`) and `utc` (completion time in seconds, UTC offset `+00:00`). The copy must have the recorded size. A receipt expires after 48 hours. A missing, conflicting, stale or redirected receipt keeps the complete set unconfirmed. The authenticated maintenance endpoint returns only the number of sources and the oldest and newest confirmation times. It neither opens the copies nor performs a restore test. Keep that test separate.

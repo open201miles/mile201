@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -47,6 +47,100 @@ def test_wartung_honestly_reports_missing_backup_provider(tmp_path):
         assert endpoint["available"] is False
         assert endpoint["reason_code"] == BACKUP_MISSING
         assert BACKUP_MISSING in page["missing"]
+
+
+def _backup_receipt(root, db, ago=0):
+    root.mkdir(exist_ok=True)
+    time = (datetime.now(timezone.utc) - timedelta(hours=ago)).replace(microsecond=0)
+    snapshot = root / (db.stem + time.strftime(".%Y%m%dT%H%M%SZ.db"))
+    snapshot.write_bytes(b"synthetic copy")
+    receipt = root / (db.stem + ".heartbeat.json")
+    receipt.write_text(json.dumps({
+        "db": str(db), "name": db.stem, "integrity": "ok", "utc": time.isoformat(),
+        "snapshot": snapshot.name, "bytes": snapshot.stat().st_size,
+    }), encoding="utf-8")
+    return receipt, snapshot
+
+
+def test_backup_status_from_bound_heartbeats_not_database_contents(tmp_path, monkeypatch):
+    folder = tmp_path / "snapshots"
+    monkeypatch.setenv("MILE201_BACKUP_DIR", str(folder))
+    monkeypatch.setenv("MILE201_BACKUP_DATABASES", "mile201.db,mile201.scheduler.db")
+    with local_client(create_app(workspace=tmp_path, adapters=AdapterRegistry(specs=()))) as client:
+        assert client.get(WARTUNG_PATH).status_code == 401
+        client.headers.update(device_headers(client))
+        db = client.app.state.db.path
+        _backup_receipt(folder, db)
+        assert client.get(WARTUNG_PATH).json()["error"] == "backup_receipt_missing"
+        second, archive = _backup_receipt(folder, db.with_name("mile201.scheduler.db"), ago=2)
+        _backup_receipt(folder, db.with_name("unrelated.db"))
+        before = {p.name: p.read_bytes() for p in folder.iterdir()}
+        body = client.get(WARTUNG_PATH).json()
+        assert body["availability"] == "available" and body["error"] is None
+        report = body["backup"]
+        assert report["source"] == "snapshot_heartbeat" and report["backup_count"] == 2
+        assert report["oldest_backup"] == json.loads(second.read_text(encoding="utf-8"))["utc"]
+        assert report["oldest_backup"] < report["last_backup"]
+        assert "mile201.db" not in json.dumps(body) and "snapshots" not in json.dumps(body)
+        page, endpoint = _caps_entry(client, WARTUNG_PATH)
+        assert endpoint["available"] and endpoint["reason_code"] is None
+        assert page["status"] == "configured" and BACKUP_MISSING not in page["missing"]
+        assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
+        archive.unlink()
+        assert client.get(WARTUNG_PATH).json()["error"] == "backup_receipt_missing"
+        archive.write_bytes(b"wrong size")
+        assert client.get(WARTUNG_PATH).json()["error"] == "backup_receipt_invalid"
+
+
+@pytest.mark.parametrize("defect", [
+    "relative", "redirect", "symlink", "foreign", "bad-integrity", "extra", "name", "duplicate", "not-json",
+    "bad-size", "naive", "future", "out-of-date", "path-in-name", "unbound", "unknown-db", "oversize", "stale",
+])
+def test_unconfirmed_backup_is_never_counted(tmp_path, monkeypatch, defect):
+    folder = tmp_path / "snapshots"
+    monkeypatch.setenv("MILE201_BACKUP_DIR", str(folder))
+    monkeypatch.delenv("MILE201_BACKUP_DATABASES", raising=False)
+    reason = "backup_receipt_invalid"
+    with local_client(create_app(workspace=tmp_path, adapters=AdapterRegistry(specs=()))) as client:
+        client.headers.update(device_headers(client))
+        db = client.app.state.db.path
+        receipt, archive = _backup_receipt(folder, db, ago=49 if defect == "stale" else -2 if defect == "future" else 0)
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        if defect == "stale":
+            reason = "backup_receipt_stale"
+        if defect in {"relative", "unbound", "unknown-db"}:
+            reason = "backup_configuration_invalid"
+            if defect == "relative":
+                monkeypatch.setenv("MILE201_BACKUP_DIR", "snapshots")
+            else:
+                monkeypatch.setenv("MILE201_BACKUP_DATABASES",
+                                   "other.db" if defect == "unbound" else "mile201.db,../private.db")
+        if defect in {"redirect", "symlink"}:
+            original = receipt if defect == "redirect" else archive
+            target = tmp_path / "not-in-the-archive"
+            original.rename(target)
+            try:
+                original.symlink_to(target)
+            except OSError:
+                pytest.skip("Symlink creation unavailable")
+        elif defect == "duplicate":
+            receipt.write_text('{"db":"hidden",' + json.dumps(data)[1:], encoding="utf-8")
+        elif defect in {"not-json", "oversize"}:
+            receipt.write_bytes(b"{" if defect == "not-json" else b" " * 16384 + json.dumps(data).encode())
+        else:
+            changes = {
+                "foreign": {"db": str(tmp_path / db.name)}, "bad-integrity": {"integrity": "failed"},
+                "extra": {"secret": "private text"}, "name": {"name": "other"}, "bad-size": {"bytes": True},
+                "naive": {"utc": data["utc"][:19]}, "out-of-date": {"utc": "2032-01-01T00:00:00+00:00"},
+                "path-in-name": {"snapshot": "../" + archive.name},
+            }
+            receipt.write_text(json.dumps({**data, **changes.get(defect, {})}), encoding="utf-8")
+        response = client.get(WARTUNG_PATH)
+        assert response.status_code == 200 and response.json()["error"] == reason
+        assert response.json()["backup"] is None and response.json()["availability"] == "unavailable"
+        assert not any(word in response.text for word in ("snapshot", "mile201.db", "private text", "hidden"))
+        page, endpoint = _caps_entry(client, WARTUNG_PATH)
+        assert not endpoint["available"] and endpoint["reason_code"] == reason and reason in page["missing"]
 
 
 def test_memory_without_provider_reports_unavailable_without_fake_zeros(tmp_path):
