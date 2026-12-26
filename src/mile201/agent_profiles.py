@@ -22,6 +22,7 @@ from mile201.blueprints import (
 )
 from mile201.db import _utc_now
 from mile201.gui_chat import ChatProvider
+from mile201.task_identity import AGENT_ID
 
 AGENTS_SCHEMA = "bach.core-system-agents.v1"
 MODEL_MISSING = "agent_profile_local_model_not_configured"
@@ -61,6 +62,32 @@ def build_agent_profile_router(store: BlueprintStore, chat: ChatProvider) -> API
         return {"slot_id": agent["id"], "configuration_version": _configuration_version(device, agents),
                 "profile_version": agent["profile_version"], "memory_mode": agent["memory_mode"],
                 "allow_task_context": agent["allow_task_context"]}
+
+    def rename(device: str, blueprint_id: int, payload: dict) -> dict:
+        if set(payload) != {"configuration_version", "display_name"}:
+            raise HTTPException(422, "agent_display_name_invalid")
+        value = payload["display_name"]
+        if value is not None:
+            if (not isinstance(value, str) or not value.isprintable() or not 1 <= len(value.strip()) <= 160
+                    or AGENT_ID.fullmatch(value.strip().casefold())):
+                raise HTTPException(422, "agent_display_name_invalid")
+            value = value.strip()
+        with store.transaction(write=True) as conn:
+            profile = store.active_profile(conn, blueprint_id, device=device)
+            agents = store.agents(conn, device)
+            if payload["configuration_version"] != _configuration_version(device, agents):
+                raise HTTPException(409, "agent_profile_configuration_conflict")
+            if profile["display_name"] != value:
+                conn.execute("""UPDATE device_agent_profiles SET display_name=?, profile_version=profile_version+1,
+                                configured_at=? WHERE blueprint_id=?""", (value, _utc_now(), blueprint_id))
+            title = store.revision(conn, blueprint_id, profile["blueprint_version"])["snapshot"]["title"]
+            return {**response(conn, device, blueprint_id), "name": value or title, "display_name": value}
+
+    @router.post("/api/agents/{agent_id}/display-name")
+    async def change_name(agent_id: AgentID, request: Request, device: DeviceID) -> dict:
+        return await run_in_threadpool(
+            rename, device, int(agent_id.removeprefix("system-blueprint-")), await _body(request),
+        )
 
     def change_grants(device: str, blueprint_id: int, payload: dict) -> dict:
         fields = set(payload) - {"configuration_version"}

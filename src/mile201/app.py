@@ -1060,6 +1060,7 @@ def create_app(
                     ("POST", "/api/agents/{id}/memory-mode", "write"),
                     ("GET", "/api/agents/{id}/skill-actions", "read"),
                     ("POST", "/api/agents/{id}/skill-actions", "write"),
+                    ("POST", "/api/agents/{id}/display-name", "write"),
                     ("GET", "/api/chat-provider", "read"),
                     ("POST", "/api/agent-studio/synthesize-prompt", "read"),
                     ("POST", "/api/agent-studio/route-preview", "read"),

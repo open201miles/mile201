@@ -44,8 +44,8 @@ MAX_RESULT_CHARS = 100_000
 PRIORITY_RANK = {"critical": 0, "high": 1, "normal": 2, "low": 3}
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
 WORKSPACE_BUSY = "agent_run_workspace_busy: Dieser Host hält die Arbeitsbereichssperre nicht."
-# The title of the version the agent runs with. A newer draft of the role stays with its owner.
-AGENT_NAME = """COALESCE((SELECT json_extract(v.snapshot_json, '$.title') FROM device_blueprint_revisions v
+# The profile name or active title. A newer draft of the role stays with its owner.
+AGENT_NAME = """COALESCE(p.display_name, (SELECT json_extract(v.snapshot_json, '$.title') FROM device_blueprint_revisions v
     WHERE v.blueprint_id=p.blueprint_id AND v.version=p.blueprint_version AND json_valid(v.snapshot_json)), b.name)"""
 NO_TASK = ("agent_run_no_task_assigned: Keine offene Aufgabe zugewiesen. Wähle im Aufgabenbereich "
            "den Agenten mit der Kennung „{names}“ aus.")
@@ -494,7 +494,7 @@ class AgentRuns:
                 if profile["blueprint_version"] != version:
                     raise HTTPException(409, "agent_profile_configuration_conflict")
                 snapshot = self.store.revision(conn, run["blueprint_id"], version)["snapshot"]
-                name = snapshot["title"]
+                name = profile["display_name"] or snapshot["title"]
                 task = self.db.get_task(run["task_id"])
                 description, extra = task["description"], ""
                 if self.scheduled_context:
