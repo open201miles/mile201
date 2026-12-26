@@ -114,22 +114,76 @@ class SchedulerConfiguration:
             "supported_schedules": list(TIMED_SCHEDULES),
         }
 
+    def require_paused(self, blueprint_id: int) -> None:
+        """Check the scheduler under the same host writer lock as trigger edits and role switches."""
+        unavailable = HTTPException(503, "agent_schedule_check_unavailable")
+        if self.module_reason is not None:
+            try:
+                self.path.lstat()
+            except FileNotFoundError:
+                return  # A workspace without a scheduler or any schedule store.
+            except OSError as exc:
+                raise unavailable from exc
+            raise unavailable
+        try:
+            store = self.store()
+            triggers = self._project(store, "list", agent_id=f"system-blueprint-{blueprint_id}")["triggers"]
+            with store.read_connection() as conn:
+                for item in triggers:
+                    if item["executor"] != AGENT_EXECUTOR or item["deleted"]:
+                        continue
+                    # A once job is marked exhausted on claim, before its task has been saved.
+                    job = conn.execute(
+                        """SELECT j.exhausted, EXISTS (SELECT 1 FROM runs r WHERE r.job_id=j.id
+                           AND r.status IN ('claimed','running')) AS pending
+                           FROM jobs j JOIN agent_trigger_jobs m ON m.job_id=j.id
+                           WHERE m.definition_id=? AND m.revision=?""", (item["id"], item["revision"]),
+                    ).fetchone()
+                    if job is None:
+                        raise unavailable
+                    if job["pending"] or (item["enabled"] and not (
+                            item["schedule"]["kind"] == "once" and job["exhausted"])):
+                        raise HTTPException(409, "agent_schedule_active")
+        except (SchedulerUnavailable, self.module.TriggerProjectionError, sqlite3.Error, OSError) as exc:
+            raise unavailable from exc
+
+    def active_trigger(self, identifier: str, blueprint_id: int) -> dict | None:
+        if self.module_reason is not None:
+            return None
+        try:
+            item = self._project(self.store(), "get", identifier=identifier)["trigger"]
+        except (SchedulerUnavailable, self.module.TriggerProjectionError, sqlite3.Error, OSError):
+            return None
+        if (item["executor"] == AGENT_EXECUTOR and item["enabled"] and not item["deleted"]
+                and item["agent_id"] == f"system-blueprint-{blueprint_id}"):
+            return item
+        return None
+
     def request(self, operation: str, *, identifier=None, body=None, agent_id=None, device: str, credential: str) -> dict:
         try:
             store = self.store()
-            if operation == "create":
-                self._check(device, body)
-            if operation in ("update", "delete"):
-                current = self._project(store, "get", identifier=identifier, credentials=(credential,))["trigger"]
-                changes = body.get("changes") if operation == "update" else None
-                if isinstance(changes, dict) and changes != {"enabled": False}:  # Pausing needs no agent.
-                    self._check(device, {**current, **changes})
-            with self.routines.changing if self.routines and operation in ("update", "delete") else nullcontext():
-                if self.routines and operation == "update" and changes != {"enabled": False}:
-                    self.routines.before_change(store)
-                return self._project(
-                    store, operation, identifier=identifier, body=body, agent_id=agent_id, credentials=(credential,),
-                )
+            # The scheduler owns a separate database. Serialize its writes with profile changes across hosts.
+            writing = self.routines is not None and operation in ("create", "update", "delete")
+            changing = self.routines is not None and operation in ("update", "delete")
+            with self.routines.changing if changing else nullcontext():
+                if changing and operation == "update" and isinstance(body, dict):
+                    changes = body.get("changes")
+                    if isinstance(changes, dict) and changes != {"enabled": False}:
+                        current = self._project(store, "get", identifier=identifier, credentials=(credential,))["trigger"]
+                        with self.routines.runs.store.transaction() as view:
+                            self._check(view, device, {**current, **changes})
+                        self.routines.before_change(store)
+                with self.routines.runs.store.transaction(write=True) if writing else nullcontext() as conn:
+                    if operation == "create":
+                        self._check(conn, device, body)
+                    if operation in ("update", "delete"):
+                        current = self._project(store, "get", identifier=identifier, credentials=(credential,))["trigger"]
+                        changes = body.get("changes") if operation == "update" else None
+                        if isinstance(changes, dict) and changes != {"enabled": False}:  # Pausing needs no agent.
+                            self._check(conn, device, {**current, **changes})
+                    return self._project(
+                        store, operation, identifier=identifier, body=body, agent_id=agent_id, credentials=(credential,),
+                    )
         except SchedulerUnavailable as exc:
             raise _error(503, "unavailable", str(exc)) from exc
         except self.module.TriggerProjectionError as exc:
@@ -146,14 +200,14 @@ class SchedulerConfiguration:
         gaps = [later - earlier for earlier, later in zip(minutes, [*minutes[1:], minutes[0] + 60])]
         return min(gaps) * 60 < MIN_AGENT_INTERVAL
 
-    def _check(self, device: str, config: dict) -> None:
+    def _check(self, conn, device: str, config: dict) -> None:
         _assert_configuration(config)
         if config.get("executor") == AGENT_EXECUTOR:
             if self._crowded(config.get("schedule")):
                 raise _error(422, "invalid", "schedule_interval_too_short")
             if self.routines is None:
                 raise _error(422, "invalid", "schedule_action_not_supported")
-            self.routines.check_agent(device, config.get("agent_id"))
+            self.routines.check_agent(conn, device, config.get("agent_id"))
 
 
 def _error(status: int, state: str, reason: str) -> HTTPException:

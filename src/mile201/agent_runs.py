@@ -87,6 +87,7 @@ class AgentRuns:
         self.db, self.store, self.chat, self.memory = db, store, chat, memory
         self.scheduled_context = None  # Routines supplies a checked renderer for actual appointments.
         self.enabled_triggers = set  # Routines supplies the schedules that are switched on.
+        self.scheduler = None  # Also wired by Routines, before any scheduled claims.
         self.instance = uuid.uuid4().hex
         self._host: sqlite3.Connection | None = None
         self._closing = threading.Event()
@@ -173,20 +174,29 @@ class AgentRuns:
         request_id = payload.get("start_request_id")
         if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
             raise HTTPException(422, "invalid_start_request_id")
-        return self._start(device, blueprint_id, request_id, expected=(expected, payload.get("configuration_version")))
+        # Legacy API clients request the next item without a preview. A preview is all or nothing.
+        preview = None
+        if "expected_task_id" in payload or "expected_task_version" in payload:
+            preview = payload.get("expected_task_id"), payload.get("expected_task_version")
+            if not all(type(value) is int and 1 <= value <= MAX_ID for value in preview):
+                raise HTTPException(422, "invalid_expected_task")
+        return self._start(device, blueprint_id, request_id, expected=(expected, payload.get("configuration_version")),
+                           preview=preview)
 
     def start_task(self, device: str, blueprint_id: int, request_id: str, task_id: int) -> dict:
         """Start the agent on the open task of one appointment."""
         return self._start(device, blueprint_id, request_id, task_id=task_id)
 
     def _start(self, device: str, blueprint_id: int, request_id: str, *, expected: tuple | None = None,
-               task_id: int | None = None) -> dict:
+               task_id: int | None = None, preview: tuple[int, int] | None = None) -> dict:
         active = self.chat.active  # The run keeps this model even if the host's choice changes meanwhile.
         with self.store.transaction(write=True) as conn:
             blueprint = self.store.find(conn, device, blueprint_id=blueprint_id)
             prior = conn.execute("SELECT * FROM device_agent_runs WHERE blueprint_id=? AND start_request_id=?",
                                  (blueprint_id, request_id)).fetchone()
             if prior:
+                if preview and prior["task_id"] != preview[0]:
+                    raise HTTPException(409, "agent_next_task_changed")
                 return self._response(prior)
             if self._closing.is_set() or not self.holds_workspace:
                 raise HTTPException(409, WORKSPACE_BUSY)
@@ -199,16 +209,25 @@ class AgentRuns:
             if agent["runtime_reason_code"]:
                 raise HTTPException(409, agent["runtime_reason_code"])
             task = self.next_tasks(conn, agents).get(blueprint_id) if task_id is None else conn.execute(
-                """SELECT t.id, t.version FROM tasks t JOIN device_agent_appointments a ON a.task_id=t.id
+                """SELECT t.id, t.version, a.trigger_id, a.occurrence,
+                          (SELECT count(*) FROM device_agent_runs r WHERE r.task_id=a.task_id) AS attempts
+                   FROM tasks t JOIN device_agent_appointments a ON a.task_id=t.id
                    WHERE t.id=? AND t.status='open' AND a.blueprint_id=?
-                   AND t.assignee='system-blueprint-' || a.blueprint_id""", (task_id, blueprint_id),
+                   AND a.blueprint_version=? AND t.assignee='system-blueprint-' || a.blueprint_id""",
+                (task_id, blueprint_id, agent["blueprint_version"]),
             ).fetchone()
-            if task_id is not None and task_id not in self.due(conn) and conn.execute(
-                "SELECT 1 FROM device_agent_runs WHERE task_id=?", (task_id,),
-            ).fetchone():
-                task = None  # Stopped or changed since the schedule looked.
+            if task_id is not None and task is not None:
+                attempts = task["attempts"]
+                scheduled_id = f"{task['occurrence']}:{attempts}" if attempts else task["occurrence"]
+                if scheduled_id != request_id or (attempts and task_id not in self.due(conn)):
+                    task = None  # Stopped or changed since the schedule looked.
+            # Compare inside the same write transaction as the claim. Do not select by a client-supplied ID.
+            if preview and (task is None or preview != (task["id"], task["version"])):
+                raise HTTPException(409, "agent_next_task_changed")
             if task is None:
                 raise HTTPException(409, NO_TASK.format(names=f"system-blueprint-{blueprint_id}“ oder „{agent['name']}"))
+            if task_id is not None and (not self.scheduler or not self.scheduler.active_trigger(task["trigger_id"], blueprint_id)):
+                raise HTTPException(409, "agent_schedule_inactive")
             run = self._claim_run(conn, blueprint_id, request_id, task)
             if not self._commit_if_owner(conn):
                 raise HTTPException(409, WORKSPACE_BUSY)
@@ -327,6 +346,8 @@ class AgentRuns:
         rows = conn.execute(  # SQLite takes the other columns of `r` from the row with the highest rowid.
             """SELECT t.id, t.assignee, t.updated_at, r.generation, r.blueprint_id, r.error_code, r.started_at, r.finished_at,
                       count(*) AS attempts, max(r.rowid),
+                      a.blueprint_version=(SELECT p.blueprint_version FROM device_agent_profiles p
+                                           WHERE p.blueprint_id=a.blueprint_id) AS same_role,
                       a.trigger_id, a.rowid=(SELECT max(n.rowid) FROM device_agent_appointments n
                                              WHERE n.trigger_id=a.trigger_id) AS latest
                FROM tasks t JOIN device_agent_runs r ON r.task_id=t.id
@@ -347,7 +368,7 @@ class AgentRuns:
             if row["trigger_id"] is None:
                 allowed = auto_work[agent] and owners.get(_norm(row["assignee"])) == {agent}
             else:
-                allowed = (row["latest"] and row["assignee"] == f"system-blueprint-{agent}"
+                allowed = (row["same_role"] and row["latest"] and row["assignee"] == f"system-blueprint-{agent}"
                            and row["trigger_id"] in self.enabled_triggers())
             if allowed:
                 repeatable[row["id"]] = row

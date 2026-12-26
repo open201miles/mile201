@@ -108,6 +108,7 @@ class Routines:
             registry.register_contextual(AGENT_EXECUTOR, self._appoint)
             self._registry = registry
         scheduler.routines = self
+        runs.scheduler = scheduler
         self._migrate_task_context()
         runs.scheduled_context = self._scheduled_context
         runs.enabled_triggers = self._enabled_triggers
@@ -147,17 +148,10 @@ class Routines:
             return _without_legacy_task_list(description), ""
         if (profile["allow_task_context"] != 1 or appointment["include_tasks"] != 1
                 or appointment["blueprint_id"] != run["blueprint_id"]
-                or self.scheduler.module_reason is not None):
+                or appointment["blueprint_version"] != profile["blueprint_version"]):
             return description, ""
-        try:
-            trigger = self.scheduler._project(
-                self.scheduler.store(), "get", identifier=appointment["trigger_id"],
-            )["trigger"]
-        except (SchedulerUnavailable, self.scheduler.module.TriggerProjectionError, sqlite3.Error):
-            return description, ""
-        if (trigger["executor"] == AGENT_EXECUTOR and trigger["enabled"] and not trigger.get("deleted")
-                and trigger["agent_id"] == f"system-blueprint-{run['blueprint_id']}"
-                and trigger["payload"].get("include_tasks") is True):
+        trigger = self.scheduler.active_trigger(appointment["trigger_id"], run["blueprint_id"])
+        if trigger and trigger["payload"].get("include_tasks") is True:
             return description, self._open_tasks(conn)
         return description, ""
 
@@ -191,14 +185,16 @@ class Routines:
                     worker_failed = True
             self._closed.wait(POLL_SECONDS)
 
-    def check_agent(self, device: str, agent_id: str) -> None:
+    @staticmethod
+    def check_agent(conn, device: str, agent_id: str) -> None:
         """Only the device that set up an agent may put it on a schedule."""
         match = AGENT_ID.fullmatch(agent_id) if isinstance(agent_id, str) else None
-        if match:
-            with self.runs.store.transaction() as conn:
-                if conn.execute("""SELECT 1 FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
-                                   WHERE b.id=? AND b.device_id=? AND b.deleted=0""", (int(match[1]), device)).fetchone():
-                    return
+        if match and conn.execute(
+            """SELECT 1 FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
+               JOIN device_credentials d ON d.id=b.device_id
+               WHERE b.id=? AND b.device_id=? AND b.deleted=0 AND d.revoked_at IS NULL""", (int(match[1]), device),
+        ).fetchone():
+            return
         raise HTTPException(422, {"schema": "bach.agent-triggers.error.v1", "state": "invalid",
                                   "reason_code": "schedule_agent_not_set_up"})
 
@@ -255,28 +251,38 @@ class Routines:
         trigger = payload["_agent_trigger"]["id"]
         store = self.scheduler.store()
         job = next(item for item in store.list_jobs() if item["id"] == context.job_id)
-        with store.read_connection() as conn:
-            changed = conn.execute("SELECT updated_at FROM agent_trigger_definitions WHERE id=?", (trigger,)).fetchone()[0]
         started = _moment(context.started_at)
-        if _moment(context.scheduled_for) < _moment(changed):
-            return {"skipped": "before_last_change"}
         if not job["exhausted"] and _moment(job["next_due_at"]) <= started:
             return {"skipped": "later_appointment_due"}
         blueprint_id = int(AGENT_ID.fullmatch(payload["agent_id"])[1])
         schedule = json.loads(job["schedule_json"])
         local = started.astimezone(ZoneInfo(schedule["timezone"]) if "timezone" in schedule else None)
         with self.runs.store.transaction(write=True) as conn:
-            if not conn.execute("""SELECT 1 FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
-                                   JOIN device_credentials d ON d.id=b.device_id
-                                   WHERE b.id=? AND b.deleted=0 AND d.revoked_at IS NULL""", (blueprint_id,)).fetchone():
+            profile = conn.execute(
+                """SELECT p.blueprint_version FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id
+                   JOIN device_credentials d ON d.id=b.device_id
+                   WHERE b.id=? AND b.deleted=0 AND d.revoked_at IS NULL""", (blueprint_id,),
+            ).fetchone()
+            if not profile:
                 return {"failed": "agent_missing"}
+            with store.read_connection() as schedules:
+                current = schedules.execute(
+                    "SELECT updated_at, enabled, deleted, revision FROM agent_trigger_definitions WHERE id=?", (trigger,),
+                ).fetchone()
+            if (not current or not current["enabled"] or current["deleted"]
+                    or current["revision"] != payload["_agent_trigger"]["revision"]):
+                return {"skipped": "schedule_changed"}
+            if _moment(context.scheduled_for) < _moment(current["updated_at"]):
+                return {"skipped": "before_last_change"}
+            version = profile["blueprint_version"]
             planned = self.runs.planned(conn)
             if conn.execute(f"""SELECT 1 FROM device_agent_appointments a JOIN tasks t ON t.id=a.task_id WHERE a.trigger_id=?
+                               AND a.blueprint_id=? AND a.blueprint_version=?
                                AND (EXISTS (SELECT 1 FROM device_agent_runs r WHERE r.task_id=t.id AND r.state='running')
                                     OR t.id IN ({','.join('?' * len(planned))})
                                     OR t.status='open' AND NOT EXISTS
                                        (SELECT 1 FROM device_agent_runs r WHERE r.task_id=t.id))""",
-                            (trigger, *planned)).fetchone():
+                            (trigger, blueprint_id, version, *planned)).fetchone():
                 return {"skipped": "previous_task_unfinished"}
             text = (f"{payload['text'].strip()}\n\nHeute ist {WEEKDAYS[local.weekday()]}, {local:%d.%m.%Y}, "
                     f"{local:%H:%M} Uhr.")
@@ -286,9 +292,10 @@ class Routines:
                 (f"{payload['title'].strip()} · {local:%d.%m.%Y}", text, payload["agent_id"],
                  json.dumps(["Zeitplan"]), json.dumps({"schedule": trigger}), _utc_now(), _utc_now())).lastrowid
             conn.execute("""INSERT INTO device_agent_appointments
-                            (occurrence, trigger_id, blueprint_id, task_id, created_at, include_tasks)
-                            VALUES (?, ?, ?, ?, ?, ?)""",
-                         (context.occurrence_id, trigger, blueprint_id, task_id, _utc_now(), payload.get("include_tasks") is True))
+                            (occurrence, trigger_id, blueprint_id, task_id, created_at, include_tasks, blueprint_version)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                         (context.occurrence_id, trigger, blueprint_id, task_id, _utc_now(),
+                          payload.get("include_tasks") is True, version))
         return {"task_id": task_id}
 
     @staticmethod
@@ -311,6 +318,7 @@ class Routines:
                 """SELECT a.*, b.device_id, (SELECT count(*) FROM device_agent_runs r WHERE r.task_id=a.task_id) AS attempts
                    FROM device_agent_appointments a JOIN tasks t ON t.id=a.task_id
                    JOIN device_blueprints b ON b.id=a.blueprint_id JOIN device_credentials d ON d.id=b.device_id
+                   JOIN device_agent_profiles p ON p.blueprint_id=a.blueprint_id AND p.blueprint_version=a.blueprint_version
                    WHERE t.status='open' AND t.assignee='system-blueprint-' || a.blueprint_id AND d.revoked_at IS NULL
                    ORDER BY a.created_at, a.rowid""").fetchall()
             due = self.runs.due(conn)
