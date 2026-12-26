@@ -65,6 +65,7 @@ from mile201.life import LifeStore, build_life_router
 from mile201.maintenance import BACKUP_MISSING, Maintenance, build_maintenance_router
 from mile201.module_actions import build_module_actions_router
 from mile201.notes import DeviceNotes, build_notes_router
+from mile201.personal_summaries import build_summary_router, summary_grants, summary_reason
 from mile201.personal_views import ROUTES as PERSONAL_ROUTES
 from mile201.personal_views import build_personal_router
 from mile201.roles import RoleLibrary, build_role_router, installed_module_sources
@@ -661,6 +662,7 @@ def create_app(
         )
     blueprints = None
     counts_device = None
+    summaries = {}
     personal_device = None
     if device_auth:
         app.include_router(build_device_auth_router(store))
@@ -669,6 +671,9 @@ def create_app(
         if installed is not None and (workspace is None or installed == Path(workspace).expanduser().resolve()):
             counts_device = os.environ.get("MILE201_COUNTS_DEVICE_ID")
             personal_device = os.environ.get("MILE201_PERSONAL_DEVICE_ID")
+            summaries = summary_grants()
+        if summaries:
+            app.include_router(build_summary_router(store.path.parent, summaries))
         if personal_device:
             app.include_router(build_personal_router(store.path.parent, personal_device))
         if counts_device:
@@ -992,6 +997,11 @@ def create_app(
             {"method": "GET", "path": "/api/gui/backend-origin", "kind": "read", "available": True, "auth": "none"},
             {"method": "GET", "path": "/api/gui/capabilities", "kind": "read", "available": True, "auth": "none"},
         ]
+        for path, (granted_device, _) in summaries.items():
+            if request_device_id(request) == granted_device:
+                reason = summary_reason(path)
+                endpoints.append({"method": "GET", "path": path, "kind": "read", "auth": auth_mode,
+                                  "available": reason is None, "reason_code": reason})
         if personal_device and request_device_id(request) == personal_device:
             endpoints.extend({"method": "GET", "path": path, "kind": "read", "available": True, "auth": auth_mode}
                              for path in PERSONAL_ROUTES)
