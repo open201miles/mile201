@@ -218,6 +218,38 @@ Bestehende API-Clients können `mile201 serve --legacy-local-auth` mit einem
 gemeinsamen Bearer-Token in `MILE201_AUTH_TOKEN` verwenden. Dieser Modus verlangt
 das Token bei Lese- und Schreibzugriffen und startet ausschließlich ohne GUI-Distribution.
 
+## Kalender und Routinen austauschen
+
+Öffne die Pfade auf einem gekoppelten Gerät im angemeldeten Arbeitsbereich.
+Schütze die heruntergeladenen Dateien wie den Kalender selbst. Der Austausch erfolgt
+manuell und ohne Hintergrundabgleich.
+
+- Speichere für UpToday `/api/calendar/export?format=ics&view=month&date=2027-03-01`
+  mit dem gewünschten Datum als ICS-Datei und nutze den Kalenderimport. Termine behalten
+  ihre lokale Uhrzeit. Eine fällige Routine ist ein ganztägiger Eintrag mit fester Kennung
+  je Routine und lokalem Fälligkeitstag. Beim erneuten Import werden gleiche Kennungen
+  aktualisiert. Prüfe frühere Importe mit zufälligen Kennungen vorab, da diese sich
+  nachträglich nicht zuordnen lassen.
+- Speichere für Routinika Desktop `/api/routines/export` als `routinika-bundle-v1.json`.
+  Sichere das Ziel vor dem Import. Ein erneuter Import ersetzt passende Bibliothekseinträge
+  **und ihre Schritte**. Lokale Änderungen werden dabei überschrieben. Die Datei enthält
+  Namen, Beschreibungen, Wiederholungsintervalle und Aktivstatus. Agentenzuweisungen,
+  Verlauf, nächste Fälligkeit, Schritte, Einstellungen und Anhänge entfallen. Quartale und
+  Halbjahre entsprechen drei bzw. sechs Monaten. Nicht darstellbare feste Tage oder
+  Faktoren außerhalb des Desktop-Bereichs 1–365 führen zu HTTP 422.
+
+Nutze für beide Wege einen Stand von assistant-core mit `Life.prepare_exchange`.
+Ältere Bibliotheken behalten das bisherige Kalenderverhalten, der Bundle-Export meldet 503.
+Bei einer bestehenden Routinen-Datenbank halte den Host an, sichere `state/termine-routinen.db`
+und führe im Arbeitsbereich mit der Python-Umgebung des Hosts folgenden Schritt aus.
+Starte danach den Host neu. Die wiederholbare Transaktion ergänzt fehlende anonyme
+Routine-Kennungen. Exporte führen sie nie selbst aus. Fehlt die Vorbereitung, melden sie HTTP 409.
+
+```python
+from assistant_core import Life
+print(Life("state/termine-routinen.db").prepare_exchange())
+```
+
 ## Notizen und Zeitpläne
 
 Zwei Seiten der gemeinsamen GUI verwenden optionale Bibliotheken. Installiere die

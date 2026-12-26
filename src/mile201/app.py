@@ -1048,6 +1048,9 @@ def create_app(
                      "available": reason is None, "auth": auth_mode, "reason_code": reason}
                     for method, path in routes
                 )
+            endpoints.append({"method": "GET", "path": "/api/routines/export", "kind": "read",
+                              "available": life.bundle_reason is None, "auth": auth_mode,
+                              "reason_code": life.bundle_reason})
             memory_reason = maintenance.memory_reason
             maintenance_missing = [
                 item for item in (memory_reason, scheduler_reason, BACKUP_MISSING) if item

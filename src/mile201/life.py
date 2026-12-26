@@ -70,10 +70,15 @@ class RoutineBody(_Body):
 
 class LifeStore:
     def __init__(self, database_path: Path, adapters: AdapterRegistry) -> None:
-        library = getattr(adapters.get_loaded_module(MODULE_ID), "Life", None)
+        module = adapters.get_loaded_module(MODULE_ID)
+        library = getattr(module, "Life", None)
+        self._not_prepared = getattr(module, "ExchangeNotPrepared", ())
         self.reason_code = None if library else "calendar_module_unavailable"
         self._db_path = database_path.with_name("termine-routinen.db")
         self._life = library(self._db_path) if library else None
+        self.bundle_reason = self.reason_code or (
+            None if callable(getattr(self._life, "routines_for_exchange", None)) else "routine_export_unavailable"
+        )
 
     def set_event_status(self, event_id: str, status: str) -> str:
         """Update an event status in place without deleting the entry."""
@@ -114,6 +119,8 @@ class LifeStore:
             yield self._life
         except KeyError as exc:
             raise HTTPException(404, "entry_not_found") from exc
+        except self._not_prepared as exc:
+            raise HTTPException(409, "routine_exchange_not_prepared") from exc
         except (ValueError, OverflowError) as exc:
             raise HTTPException(422, "invalid_entry") from exc
         except (OSError, sqlite3.Error) as exc:
@@ -129,6 +136,39 @@ def _event(row: dict[str, Any]) -> dict[str, Any]:
         "end_datetime": f"{row['date']} {end}:00" if end else None,
         "location": row["location"], "description": row["description"], "status": row["status"],
         "is_routine": row.get("is_routine", False), "origin": "user",
+    }
+
+
+# Routinika Desktop's portable v1 library. A multiplier belongs to the unit, not to the weekday.
+_INTERVALS = {
+    "taeglich": ("täglich", 1), "woechentlich": ("wöchentlich", 1),
+    "monatlich": ("monatlich", 1), "quartal": ("monatlich", 3),
+    "halbjaehrlich": ("monatlich", 6), "jaehrlich": ("jährlich", 1),
+}
+
+
+def _routinika_bundle(rows: list[dict]) -> dict:
+    items = []
+    for row in rows:
+        unit = _INTERVALS.get(row["interval_type"])
+        value = row["interval_value"] if row["interval_value"] is not None else 1
+        if not unit or type(value) is not int or not 1 <= value * unit[1] <= 365 or row["specific_day"]:
+            raise HTTPException(422, "routine_schedule_not_representable")
+        if not isinstance(row["name"], str) or not row["name"].strip() or len(row["name"]) > 200:
+            raise HTTPException(422, "routine_title_not_representable")
+        if row["description"] is not None and (
+            not isinstance(row["description"], str) or len(row["description"]) > 5000
+        ):
+            raise HTTPException(422, "routine_description_not_representable")
+        items.append({
+            "id": row["exchange_id"], "title": row["name"], "description": row["description"],
+            "has_time": 0, "has_recurrence": 1, "interval_type": unit[0], "interval_value": value * unit[1],
+            "occurrences_per_interval": 1, "is_active": int(row["is_active"] == 1), "is_template": 0,
+        })
+    return {
+        "schema": "routinika-bundle-v1", "exported_at": datetime.now(timezone.utc).isoformat(),
+        "source": {"app": "mile201", "platform": "host"},
+        "items": items, "steps": [], "today": [], "history": [], "step_completions": [], "settings": {}, "assets": [],
     }
 
 
@@ -195,6 +235,15 @@ def build_life_router(store: LifeStore) -> APIRouter:
         with store.use() as life:
             life.delete_event(event_id)
         return {"ok": True}
+
+    @router.get("/routines/export")
+    def export_routines(response: Response) -> dict:
+        if store.bundle_reason:
+            raise HTTPException(503, store.bundle_reason)
+        with store.use() as life:
+            bundle = _routinika_bundle(life.routines_for_exchange())
+        response.headers["Content-Disposition"] = 'attachment; filename="routinika-bundle-v1.json"'
+        return bundle
 
     @router.get("/routines")
     def routines() -> dict:
