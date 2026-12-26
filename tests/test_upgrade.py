@@ -150,6 +150,109 @@ def _legacy_agent(path, version):
     return {"Authorization": f"Bearer {token}"}
 
 
+def _schema_nine(path, *, pending=False):
+    _legacy_agent(path, 8)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executescript("""
+            ALTER TABLE device_agent_profiles ADD COLUMN memory_mode TEXT NOT NULL DEFAULT 'none'
+                CHECK (memory_mode IN ('none','private','shared','both'));
+            ALTER TABLE device_agent_profiles ADD COLUMN allow_task_context INTEGER CHECK (allow_task_context IN (0,1));
+            ALTER TABLE device_agent_appointments ADD COLUMN include_tasks INTEGER CHECK (include_tasks IN (0,1));
+            UPDATE device_agent_profiles SET memory_mode='private';
+            PRAGMA user_version=9;
+        """)
+        name = "device_agent_permissions_pending_task_context" if pending else "device_agent_permissions"
+        conn.execute("INSERT INTO schema_migrations VALUES (9, ?, ?)", (name, STAMP))
+        if not pending:
+            conn.execute("UPDATE device_agent_profiles SET allow_task_context=1")
+
+
+@pytest.mark.parametrize("version", [7, 8, 9])
+def test_only_a_proven_first_role_keeps_legacy_appointments(tmp_path, version):
+    path = tmp_path / "mile201.db"
+    if version == 9:
+        _schema_nine(path)
+    else:
+        _legacy_agent(path, version)
+    db = Mile201DB(path)
+    for _ in range(2):
+        db.init()
+        with db._connect() as conn:
+            assert conn.execute("SELECT blueprint_version FROM device_agent_appointments").fetchone()[0] == 1
+
+
+def test_ambiguous_schema_nine_appointments_never_rebind_on_restart(tmp_path):
+    path = tmp_path / "mile201.db"
+    _schema_nine(path)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        snapshot = json.dumps({"id": 7, "version": 2})
+        conn.execute("INSERT INTO device_blueprint_revisions VALUES (7,2,?,?,?,NULL)",
+                     (snapshot, hashlib.sha256(snapshot.encode()).hexdigest(), STAMP))
+        conn.execute("UPDATE device_blueprints SET version=2")
+        conn.execute("UPDATE device_agent_profiles SET blueprint_version=2")  # Even a profile version of 1 is insufficient.
+    db = Mile201DB(path)
+    for _ in range(2):
+        db.init()
+        with db._connect() as conn:
+            assert conn.execute("SELECT blueprint_version FROM device_agent_appointments").fetchone()[0] is None
+            assert tuple(conn.execute("SELECT memory_mode, allow_task_context FROM device_agent_profiles").fetchone()) == (
+                "private", 1)
+
+
+def test_interrupted_appointment_upgrade_retries_from_schema_nine(tmp_path):
+    path = tmp_path / "mile201.db"
+    _schema_nine(path)
+    db = Mile201DB(path)
+    with db._connect() as conn:
+        conn.executescript("""
+            CREATE TABLE test_fault (active INTEGER);
+            INSERT INTO test_fault VALUES (1);
+            CREATE TRIGGER interrupt_binding BEFORE INSERT ON schema_migrations
+            WHEN NEW.version=10 AND (SELECT active FROM test_fault)=1
+            BEGIN SELECT RAISE(ABORT, 'interrupted'); END;
+        """)
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        db.init()
+    with db._connect() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert "blueprint_version" not in {row["name"] for row in conn.execute("PRAGMA table_info(device_agent_appointments)")}
+        conn.execute("UPDATE test_fault SET active=0")
+    db.init()
+    with db._connect() as conn:
+        assert conn.execute("SELECT blueprint_version FROM device_agent_appointments").fetchone()[0] == 1
+
+
+def test_pending_schema_nine_check_survives_the_appointment_upgrade(tmp_path):
+    path = tmp_path / "mile201.db"
+    _schema_nine(path, pending=True)
+    db = Mile201DB(path)
+    db.init()
+    db.init()
+    db.migrate_task_context(lambda: {"system-blueprint-7"})
+    db.init()
+    with db._connect() as conn:
+        assert conn.execute("SELECT allow_task_context FROM device_agent_profiles").fetchone()[0] == 1
+        assert conn.execute("SELECT blueprint_version FROM device_agent_appointments").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("change", [
+    "ALTER TABLE device_agent_appointments ADD COLUMN blueprint_version INTEGER",
+    "INSERT INTO schema_migrations VALUES (10,'appointment_role_versions','before')",
+    "PRAGMA user_version=10",
+    "ALTER TABLE device_agent_appointments ADD COLUMN blueprint_version INTEGER DEFAULT 1; "
+    "INSERT INTO schema_migrations VALUES (10,'appointment_role_versions','before'); PRAGMA user_version=10",
+])
+def test_inconsistent_appointment_upgrades_are_rejected_before_writing(tmp_path, change):
+    path = tmp_path / "mile201.db"
+    _schema_nine(path)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.executescript(change)
+    before = path.read_bytes()
+    with pytest.raises(DatabaseSchemaError, match="inconsistent"):
+        Mile201DB(path).init()
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("version, expected", [(5, "none"), (6, "none"), (7, "private"), (8, "private")])
 def test_published_workspace_keeps_its_agent_and_only_verified_private_access(tmp_path, version, expected):
     path = tmp_path / "mile201.db"

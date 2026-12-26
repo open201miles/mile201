@@ -243,7 +243,9 @@ class BlueprintStore:
         waiting = self.runner.next_tasks(conn, agents) if self.runner else {}
         for agent in agents:
             task = waiting.get(agent["blueprint_id"])
-            agent["next_task"] = {"id": task["id"], "title": task["title"]} if task else None
+            agent["next_task"] = {key: task[key] for key in ("id", "title", "version")} if task else None
+        if self.runner:
+            self.runner.attach_model_calls(conn, agents)
         return agents
 
     def slots(self, device: str) -> dict[str, dict]:
