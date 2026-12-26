@@ -665,3 +665,14 @@ def test_old_schedule_retry_is_not_advertised_or_run_on_a_new_role(workspace):
         current, = _runs(client)
         assert current["next_attempt_at"] is None and len(calls) == 1
         assert current["task_id"] == old["task_id"] and current["task_status"] == "open"
+
+def test_a_schedule_whose_role_disappeared_produces_no_new_task(workspace):
+    from test_roles import MODULE
+
+    with _host(workspace) as (client, owner, calls, _):
+        agent = _agent(client, owner)
+        _schedule(client, owner, agent)
+        (workspace / "modules" / MODULE).rename(workspace / "removed")
+        _round(client, seconds=901)
+        assert _tasks(client) == [] and not calls
+        assert _last(client)["reason_code"] == "agent_role_source_removed"

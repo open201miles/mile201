@@ -294,6 +294,14 @@ mile201 export-roles --workspace /path/to/workspace --output roles.json
 mile201 serve --role-library roles.json --role-library-sha256 SHA256
 ```
 
+Each role tied to a module keeps its verified source, including copies. Before
+a model call or a scheduled assignment, the host checks the registered revision
+and the original prompt again. If the source was removed, changed or cannot be
+verified, the role pauses. Its definition and chat history stay readable. Restore
+the same verified version or select a reviewed replacement. For a package without
+Git the verified export supplies the roles. Roles you write from scratch remain
+independent.
+
 **Als Entwurf verwenden** opens a role in the editor. You can also write a role of your own,
 without any module. Saving creates a private,
 versioned definition for the paired device. Earlier versions can be compared and
