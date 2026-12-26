@@ -12,11 +12,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 _MIGRATIONS = {
     1: "initial_core_schema", 2: "isolated_gui_chat_turns", 3: "local_device_auth",
     4: "device_role_blueprints", 5: "device_agent_profiles", 6: "device_agent_runs",
     7: "device_agent_appointments", 8: "agent_auto_work", 9: "device_agent_permissions",
+    10: "appointment_role_versions",
 }
 _PENDING_TASK_CONTEXT = "device_agent_permissions_pending_task_context"
 _PROFILE_COLUMNS = {"blueprint_id", "profile_version", "blueprint_version", "backend", "model", "configured_at"}
@@ -361,6 +362,9 @@ class Mile201DB:
 
         profiles = columns("device_agent_profiles")
         appointments = columns("device_agent_appointments")
+        role_column = appointments.pop("blueprint_version", None)
+        if role_column is not None and role_column != ("INTEGER", 0, None, 0):
+            raise inconsistent
         complete = (
             profiles.keys() == _PROFILE_COLUMNS | {"auto_work", "memory_mode", "allow_task_context"}
             and appointments.keys() == _APPOINTMENT_COLUMNS | {"include_tasks"}
@@ -368,8 +372,16 @@ class Mile201DB:
             and profiles["memory_mode"] == ("TEXT", 1, "'none'", 0)
             and profiles["allow_task_context"] == appointments["include_tasks"] == ("INTEGER", 0, None, 0)
         )
-        if version == 9 or 9 in history:
-            if version != 9 or history != _MIGRATIONS or not complete:
+        if version >= 9 or 9 in history or 10 in history:
+            expected = {v: name for v, name in _MIGRATIONS.items() if v <= version}
+            if (version not in (9, 10) or history != expected or not complete
+                    or (version == 10) != (role_column is not None)):
+                raise inconsistent
+            if version == 10 and conn.execute(
+                """SELECT 1 FROM device_agent_appointments a WHERE a.blueprint_version IS NOT NULL AND
+                   (a.blueprint_version < 1 OR NOT EXISTS (SELECT 1 FROM device_blueprint_revisions r
+                    WHERE r.blueprint_id=a.blueprint_id AND r.version=a.blueprint_version)) LIMIT 1"""
+            ).fetchone():
                 raise inconsistent
             if pending:
                 # The only state the first transaction can leave for the schedule check.
@@ -385,7 +397,7 @@ class Mile201DB:
                 raise inconsistent
             return "current"
 
-        if {"memory_mode", "allow_task_context"} & profiles.keys() or "include_tasks" in appointments:
+        if role_column is not None or {"memory_mode", "allow_task_context"} & profiles.keys() or "include_tasks" in appointments:
             # Very old workspaces can retain empty tables. Never trust a partially applied grants migration.
             if (version >= 5 or not complete or conn.execute("SELECT 1 FROM device_agent_profiles LIMIT 1").fetchone()
                     or conn.execute("SELECT 1 FROM device_agent_appointments LIMIT 1").fetchone()):
@@ -455,6 +467,17 @@ class Mile201DB:
                 # NULL identifies old appointments whose descriptions may contain a generated task list.
                 conn.execute("""ALTER TABLE device_agent_appointments ADD COLUMN include_tasks INTEGER
                                 CHECK (include_tasks IN (0,1))""")
+            if "blueprint_version" not in appointments:
+                conn.execute("""ALTER TABLE device_agent_appointments ADD COLUMN blueprint_version INTEGER
+                                CHECK (blueprint_version > 0)""")
+                if state in ("legacy", "pending", "current"):
+                    # A restore always creates a newer revision. Only revision 1 rules out a prior binding.
+                    # Leave all other old tasks available for manual review, even on subsequent restarts.
+                    conn.execute("""UPDATE device_agent_appointments SET blueprint_version=1 WHERE blueprint_id IN (
+                                    SELECT p.blueprint_id FROM device_agent_profiles p JOIN device_blueprints b
+                                    ON b.id=p.blueprint_id JOIN device_blueprint_revisions r
+                                    ON r.blueprint_id=p.blueprint_id AND r.version=p.blueprint_version
+                                    WHERE p.blueprint_version=1 AND b.deleted=0)""")
             migrations = _MIGRATIONS.copy()
             if state == "legacy" and conn.execute("SELECT 1 FROM device_agent_profiles LIMIT 1").fetchone():
                 conn.execute("UPDATE device_agent_profiles SET memory_mode='private'")

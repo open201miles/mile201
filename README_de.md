@@ -314,6 +314,22 @@ verwendet. Erlaubt sind nur das Modell des lokalen GUI-Chats und der Modus `safe
 anderes Chatmodell, verwendet der Agent dieses. Eine geänderte Rolle lässt den Agenten auf seiner alten Version, bis du ihn
 aktualisierst. Wird die Rolle gelöscht, verschwindet auch der Agent.
 
+Pausiere vor dem Wechsel der Rollenversion die aktiven Zeitpläne des Agenten unter **Routinen**.
+Ist noch ein Zeitplan aktiv, meldet `/materialize` den Fehler `409 agent_schedule_active`.
+Die bisherige Version bleibt eingerichtet. Wird gerade ein Termin gespeichert, warte den Vorgang
+ab und versuche es erneut. Abgeschlossene Einzeltermine musst du nicht pausieren. Kann der Host
+eine vorhandene Zeitplandatenbank nicht prüfen, meldet er `503 agent_schedule_check_unavailable`.
+Stelle vor dem nächsten Versuch den Zugriff auf den passenden Scheduler und seine Datenbank wieder her.
+Nach dem Wechsel kannst du am Gerät, das den Agenten eingerichtet hat, die gewünschten Zeitpläne
+wieder einschalten. Eine Änderung von `auto_work` allein überträgt keinen Zeitplan.
+
+Ab Schema 10 ist jede Terminaufgabe an die Rollenversion bei ihrer Erstellung gebunden. Ältere
+Aufgaben bleiben zur manuellen Prüfung erhalten. Eine andere Version übernimmt sie nicht automatisch.
+Beim Update bleiben nur verifizierte frühere Termine von Agenten mit Rollenversion 1 für den
+automatischen Start freigegeben. Ältere Datenbanken belegen nicht, welche früheren Rollenversionen
+einen Zeitplan verwendet haben. Prüfe deshalb bestehende aktive Zeitpläne, wenn du schon vor dem
+Update die Rolle gewechselt hast. Sichere vor dem Update beide Datenbanken.
+
 **Agentenläufe:** Ein Agent bearbeitet mit dem lokalen Chatmodell eine Aufgabe nach der anderen,
 ohne Werkzeuge. `Lokal starten` (`POST /api/agent-studio/blueprints/{id}/start`) nimmt die älteste
 offene Aufgabe der höchsten Priorität, bei der als Zuständiger die ID des Agenten
@@ -326,10 +342,15 @@ Ein Mensch nimmt sie ab, der Agent setzt nie `done`. Nicht zugewiesene und
 anderen zugewiesene Aufgaben rührt er nie an.
 
 Die automatische Bearbeitung ist standardmäßig aus. Das gekoppelte Gerät schaltet sie je Agent mit
-`execution.auto_work: true` im bestehenden `/materialize`-Aufruf ein. Der Worker prüft alle zehn Sekunden
-auf zugewiesene offene Aufgaben. Die Reihenfolge ist kritisch, hoch, normal und niedrig, innerhalb jeder
-Priorität zuerst die älteste Aufgabe. Bei gleichen Namen im Arbeitsbereich ist eine eindeutige Zuweisung
-nötig, etwa über die Agenten-ID. Mit `execution.auto_work: false` übernimmt der Worker keine weiteren
+`execution.auto_work: true` im bestehenden `/materialize`-Aufruf ein. Lässt du das Feld beim erneuten
+Speichern derselben Rollenversion weg, bleibt die Einstellung erhalten. Wechselst du zu einer
+anderen Rollenversion, ist die automatische Bearbeitung aus, bis du sie für diese Version
+ausdrücklich mit `true` einschaltest.
+
+Der Worker prüft alle zehn Sekunden auf zugewiesene offene Aufgaben. Die Reihenfolge ist kritisch,
+hoch, normal und niedrig, innerhalb jeder Priorität zuerst die älteste Aufgabe. Bei gleichen Namen
+im Arbeitsbereich ist eine eindeutige Zuweisung nötig, etwa über die Agenten-ID.
+Mit `execution.auto_work: false` übernimmt der Worker keine weiteren
 Aufgaben. Den laufenden Durchgang kannst du über die vorhandene Stoppfunktion beenden.
 Geplante Aufgaben bleiben bei ihren Routinen. Offene Aufgaben mit Laufbeleg kannst du jederzeit manuell starten.
 Von jedem gekoppelten Gerät aus kannst du gemeinsame Aufgaben einem eingeschalteten Agenten zuweisen und unterbrochene, weiterhin offene Aufgaben von Hand neu starten.
