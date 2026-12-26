@@ -289,6 +289,49 @@ fehlende oder widerrufene Anmeldung 401, andere Geräte oder fehlende Freigabe 4
 fehlende oder ungeeignete Kopie 503. Verwirf Einträge bei Sitzungswechsel oder Fehlern.
 Steuerinhalte und Belegzuordnung bleiben außerhalb dieser Freigabe.
 
+### Konten, Kredite und Steuerjahre
+
+Beide Ansichten verwenden die geschlossene Kopie `state/persoenliches.db`. Die Freigaben
+für Zähler, Kontakte und Abos gelten hier jeweils nur für ihre bisherigen Funktionen.
+Richte jede weitere Ansicht für genau ein gekoppeltes Gerät ein und starte den Host neu.
+Entferne für den Widerruf die jeweilige Freigabe und starte ihn erneut. Ein abgemeldetes
+Gerät erhält keinen Zugriff. Weder der Browser noch ein URL-Parameter wählt das Profil.
+
+* **Konten und Kredite**. Prüfe vorab, dass alle Konten und Kredite in der Kopie für dieses
+  Gerät freigegeben sind und zu einem einzigen Bestand gehören. Diese Tabellen haben
+  keine Profilspalte. Bei ungeklärter Zuordnung bleibt die Ansicht gesperrt. Setze
+  `MILE201_FINANCE_DEVICE_ID` und `MILE201_FINANCE_SNAPSHOT_SHA256` auf die Geräte-ID
+  und die 64 kleinen Hexzeichen der SHA-256-Prüfsumme der geprüften Gesamtdatei. Prüfe
+  die Zuordnung nach jedem Austausch erneut. Der Host prüft das Abbild in derselben
+  Lesetransaktion wie die Abfrage. Dafür sind SQLite mit `Connection.serialize()`
+  (Python ab 3.11) und eine Kopie bis 64 MiB nötig. `GET /api/personal/finance`
+  liefert Kontostand mit optionalem Stichtag sowie Monatsrate mit Aktivstatus.
+  Die Währung ist unbekannt. Namen, Kontonummern, Referenzen und Notizen bleiben lokal.
+* **Steuerjahre**. Setze `MILE201_TAX_DEVICE_ID` und `MILE201_TAX_PROFILE` auf die
+  Geräte-ID und den exakt passenden Wert der Spalte `username`. Die Großschreibung zählt.
+  `GET /api/personal/tax` liefert nur die Anzahl der Belege und Posten je Steuerjahr
+  für dieses Profil. Daraus folgt keine Aussage zur steuerlichen Abziehbarkeit.
+  Der separat freigegebene bisherige Gesamtzähler bleibt profilübergreifend.
+
+Beide Wege akzeptieren nur `limit` (1–100, Standard 50) und `offset` (ab 0).
+Die Antwort enthält `items`, `total`, `limit`, `offset`, `next_offset` und je zwei
+Angaben zu vorhandenen Tabellen (`accounts` und `credits` bzw. `documents` und `entries`).
+Fehlende Werte sind `null`. Fehlen beide Quelltabellen, ist das Format ungeeignet,
+weicht das Finanzabbild ab oder ist die Kopie in Benutzung, kann der Host mit HTTP 503
+antworten. Keine Datenbank wird angelegt, migriert oder im Browser benannt.
+
+Spaltenvertrag aus den öffentlichen Tabellendefinitionen für
+`bank_accounts`, `credit_contracts`, `steuer_dokumente` und `steuer_posten`.
+BACH `506beef1aa39e3dc47d9f2d8c08ab42c10fe9d88`, `system/data/schema/schema.sql`.
+
+Ermittle die Prüfsumme der ruhenden Datei lokal mit `shasum -a 256` oder
+`Get-FileHash -Algorithm SHA256` und verwende den Hexwert in Kleinbuchstaben.
+Der Host vergleicht `SHA-256` über `Connection.serialize()` aus der laufenden
+Lesetransaktion. Journal-, WAL- und SHM-Dateien sowie ein Austausch während
+der Abfrage sperren die Ausgabe. Fehlt diese SQLite-Funktion, meldet der Host
+dem freigegebenen Gerät `finance_snapshot_check_unavailable`. Die Ansicht der
+Steuerjahre bleibt unabhängig verwendbar.
+
 ## Rollen, Rollenchat und Agentenprofile
 
 Der Reiter **Rollen** (`/agenten/blueprints?tab=roles`) zeigt die Rollen, die installierte

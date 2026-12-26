@@ -67,19 +67,24 @@ def _page(db: sqlite3.Connection, *, contacts: bool, limit: int, offset: int) ->
             "next_offset": offset + limit if offset + limit < total else None}
 
 
+def page_parameters(request: Request) -> tuple[int, int]:
+    params = request.query_params
+    if any(key not in {"limit", "offset"} or len(params.getlist(key)) != 1
+           or not re.fullmatch(r"[0-9]{1,10}", value) for key, value in params.items()):
+        raise HTTPException(400, "invalid_page")
+    limit, offset = int(params.get("limit", "50")), int(params.get("offset", "0"))
+    if not 1 <= limit <= 100:
+        raise HTTPException(400, "invalid_page")
+    return limit, offset
+
+
 def build_personal_router(state: Path, device: str) -> APIRouter:
     router = APIRouter(include_in_schema=False)
 
     def read(request: Request, *, contacts: bool) -> dict[str, Any]:
         if request_device_id(request) != device:
             raise HTTPException(404, "not_available")
-        params = request.query_params
-        if any(key not in {"limit", "offset"} or len(params.getlist(key)) != 1
-               or not re.fullmatch(r"[0-9]{1,10}", value) for key, value in params.items()):
-            raise HTTPException(400, "invalid_page")
-        limit, offset = int(params.get("limit", "50")), int(params.get("offset", "0"))
-        if not 1 <= limit <= 100:
-            raise HTTPException(400, "invalid_page")
+        limit, offset = page_parameters(request)
         result = read_snapshot(state, lambda db: _page(db, contacts=contacts, limit=limit, offset=offset))
         if result is None:
             raise HTTPException(503, "not_available")

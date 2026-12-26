@@ -294,6 +294,45 @@ missing or revoked authentication 401, a different device or no grant 404, and a
 or incompatible copy 503. Discard rows when the session changes or a request fails.
 Tax document contents and receipt matching are outside this grant.
 
+### Accounts, credit and tax years
+
+Both views use the closed snapshot at `state/persoenliches.db`. Existing count, contact
+and subscription grants do not enable either view. Authorize one paired device per view
+and restart the host. To revoke access, remove that grant and restart. Signed-out devices
+have no access. The browser cannot select a profile, including via query parameters.
+
+* **Accounts and credit**. First confirm that all accounts and loans in the snapshot belong
+  to a single approved source for this device. These tables have no profile column.
+  Leave access disabled if ownership is uncertain. Set `MILE201_FINANCE_DEVICE_ID` and
+  `MILE201_FINANCE_SNAPSHOT_SHA256` to the device ID and the 64 lowercase hexadecimal
+  digits of the SHA-256 digest of the entire reviewed file. Repeat the review after each
+  replacement. The host checks the image within the same read transaction as the query.
+  This requires SQLite with `Connection.serialize()` (Python 3.11 or later) and a snapshot
+  up to 64 MiB. `GET /api/personal/finance` returns balances with optional dates and
+  monthly payments with active status. Currency is unknown. Names, account numbers,
+  references and notes remain local.
+* **Tax years**. Set `MILE201_TAX_DEVICE_ID` and `MILE201_TAX_PROFILE` to the device ID
+  and an exact, case-sensitive match for the `username` column. `GET /api/personal/tax`
+  returns only document and entry counts by tax year for that profile. Counts do not
+  indicate deductibility. The separately granted existing overall count spans profiles.
+
+Both routes accept only `limit` (1–100, default 50) and `offset` (starting at 0).
+Responses include `items`, `total`, `limit`, `offset`, `next_offset` and two source flags
+(`accounts` and `credits` or `documents` and `entries`). Unavailable values are `null`.
+Two missing sources, an unsupported schema, a different financial snapshot or a busy
+database can yield HTTP 503. Neither route creates, migrates or discloses a database path.
+
+The columns follow the public definitions of
+`bank_accounts`, `credit_contracts`, `steuer_dokumente` and `steuer_posten`.
+BACH `506beef1aa39e3dc47d9f2d8c08ab42c10fe9d88`, `system/data/schema/schema.sql`.
+
+Compute the digest of the closed file locally with `shasum -a 256` or
+`Get-FileHash -Algorithm SHA256` and use the lowercase hex value.
+The host checks `SHA-256` over `Connection.serialize()` from the open read
+transaction. Journal, WAL and SHM sidecars or a replacement during the read
+block the response. Without this SQLite feature, the device receives
+`finance_snapshot_check_unavailable`. Tax years remain independently available.
+
 ## Roles, role chat and agent profiles
 
 The **Rollen** tab (`/agenten/blueprints?tab=roles`) lists the roles that installed
