@@ -501,6 +501,14 @@ und den Commit in `ocean.install.json` ab. Fehlen Nachweise oder widersprechen
 sie sich, bleibt die Quelle unbekannt. Die Angabe beschreibt den installierten
 Stand. Lokale Änderungen am Quelltext erfordern eine eigene Prüfung.
 
+Bei geprüftem Installationsbeleg ist `installation_kind` gleich `git`.
+Beim Start sucht der Host im installierten Commit nach nicht leeren Dateien
+`README.md` (Englisch) und `README_de.md` (Deutsch). `readme_languages`
+enthält nur die verfügbaren Sprachkürzel. Fehlen die lokalen Git-Objekte, kann
+der Stand bekannt sein, der Hilfelink bleibt dann aus. Ein geprüftes GUI-Archiv
+trägt die eigene Kennzeichnung `gui_archive`. Die Abfrage liefert weder Inhalte
+noch lokale Pfade und stellt keine Netzwerkverbindung her.
+
 Übergib für die Oberfläche die Prüfsumme des veröffentlichten Manifests mit
 `--gui-manifest-sha256`. Beim Start und bei `POST /api/modules/refresh` prüft
 der Host dieselbe Summe und sämtliche Dateien. Bei älteren Manifesten kann

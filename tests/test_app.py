@@ -704,6 +704,7 @@ def test_marker_reports_the_launched_release_and_rechecks_files(tmp_path, releas
         modules = client.get("/api/modules").json()["modules"]
         web = next(m for m in modules if m["id"] == gui)
         assert web["available"] and web["source_commit"] == "a" * 40 and web["version"] == "0.9.4"
+        assert web["installation_kind"] == "gui_archive" and web["readme_languages"] == []
         assert not next(m for m in modules if m["id"] == "mile201")["source_commit"]
         assert registry.probe_one(gui).available
         # A self-consistent replacement is still not the release passed at launch.
