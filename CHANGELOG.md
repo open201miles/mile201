@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Paired devices can check one local service capability at a time without contacting a provider or starting a schedule.
+
+- Paired devices can export their routine library as a Routinika v1 bundle when the installed calendar library supports stable exchange identifiers.
+
 - The history page (`/agenten/sessions`) has interfaces: `/api/agent-history/sessions`, `/api/agent-history/sessions/{id}` and `/api/agent-history/tasks`. They show the chats and agent runs of the signed-in device, and when agents took and returned tasks. Other devices cannot see these chats and results. The host does not store when a chat took place, so chats have no time.
 
 - The tray and other clients of `/api/status`, `/api/models`, `/api/model` and `/api/slots` now see and change the chat model that is really used. Before, the list of models was empty and a choice had no effect. Without a chosen model, `/api/status` names none. A model set with the start command cannot be changed there and is refused with the reason.

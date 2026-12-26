@@ -189,14 +189,13 @@ class _PinnedGit:
         origin = self._run("config", "--local", "--no-includes", "--get-all", "remote.origin.url")
         if not _same_repository(origin.decode("utf-8").strip(), module_id):
             raise RoleUnavailable("role_origin_mismatch")
-        if self._run("rev-parse", "--verify", "HEAD").strip() != commit.encode():
-            raise RoleUnavailable("role_pin_mismatch")
+        self._pin = commit
         self._reader: subprocess.Popen | None = None
         self._watchdog: threading.Timer | None = None
         self._trees: dict[str, dict[bytes, tuple[bytes, str]]] = {}
 
-    def read_root(self, commit: str) -> None:
-        raw = self._read_object(commit, "commit", 256 * 1024)
+    def read_root(self) -> None:
+        raw = self._read_object(self._pin, "commit", 256 * 1024)
         root = raw.split(b"\n", 1)[0].removeprefix(b"tree ").decode("ascii")
         if not SHA.fullmatch(root):
             raise RoleUnavailable("role_git_object_invalid")
@@ -257,7 +256,10 @@ class _PinnedGit:
             raise RoleUnavailable("role_git_object_invalid")
         try:
             process = self._open_reader()
-            process.stdin.write(oid.encode("ascii") + b"\n")
+            # Resolve HEAD only for the root commit. Every child uses its exact
+            # parent-supplied ID. The expected commit ID remains the install pin.
+            request = b"HEAD" if kind == "commit" else oid.encode("ascii")
+            process.stdin.write(request + b"\n")
             process.stdin.flush()
             return self._checked_object(process.stdout, oid, kind, limit)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -272,6 +274,12 @@ class _PinnedGit:
     def _checked_object(stream, oid: str, kind: str, limit: int) -> bytes:
         prefix = f"{oid} {kind} ".encode("ascii")
         line = stream.readline(128)
+        if kind == "commit":
+            if line == b"HEAD missing\n":
+                raise RoleUnavailable("role_git_read_failed")
+            actual = line.partition(b" ")[0]
+            if re.fullmatch(rb"[0-9a-f]{40}", actual) and actual != oid.encode("ascii"):
+                raise RoleUnavailable("role_pin_mismatch")
         count = line[len(prefix):-1]
         if not line.startswith(prefix) or not line.endswith(b"\n") or not count.isdigit():
             raise RoleUnavailable("role_git_object_invalid")
@@ -328,7 +336,7 @@ def _module_roles(workspace: Path, module_id: str, commit: str) -> list[dict]:
     if _declares_no_roles(workspace / "modules" / module_id / MODULE_MANIFEST):
         return []
     with closing(_PinnedGit(workspace / "modules" / module_id, module_id, commit)) as source:
-        source.read_root(commit)
+        source.read_root()
         return _bound_module_roles(source, module_id, commit)
 
 

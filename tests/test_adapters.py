@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -547,6 +549,59 @@ def test_missing_and_broken_adapters_degrade_safely(tmp_path: Path) -> None:
     rows = registry.sync_to_db(db)
     assert len(rows) == 2
     assert all(row["enabled"] is False for row in rows)
+
+
+def test_registry_persists_each_fresh_probe_set_in_one_transaction(tmp_path, monkeypatch):
+    db = Mile201DB(tmp_path / "mile201.db")
+    db.init()
+    specs = tuple(replace(spec, requires_python=None) for spec in PUBLIC_ADAPTER_SPECS[:2])
+    first, second = [spec.module_id for spec in specs]
+    registry = AdapterRegistry(specs=specs)
+    events = []
+    connect = db._connect
+
+    @contextmanager
+    def traced():
+        events.append("connect")
+        with connect() as conn:
+            conn.set_trace_callback(lambda sql: events.append(sql.split()[0]))
+            yield conn
+
+    def available(spec):
+        events.append(spec.module_id)
+        return AdapterStatus(spec.module_id, spec.role, spec.repo_url, True, "available",
+                             capabilities=["read"], version="1.0")
+
+    def broken(spec):
+        events.append(spec.module_id)
+        raise RuntimeError("private probe detail")
+
+    monkeypatch.setattr(db, "_connect", traced)
+    assert AdapterRegistry(specs=()).sync_to_db(db) == []
+    assert events == []
+    registry.register_probe(first, available)
+    registry.register_probe(second, broken)
+    rows = registry.sync_to_db(db)
+    assert events[:3] == [first, second, "connect"]
+    assert events.count("connect") == events.count("BEGIN") == events.count("COMMIT") == 1
+    assert [row["id"] for row in rows] == [first, second]
+    assert rows[0]["enabled"] and rows[0]["capabilities"] == ["read"]
+    assert not rows[1]["enabled"] and rows[1]["status"] == "degraded"
+    assert rows[1]["detail"]["reason"] == "probe_failed:RuntimeError"
+
+    registry.register_probe(first, broken)
+    registry.register_probe(second, available)
+    with connect() as conn:
+        conn.execute(f"""CREATE TRIGGER reject_update BEFORE UPDATE ON modules
+                         WHEN NEW.id = '{second}' BEGIN SELECT RAISE(ABORT, 'fixture'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="fixture"):
+        registry.sync_to_db(db)
+    assert db.list_modules() == sorted(rows, key=lambda row: row["id"])
+    with connect() as conn:
+        conn.execute("DROP TRIGGER reject_update")
+    updated = registry.sync_to_db(db)
+    assert [row["status"] for row in updated] == ["degraded", "available"]
+    assert db.list_modules() == sorted(updated, key=lambda row: row["id"])
 
 
 def test_chat_turn_custom_handler_and_fallback() -> None:

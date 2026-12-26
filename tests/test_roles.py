@@ -63,15 +63,60 @@ def test_one_bounded_reader_per_source_check(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", observe)
     library = RoleLibrary(tmp_path, (f"{MODULE}={commit}",))
     assert library.roles[0]["prompt_text"] == PROMPT
-    assert len(processes) <= 3  # origin, HEAD and one object reader
+    assert len(processes) == 2  # origin and one reader for HEAD, trees and blobs
     assert all(process.poll() == 0 for process in processes)
     processes.clear()
     fresh = library.current(verify=True)
-    assert fresh.roles == library.roles and 0 < len(processes) <= 3
+    assert fresh.roles == library.roles and len(processes) == 2
     assert all(process.poll() == 0 for process in processes)
     # The next verification must still see a changed binding.
     _git(repo, "remote", "set-url", "origin", "https://github.com/example/mismatched")
     assert library.current(verify=True).unavailable == {MODULE: "role_origin_mismatch"}
+
+
+def test_only_the_current_pinned_commit_can_supply_roles(tmp_path):
+    repo, commit = _module(tmp_path)
+    pins = (f"{MODULE}={commit}",)
+    (repo / "prompts" / "review.md").write_text("changed", encoding="utf-8")
+    assert RoleLibrary(tmp_path, pins).roles[0]["prompt_text"] == PROMPT
+    _git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qam", "New")
+    assert _git(repo, "cat-file", "-t", commit) == "commit"
+    library = RoleLibrary(tmp_path, pins)
+    assert not library.roles and library.unavailable == {MODULE: "role_pin_mismatch"}
+    _git(repo, "checkout", "--detach", commit)
+    assert library.current(verify=True).roles[0]["prompt_text"] == PROMPT
+
+
+def test_unborn_head_cannot_supply_a_role(tmp_path):
+    repo = tmp_path / "modules" / MODULE
+    repo.mkdir(parents=True)
+    _git(repo, "init", "--quiet")
+    _git(repo, "remote", "add", "origin", REPO)
+    (repo / MANIFEST).write_text('{"roles":[{}]}', encoding="utf-8")
+    library = RoleLibrary(tmp_path, (f"{MODULE}=" + "a" * 40,))
+    assert not library.roles and library.unavailable == {MODULE: "role_git_read_failed"}
+
+
+@pytest.mark.parametrize(("header", "error"), [
+    (b"b" * 40 + b" commit 5\n", "role_pin_mismatch"),
+    (b"a" * 40 + b" blob 5\n", "role_git_object_invalid"),
+    (b"a" * 40 + b" commit 262145\n", "role_git_object_too_large"),
+    (b"a" * 40 + b" commit 5", "role_git_object_invalid"),
+    (b"HEAD missing\n", "role_git_read_failed"),
+])
+def test_bad_head_frame_is_rejected_before_payload(header, error):
+    stream = io.BytesIO(header + (b"hello\n" if header.endswith(b"\n") else b""))
+    with pytest.raises(RoleUnavailable, match=error):
+        _PinnedGit._checked_object(stream, "a" * 40, "commit", 256 * 1024)
+    assert stream.tell() == len(header)
+
+
+def test_commit_frame_must_be_complete_and_match_pin():
+    oid = hashlib.sha1(b"commit 5\0hello", usedforsecurity=False).hexdigest()
+    header = f"{oid} commit 5\n".encode()
+    for payload in (b"hell", b"wrong\n", b"hello!"):
+        with pytest.raises(RoleUnavailable, match="role_git_object_invalid"):
+            _PinnedGit._checked_object(io.BytesIO(header + payload), oid, "commit", 256 * 1024)
 
 
 def test_oversized_prompt_does_not_consume_or_hide_the_following_role(tmp_path):

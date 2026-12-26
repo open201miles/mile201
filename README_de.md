@@ -218,6 +218,38 @@ Bestehende API-Clients können `mile201 serve --legacy-local-auth` mit einem
 gemeinsamen Bearer-Token in `MILE201_AUTH_TOKEN` verwenden. Dieser Modus verlangt
 das Token bei Lese- und Schreibzugriffen und startet ausschließlich ohne GUI-Distribution.
 
+## Kalender und Routinen austauschen
+
+Öffne die Pfade auf einem gekoppelten Gerät im angemeldeten Arbeitsbereich.
+Schütze die heruntergeladenen Dateien wie den Kalender selbst. Der Austausch erfolgt
+manuell und ohne Hintergrundabgleich.
+
+- Speichere für UpToday `/api/calendar/export?format=ics&view=month&date=2027-03-01`
+  mit dem gewünschten Datum als ICS-Datei und nutze den Kalenderimport. Termine behalten
+  ihre lokale Uhrzeit. Eine fällige Routine ist ein ganztägiger Eintrag mit fester Kennung
+  je Routine und lokalem Fälligkeitstag. Beim erneuten Import werden gleiche Kennungen
+  aktualisiert. Prüfe frühere Importe mit zufälligen Kennungen vorab, da diese sich
+  nachträglich nicht zuordnen lassen.
+- Speichere für Routinika Desktop `/api/routines/export` als `routinika-bundle-v1.json`.
+  Sichere das Ziel vor dem Import. Ein erneuter Import ersetzt passende Bibliothekseinträge
+  **und ihre Schritte**. Lokale Änderungen werden dabei überschrieben. Die Datei enthält
+  Namen, Beschreibungen, Wiederholungsintervalle und Aktivstatus. Agentenzuweisungen,
+  Verlauf, nächste Fälligkeit, Schritte, Einstellungen und Anhänge entfallen. Quartale und
+  Halbjahre entsprechen drei bzw. sechs Monaten. Nicht darstellbare feste Tage oder
+  Faktoren außerhalb des Desktop-Bereichs 1–365 führen zu HTTP 422.
+
+Nutze für beide Wege einen Stand von assistant-core mit `Life.prepare_exchange`.
+Ältere Bibliotheken behalten das bisherige Kalenderverhalten, der Bundle-Export meldet 503.
+Bei einer bestehenden Routinen-Datenbank halte den Host an, sichere `state/termine-routinen.db`
+und führe im Arbeitsbereich mit der Python-Umgebung des Hosts folgenden Schritt aus.
+Starte danach den Host neu. Die wiederholbare Transaktion ergänzt fehlende anonyme
+Routine-Kennungen. Exporte führen sie nie selbst aus. Fehlt die Vorbereitung, melden sie HTTP 409.
+
+```python
+from assistant_core import Life
+print(Life("state/termine-routinen.db").prepare_exchange())
+```
+
 ## Notizen und Zeitpläne
 
 Zwei Seiten der gemeinsamen GUI verwenden optionale Bibliotheken. Installiere die
@@ -265,6 +297,72 @@ Gerät zeigen, wie viele Kontakte, Abos und Steuerbelege die Kopie enthält. Leg
 `<workspace>/state/persoenliches.db` ab und starte den Host mit `MILE201_COUNTS_DEVICE_ID` und der ID dieses
 Geräts (`GET /api/device-auth/me`). `GET /api/personal/counts` liefert dann drei Anzahlen und keine Inhalte.
 Andere Geräte erhalten `404`. Die Kopie muss ruhen: Bei Journal, WAL-Datei oder Sperre lautet die Antwort `503`.
+
+**Kontakte und Abos** brauchen eine eigene Freigabe. Setze `MILE201_PERSONAL_DEVICE_ID` auf
+die ID eines gekoppelten Geräts und starte den Host neu. Die Freigabe für Anzahlen allein erlaubt
+keinen Zugriff auf die Einträge. Entferne die Einstellung und starte den Host neu, um den Zugriff
+zu entziehen. Nur das ausgewählte Gerät sieht die beiden GET-Routen in `/api/gui/capabilities`.
+Sie lesen dieselbe ruhende Kopie und lassen sie unverändert.
+
+- `/api/personal/contacts` liefert `id`, `name`, `organization`, `email` und `phone` (Mobilnummer zuerst).
+  Wie die ursprüngliche Kontaktliste zeigt die Ansicht nur Kontakte mit `is_active = 1`.
+  Daher kann die Anzahl kleiner sein als die Zahl aller kopierten Kontakte.
+- `/api/personal/subscriptions` liefert `id`, `name`, `provider`, `amount` (erfasster Monatsbetrag),
+  `currency` (in dieser Quelle null), `interval` (Zahlungsintervall) und `status`.
+  Alle Einträge bleiben sichtbar. Deaktivierte Einträge haben den Status `inactive`.
+  Bei aktiven Zeilen gibt das Bestätigungsfeld `confirmed` oder `unconfirmed` vor.
+  Unbekannter Status und fehlende Werte ergeben null. Ein unbestätigter Eintrag kann ein
+  Einzelkauf sein. Der Host leitet daraus keine Verträge oder Summen ab.
+
+Beide Routen akzeptieren `limit` (1–100, Vorgabe 50) und `offset` (0–9999999999, Vorgabe 0).
+Die Antwort enthält `items` nach aufsteigender ganzzahliger ID, `total`, `limit`, `offset` und
+`next_offset` (null auf der letzten Seite). Leere Seiten liefern 200, ungültige Parameter 400,
+fehlende oder widerrufene Anmeldung 401, andere Geräte oder fehlende Freigabe 404 und eine
+fehlende oder ungeeignete Kopie 503. Verwirf Einträge bei Sitzungswechsel oder Fehlern.
+Steuerinhalte und Belegzuordnung bleiben außerhalb dieser Freigabe.
+
+### Konten, Kredite und Steuerjahre
+
+Beide Ansichten verwenden die geschlossene Kopie `state/persoenliches.db`. Die Freigaben
+für Zähler, Kontakte und Abos gelten hier jeweils nur für ihre bisherigen Funktionen.
+Richte jede weitere Ansicht für genau ein gekoppeltes Gerät ein und starte den Host neu.
+Entferne für den Widerruf die jeweilige Freigabe und starte ihn erneut. Ein abgemeldetes
+Gerät erhält keinen Zugriff. Weder der Browser noch ein URL-Parameter wählt das Profil.
+
+* **Konten und Kredite**. Prüfe vorab, dass alle Konten und Kredite in der Kopie für dieses
+  Gerät freigegeben sind und zu einem einzigen Bestand gehören. Diese Tabellen haben
+  keine Profilspalte. Bei ungeklärter Zuordnung bleibt die Ansicht gesperrt. Setze
+  `MILE201_FINANCE_DEVICE_ID` und `MILE201_FINANCE_SNAPSHOT_SHA256` auf die Geräte-ID
+  und die 64 kleinen Hexzeichen der SHA-256-Prüfsumme der geprüften Gesamtdatei. Prüfe
+  die Zuordnung nach jedem Austausch erneut. Der Host prüft das Abbild in derselben
+  Lesetransaktion wie die Abfrage. Dafür sind SQLite mit `Connection.serialize()`
+  (Python ab 3.11) und eine Kopie bis 64 MiB nötig. `GET /api/personal/finance`
+  liefert Kontostand mit optionalem Stichtag sowie Monatsrate mit Aktivstatus.
+  Die Währung ist unbekannt. Namen, Kontonummern, Referenzen und Notizen bleiben lokal.
+* **Steuerjahre**. Setze `MILE201_TAX_DEVICE_ID` und `MILE201_TAX_PROFILE` auf die
+  Geräte-ID und den exakt passenden Wert der Spalte `username`. Die Großschreibung zählt.
+  `GET /api/personal/tax` liefert nur die Anzahl der Belege und Posten je Steuerjahr
+  für dieses Profil. Daraus folgt keine Aussage zur steuerlichen Abziehbarkeit.
+  Der separat freigegebene bisherige Gesamtzähler bleibt profilübergreifend.
+
+Beide Wege akzeptieren nur `limit` (1–100, Standard 50) und `offset` (ab 0).
+Die Antwort enthält `items`, `total`, `limit`, `offset`, `next_offset` und je zwei
+Angaben zu vorhandenen Tabellen (`accounts` und `credits` bzw. `documents` und `entries`).
+Fehlende Werte sind `null`. Fehlen beide Quelltabellen, ist das Format ungeeignet,
+weicht das Finanzabbild ab oder ist die Kopie in Benutzung, kann der Host mit HTTP 503
+antworten. Keine Datenbank wird angelegt, migriert oder im Browser benannt.
+
+Spaltenvertrag aus den öffentlichen Tabellendefinitionen für
+`bank_accounts`, `credit_contracts`, `steuer_dokumente` und `steuer_posten`.
+BACH `506beef1aa39e3dc47d9f2d8c08ab42c10fe9d88`, `system/data/schema/schema.sql`.
+
+Ermittle die Prüfsumme der ruhenden Datei lokal mit `shasum -a 256` oder
+`Get-FileHash -Algorithm SHA256` und verwende den Hexwert in Kleinbuchstaben.
+Der Host vergleicht `SHA-256` über `Connection.serialize()` aus der laufenden
+Lesetransaktion. Journal-, WAL- und SHM-Dateien sowie ein Austausch während
+der Abfrage sperren die Ausgabe. Fehlt diese SQLite-Funktion, meldet der Host
+dem freigegebenen Gerät `finance_snapshot_check_unavailable`. Die Ansicht der
+Steuerjahre bleibt unabhängig verwendbar.
 
 ## Rollen, Rollenchat und Agentenprofile
 
@@ -505,6 +603,23 @@ Prüfe bei einer verlorenen Antwort zuerst den Beleg. Auch bei unbestätigtem Ab
 die Leseaktion bereits erfolgt sein. Der Prozess hält alle Angebote und geräteübergreifend
 die letzten 256 Belege im Arbeitsspeicher. Beim Neustart verfallen sie.
 
+## Einen lokalen Dienst prüfen
+
+Öffne auf einem gekoppelten Gerät `/connectors`, wähle einen Dienst und drücke
+**Lokal prüfen**. Die entsprechende Leseabfrage lautet `GET /api/connections/check?service=mail`.
+Ersetze `mail` bei Bedarf durch `calendar`, `telegram` oder `briefing`. Die Prüfung
+setzt eine Geräteanmeldung voraus und zeigt nur die lokale Unterstützung. Sie liest
+keine Zugangsdaten, prüft kein Konto und startet weder Versand noch Agent oder Zeitplan.
+
+- Ein Anbieter für E-Mail-Konten fehlt im Host. Das Kalendermodul unterstützt den
+  internen Kalender unter `/life`. Beide Optionen verknüpfen kein externes Konto.
+- Ein Nachrichtenmodul im lokalen Bestand aktiviert keinen Telegram-Versand.
+  Dafür fehlen noch die sichere Ablage der Zugangsdaten sowie Freigabe und Widerruf des Ziels.
+- Öffne für die Tagesübersicht `/routinen`, wähle die Vorlage Morgenbriefing und
+  prüfe Agent, lokale Uhrzeit, Zeitzone und Tage. Der Agent braucht Zugriff auf Aufgaben.
+  Gib auch im Zeitplan die Aufgabenliste frei. Speichern kann die Ausführung aktivieren.
+  Für die Vorschau schließe den Dialog ohne Speichern. Ergebnisse bleiben im Arbeitsbereich.
+
 ## HTTP- und Control-APIs
 
 Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte Lese- und Schreib-Endpunkte bereit:
@@ -555,6 +670,14 @@ Beim Start gleicht der Host die bestätigte Anbieterkennung, das Repository
 und den Commit in `ocean.install.json` ab. Fehlen Nachweise oder widersprechen
 sie sich, bleibt die Quelle unbekannt. Die Angabe beschreibt den installierten
 Stand. Lokale Änderungen am Quelltext erfordern eine eigene Prüfung.
+
+Bei geprüftem Installationsbeleg ist `installation_kind` gleich `git`.
+Beim Start sucht der Host im installierten Commit nach nicht leeren Dateien
+`README.md` (Englisch) und `README_de.md` (Deutsch). `readme_languages`
+enthält nur die verfügbaren Sprachkürzel. Fehlen die lokalen Git-Objekte, kann
+der Stand bekannt sein, der Hilfelink bleibt dann aus. Ein geprüftes GUI-Archiv
+trägt die eigene Kennzeichnung `gui_archive`. Die Abfrage liefert weder Inhalte
+noch lokale Pfade und stellt keine Netzwerkverbindung her.
 
 Übergib für die Oberfläche die Prüfsumme des veröffentlichten Manifests mit
 `--gui-manifest-sha256`. Beim Start und bei `POST /api/modules/refresh` prüft
@@ -673,3 +796,9 @@ Veröffentlicht unter der **MIT-Lizenz** ([`LICENSE`](LICENSE)).
 ---
 
 <sub>Idee & Abnahme: Geiger · Textassistenz: LLM-gestützt</sub>
+
+### Lokale Sicherungsbelege anzeigen
+
+Setze `MILE201_BACKUP_DIR` auf das absolute, aufgelöste lokale Verzeichnis des Sicherungsdienstes. Ohne weitere Angabe prüft der Host den Beleg seiner eigenen Datenbank. Mit `MILE201_BACKUP_DATABASES=mile201.db,mile201.scheduler.db` fordert er beide Belege an. Die Liste enthält höchstens 16 verschiedene Datenbanknamen aus demselben Verzeichnis einschließlich der Hostdatenbank. Ohne Verzeichnis bleibt die Leseprüfung ausgeschaltet.
+
+Der Sicherungsdienst prüft zunächst die Integrität der Kopie. Sein Beleg `<Stamm>.heartbeat.json` enthält genau `db` (absoluter Ursprungspfad), `name` (Dateistamm), `snapshot` (`<Stamm>.20261226T022505Z.db` als Beispiel), `bytes` (positive ganze Zahl), `integrity` (`ok`) und `utc` (Abschluss sekundengenau mit UTC-Versatz `+00:00`). Die Größe der Kopie muss stimmen. Nach 48 Stunden verfällt der Beleg. Fehlt ein Beleg, ist er widersprüchlich, veraltet oder umgeleitet, bleibt die gesamte Gruppe unbestätigt. Angemeldete Geräte sehen nur die Zahl der Quellen und den ältesten und neuesten Bestätigungszeitpunkt. Der Host öffnet keine Sicherungskopie. Die Wiederherstellung wird separat geprüft.

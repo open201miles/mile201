@@ -212,6 +212,36 @@ Existing API-only clients can use an explicitly enabled
 This mode requires the shared Bearer on reads and writes and starts only
 without a GUI distribution.
 
+## Calendar and routine exchange
+
+On a paired device, use the signed-in workspace origin. Save the downloads locally and
+protect them like the calendar itself. These are manual transfers, without background sync.
+
+- For UpToday, save `/api/calendar/export?format=ics&view=month&date=2027-03-01`
+  as an ICS file and use its calendar import. Choose your own date. Appointments
+  keep their local wall time. A due routine is an all-day entry with a stable UID per
+  routine and local due date. Repeating an import updates matching UIDs. Older random
+  UIDs cannot be matched retrospectively. Check old imports first.
+- For Routinika Desktop, save `/api/routines/export` as `routinika-bundle-v1.json`.
+  Back up the destination before importing. A repeat import replaces matching library
+  entries **and their steps**. It does not merge local edits. The file contains names,
+  descriptions, recurrence and active flags. It omits agent assignments, completion
+  history, next due dates, steps, settings and attachments. Quarters and half years
+  use monthly intervals of three and six. Unsupported fixed days or multipliers outside
+  the desktop range 1–365 return HTTP 422 instead of silently changing the schedule.
+
+Use an assistant-core revision with `Life.prepare_exchange` for both transfers.
+Older libraries retain their old calendar behavior and the bundle route returns 503.
+For an existing routine database, stop the host, back up `state/termine-routinen.db`
+and run the following in the host environment, from the workspace directory.
+Then restart the host. This explicit transaction adds missing anonymous routine IDs
+and can be repeated. Exports never run it. Missing preparation returns HTTP 409.
+
+```python
+from assistant_core import Life
+print(Life("state/termine-routinen.db").prepare_exchange())
+```
+
 ## Notes and schedules
 
 Two pages of the shared GUI use optional libraries. Install the tested versions
@@ -272,6 +302,66 @@ how many contacts, subscriptions and tax documents the copy holds. Place the SQL
 `<workspace>/state/persoenliches.db` and start the host with `MILE201_COUNTS_DEVICE_ID` set to the ID of
 that device (`GET /api/device-auth/me`). `GET /api/personal/counts` then returns three numbers and no contents.
 Other devices get `404`. The copy must be at rest: with a journal, a WAL file or a lock on it, the answer is `503`.
+
+**Contact and subscription pages** use a separate grant. Set `MILE201_PERSONAL_DEVICE_ID`
+to one paired device ID and restart the host. A counts grant alone does not grant access to rows.
+Removing the setting and restarting withdraws the grant. Only that device sees the two GET routes
+in `/api/gui/capabilities`. They read the same static copy without changing it.
+
+- `/api/personal/contacts` returns `id`, `name`, `organization`, `email` and `phone` (mobile first).
+  As in the source contact list, only `is_active = 1` is visible. Its total may be smaller than the
+  count of all copied contacts.
+- `/api/personal/subscriptions` returns `id`, `name`, `provider`, `amount` (recorded monthly amount),
+  `currency` (null in this source), `interval` (billing interval) and `status`.
+  All rows are included. Inactive records are `inactive`. Active rows are `confirmed` or
+  `unconfirmed` according to the source flag. Unknown status and unavailable fields are null.
+  An unconfirmed entry may be a single purchase. The host infers no contracts or totals.
+
+Both routes accept `limit` (1–100, default 50) and `offset` (0–9999999999, default 0).
+The response contains `items` ordered by ascending integer ID, `total`, `limit`, `offset` and
+`next_offset` (null on the last page). Empty pages return 200. Invalid parameters return 400,
+missing or revoked authentication 401, a different device or no grant 404, and an unavailable
+or incompatible copy 503. Discard rows when the session changes or a request fails.
+Tax document contents and receipt matching are outside this grant.
+
+### Accounts, credit and tax years
+
+Both views use the closed snapshot at `state/persoenliches.db`. Existing count, contact
+and subscription grants do not enable either view. Authorize one paired device per view
+and restart the host. To revoke access, remove that grant and restart. Signed-out devices
+have no access. The browser cannot select a profile, including via query parameters.
+
+* **Accounts and credit**. First confirm that all accounts and loans in the snapshot belong
+  to a single approved source for this device. These tables have no profile column.
+  Leave access disabled if ownership is uncertain. Set `MILE201_FINANCE_DEVICE_ID` and
+  `MILE201_FINANCE_SNAPSHOT_SHA256` to the device ID and the 64 lowercase hexadecimal
+  digits of the SHA-256 digest of the entire reviewed file. Repeat the review after each
+  replacement. The host checks the image within the same read transaction as the query.
+  This requires SQLite with `Connection.serialize()` (Python 3.11 or later) and a snapshot
+  up to 64 MiB. `GET /api/personal/finance` returns balances with optional dates and
+  monthly payments with active status. Currency is unknown. Names, account numbers,
+  references and notes remain local.
+* **Tax years**. Set `MILE201_TAX_DEVICE_ID` and `MILE201_TAX_PROFILE` to the device ID
+  and an exact, case-sensitive match for the `username` column. `GET /api/personal/tax`
+  returns only document and entry counts by tax year for that profile. Counts do not
+  indicate deductibility. The separately granted existing overall count spans profiles.
+
+Both routes accept only `limit` (1–100, default 50) and `offset` (starting at 0).
+Responses include `items`, `total`, `limit`, `offset`, `next_offset` and two source flags
+(`accounts` and `credits` or `documents` and `entries`). Unavailable values are `null`.
+Two missing sources, an unsupported schema, a different financial snapshot or a busy
+database can yield HTTP 503. Neither route creates, migrates or discloses a database path.
+
+The columns follow the public definitions of
+`bank_accounts`, `credit_contracts`, `steuer_dokumente` and `steuer_posten`.
+BACH `506beef1aa39e3dc47d9f2d8c08ab42c10fe9d88`, `system/data/schema/schema.sql`.
+
+Compute the digest of the closed file locally with `shasum -a 256` or
+`Get-FileHash -Algorithm SHA256` and use the lowercase hex value.
+The host checks `SHA-256` over `Connection.serialize()` from the open read
+transaction. Journal, WAL and SHM sidecars or a replacement during the read
+block the response. Without this SQLite feature, the device receives
+`finance_snapshot_check_unavailable`. Tax years remain independently available.
 
 ## Roles, role chat and agent profiles
 
@@ -493,6 +583,23 @@ The host can call `revoke(approval_id)` while an offer is pending. Recheck the r
 lost reply. An unconfirmed completion may already have performed the read. All offers and the
 last 256 receipts across devices live in this process only. Restarting clears them.
 
+## Check a local service
+
+On a paired device open `/connectors`, choose one service and select **Check locally**.
+The equivalent read is `GET /api/connections/check?service=mail`. Replace `mail` with
+`calendar`, `telegram` or `briefing` as needed. This requires device sign-in.
+The result describes local support only. No account is verified, no credentials are
+read and no message, agent or schedule is started.
+
+- Mail has no account provider in this host. The calendar module supports the internal
+  calendar at `/life`. Neither option links an external account.
+- A messaging module in the local inventory does not enable Telegram delivery.
+  The host still needs private credential storage, destination approval and revocation.
+- For a morning briefing open `/routinen`, choose the morning briefing template and
+  review the agent, local time, time zone and days. The agent needs task access and
+  the schedule must include the task list. Saving can activate execution. Close the
+  dialog without saving to preview only. Review results in the workspace.
+
 ## HTTP & Control APIs
 
 When running `mile201 serve`, the runtime exposes real, database-backed read and write endpoints:
@@ -542,6 +649,13 @@ With the built-in `--profile marker`, `GET /api/modules` reports the
 the verified provider ID, repository and revision in `ocean.install.json` at
 startup. Missing or inconsistent evidence leaves the source unknown. This field
 describes the installed revision. It does not certify local edits to a checkout.
+
+With a verified receipt, `installation_kind` is `git`. At launch the host checks
+the installed commit for nonempty README files in English (`README.md`) and
+German (`README_de.md`). Only the available codes appear in `readme_languages`.
+If the local Git objects are missing, the revision can still be known, but no
+help link is offered. A verified GUI archive is marked `gui_archive` separately.
+The inventory sends no README content or local paths and makes no network requests.
 
 For the GUI, supply the release manifest digest with `--gui-manifest-sha256`.
 Startup and `POST /api/modules/refresh` check the same digest and all files.
@@ -656,3 +770,9 @@ Released under the **MIT License** ([`LICENSE`](LICENSE)).
 ---
 
 <sub>Idea & review: Geiger · Text assistance: LLM-assisted</sub>
+
+### Showing local snapshot receipts
+
+Set `MILE201_BACKUP_DIR` to an absolute, resolved local directory owned by your backup service. The default source is the current host database. With `MILE201_BACKUP_DATABASES=mile201.db,mile201.scheduler.db` the host requires both receipts. List at most 16 distinct sibling database names including the current host. Leave the directory unset to disable this read-only check.
+
+The snapshot writer must first check the integrity of each copy. Its `<stem>.heartbeat.json` contains exactly `db` (absolute original path), `name` (stem), `snapshot` (`<stem>.YYYYMMDDTHHMMSSZ.db`), `bytes` (positive integer), `integrity` (`ok`) and `utc` (completion time in seconds, UTC offset `+00:00`). The copy must have the recorded size. A receipt expires after 48 hours. A missing, conflicting, stale or redirected receipt keeps the complete set unconfirmed. The authenticated maintenance endpoint returns only the number of sources and the oldest and newest confirmation times. It neither opens the copies nor performs a restore test. Keep that test separate.

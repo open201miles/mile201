@@ -6,6 +6,7 @@ import hmac
 import mimetypes
 import os
 import sqlite3
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -25,6 +26,8 @@ from mile201.agent_memory import AgentMemory, build_agent_memory_router
 from mile201.agent_profiles import MODEL_MISSING, build_agent_profile_router
 from mile201.agent_runs import AgentRuns, build_agent_run_router
 from mile201.blueprints import BlueprintStore, build_blueprint_router
+from mile201.connection_check import PATH as CONNECTION_CHECK
+from mile201.connection_check import build_connection_router
 from mile201.db import (
     SCHEMA_VERSION,
     TASK_DESCRIPTION_LIMIT,
@@ -62,9 +65,12 @@ from mile201.gui_chat import SLOT as CHAT_SLOT
 from mile201.gui_dist import MANIFEST, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
 from mile201.life import ROUTES as LIFE_ROUTES
 from mile201.life import LifeStore, build_life_router
-from mile201.maintenance import BACKUP_MISSING, Maintenance, build_maintenance_router
+from mile201.maintenance import Maintenance, build_maintenance_router
 from mile201.module_actions import build_module_actions_router
 from mile201.notes import DeviceNotes, build_notes_router
+from mile201.personal_summaries import build_summary_router, summary_grants, summary_reason
+from mile201.personal_views import ROUTES as PERSONAL_ROUTES
+from mile201.personal_views import build_personal_router
 from mile201.roles import RoleLibrary, build_role_router, installed_module_sources
 from mile201.routines import Routines
 from mile201.scheduler import SchedulerConfiguration, build_scheduler_router
@@ -620,25 +626,50 @@ def create_app(
     if registry.profile == "marker":
         source_root = installed if workspace is None or installed == Path(workspace).expanduser().resolve() else None
         sources = installed_module_sources(source_root, {spec.module_id: spec.repo_url for spec in registry.specs})
-        registry.bind_installation(sources, dist_path, dist)
+        registry.bind_installation(sources, dist_path, dist, workspace=source_root)
     registry.reuse_verified_gui(dist_path, dist)
     registry.sync_to_db(store)
 
     require_auth = _make_auth_dependency(token)
 
     runs = routines = None
+    lifecycle = threading.Lock()
+    active = 0
+    started = False
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if runs:
-            runs.open()
-            routines.open()
+        nonlocal active, started
+        if runs is None:
+            yield
+            return
+        # The same ASGI app can serve multiple overlapping lifespan contexts
+        # on different threads. Never hold the lock across yield.
+        with lifecycle:
+            if active == 0:
+                if started:
+                    # Closed workers may still finish an old call. Never clear
+                    # their shutdown events or reuse their service identity.
+                    prepare_workers()
+                    maintenance.routines = routines
+                started = True
+                try:
+                    runs.open()
+                    routines.open()
+                except BaseException:
+                    runs.close()
+                    raise
+            active += 1
         try:
             yield
         finally:
-            if runs:
-                routines.close()
-                runs.close()
+            with lifecycle:
+                active -= 1
+                if active == 0:
+                    try:
+                        routines.close()
+                    finally:
+                        runs.close()
 
     app = FastAPI(title=title, version=RUNTIME_VERSION, lifespan=lifespan)
     _configure_common_middleware(
@@ -660,12 +691,20 @@ def create_app(
         )
     blueprints = None
     counts_device = None
+    summaries = {}
+    personal_device = None
     if device_auth:
         app.include_router(build_device_auth_router(store))
         app.include_router(build_device_dashboard_router())
 
         if installed is not None and (workspace is None or installed == Path(workspace).expanduser().resolve()):
             counts_device = os.environ.get("MILE201_COUNTS_DEVICE_ID")
+            personal_device = os.environ.get("MILE201_PERSONAL_DEVICE_ID")
+            summaries = summary_grants()
+        if summaries:
+            app.include_router(build_summary_router(store.path.parent, summaries))
+        if personal_device:
+            app.include_router(build_personal_router(store.path.parent, personal_device))
         if counts_device:
             from mile201.personal_counts import personal_counts
 
@@ -687,6 +726,7 @@ def create_app(
         app.include_router(build_governance_router(rules, locks))
         scheduler = SchedulerConfiguration(store.path, registry)
         app.include_router(build_scheduler_router(scheduler))
+        app.include_router(build_connection_router(store.list_modules, life, scheduler))
         roles = RoleLibrary(workspace or installed, role_module_pins, exported_roles)
         app.include_router(build_role_router(roles))
         app.state.blueprints = blueprints = BlueprintStore(store, roles)
@@ -701,11 +741,16 @@ def create_app(
     app.include_router(build_agent_history_router(store))
     if blueprints is not None:
         memory = AgentMemory(store.path, registry)
-        runs = AgentRuns(store, blueprints, chat, memory)
-        blueprints.runner = runs
-        app.state.routines = routines = Routines(scheduler, runs)
-        maintenance = Maintenance(memory, scheduler, routines)
-        app.include_router(build_agent_run_router(runs))
+
+        def prepare_workers():
+            nonlocal routines, runs
+            runner = AgentRuns(store, blueprints, chat, memory)
+            app.state.routines = routines = Routines(scheduler, runner)
+            blueprints.runner = runs = runner
+
+        prepare_workers()
+        maintenance = Maintenance(memory, scheduler, routines, database=store.path)
+        app.include_router(build_agent_run_router(lambda: runs))
         app.include_router(build_agent_memory_router(blueprints, memory))
         app.include_router(build_maintenance_router(maintenance))
 
@@ -989,6 +1034,14 @@ def create_app(
             {"method": "GET", "path": "/api/gui/backend-origin", "kind": "read", "available": True, "auth": "none"},
             {"method": "GET", "path": "/api/gui/capabilities", "kind": "read", "available": True, "auth": "none"},
         ]
+        for path, (granted_device, _) in summaries.items():
+            if request_device_id(request) == granted_device:
+                reason = summary_reason(path)
+                endpoints.append({"method": "GET", "path": path, "kind": "read", "auth": auth_mode,
+                                  "available": reason is None, "reason_code": reason})
+        if personal_device and request_device_id(request) == personal_device:
+            endpoints.extend({"method": "GET", "path": path, "kind": "read", "available": True, "auth": auth_mode}
+                             for path in PERSONAL_ROUTES)
         if counts_device and request_device_id(request) == counts_device:
             endpoints.append({"method": "GET", "path": "/api/personal/counts", "kind": "read",
                               "available": True, "auth": auth_mode})
@@ -1004,6 +1057,8 @@ def create_app(
             {"id": "settings", "path": "/settings", "status": "configured", "missing": []},
         ]
         if device_auth:
+            endpoints.append({"method": "GET", "path": CONNECTION_CHECK, "kind": "read",
+                              "available": True, "auth": auth_mode})
             scheduler_reason = scheduler.status()["reason_code"]
             for page_id, page_path, reason, routes in (
                 ("notes", "/notizen", notes.reason_code, (
@@ -1032,14 +1087,18 @@ def create_app(
                      "available": reason is None, "auth": auth_mode, "reason_code": reason}
                     for method, path in routes
                 )
+            endpoints.append({"method": "GET", "path": "/api/routines/export", "kind": "read",
+                              "available": life.bundle_reason is None, "auth": auth_mode,
+                              "reason_code": life.bundle_reason})
             memory_reason = maintenance.memory_reason
+            backup_reason = maintenance.wartung_status()["error"]
             maintenance_missing = [
-                item for item in (memory_reason, scheduler_reason, BACKUP_MISSING) if item
+                item for item in (memory_reason, scheduler_reason, backup_reason) if item
             ]
             pages.append({
                 "id": "maintenance",
                 "path": "/maintenance",
-                "status": "configured" if memory_reason is None or scheduler_reason is None else "unavailable",
+                "status": "configured" if len(maintenance_missing) < 3 else "unavailable",
                 "missing": maintenance_missing,
             })
             endpoints.extend((
@@ -1048,7 +1107,7 @@ def create_app(
                 {"method": "GET", "path": "/api/daemon/status", "kind": "read",
                  "available": scheduler_reason is None, "auth": auth_mode, "reason_code": scheduler_reason},
                 {"method": "GET", "path": "/api/wartung/status", "kind": "read",
-                 "available": False, "auth": auth_mode, "reason_code": BACKUP_MISSING},
+                 "available": backup_reason is None, "auth": auth_mode, "reason_code": backup_reason},
             ))
             endpoints.extend(
                 {"method": method, "path": path, "kind": kind, "available": True, "auth": auth_mode}

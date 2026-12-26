@@ -8,7 +8,10 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import site
+import stat
+import subprocess
 import sys
 import sysconfig
 from dataclasses import asdict, dataclass, field, replace
@@ -17,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import unquote, urlsplit
 
-from mile201.db import Mile201DB
+from mile201.db import Mile201DB, ModuleUpdate
 from mile201.gui_dist import GuiDistError, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
 
 _LEGACY_NAMESPACE = "ell" + "mos"
@@ -567,6 +570,40 @@ def _import_error(mod_name: str) -> str | None:
     return None
 
 
+def _readme_languages(workspace: Path | None, module_id: str, commit: str) -> tuple[str, ...]:
+    """Look up only the two fixed names in the installed commit, never in the working copy."""
+    if workspace is None:
+        return ()
+    module = workspace / "modules" / module_id
+    git_dir = module / ".git"
+    try:
+        # A missing repository (e.g. archive-only installation) is not evidence of a README.
+        for directory in (module.parent, module, git_dir, git_dir / "objects", git_dir / "objects/info"):
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return ()
+        if any(os.path.lexists(git_dir / path) for path in
+               ("commondir", "objects/info/alternates", "objects/info/http-alternates")):
+            return ()
+        git = shutil.which("git")
+        if not git:
+            return ()
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH="1",
+                   GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="")
+        rows = subprocess.run(
+            [git, "--git-dir=.git", "--no-replace-objects", "--no-optional-locks", "-c", "core.fsmonitor=false",
+             "ls-tree", "-l", commit, "--", "README.md", "README_de.md"],
+            cwd=module, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=2, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    files = {parts[4] for line in rows if len(parts := line.split()) == 5
+             and parts[0] in (b"100644", b"100755") and parts[1] == b"blob" and parts[3].isdigit() and parts[3] != b"0"}
+    return tuple(lang for lang, name in (("en", b"README.md"), ("de", b"README_de.md")) if name in files)
+
+
 class AdapterRegistry:
     """Discovers and invokes optional open201miles adapters with fail-safe degradation."""
 
@@ -583,6 +620,8 @@ class AdapterRegistry:
             supported = ", ".join(SUPPORTED_PROFILES)
             raise ValueError(f"unknown_profile:{profile}; supported_profiles:{supported}")
         self._default_marker = profile == "marker" and specs is None
+        self._bound_readmes: dict[str, tuple[str, ...]] = {}
+        self._bound_gui = False
         if specs is None:
             specs = MARKER_ADAPTER_SPECS if profile == "marker" else PUBLIC_ADAPTER_SPECS
         self._profile = profile
@@ -593,16 +632,25 @@ class AdapterRegistry:
         self._gui_dist_dir = configured_gui_dist(gui_dist_dir)
         self._just_verified_gui: VerifiedGuiDist | None = None
 
-    def bind_installation(self, sources: Mapping[str, str], root: Path | None, dist: VerifiedGuiDist | None) -> None:
+    def bind_installation(self, sources: Mapping[str, str], root: Path | None, dist: VerifiedGuiDist | None,
+                          *, workspace: Path | None = None) -> None:
         """Bind built-in marker metadata to this launch, without changing custom probe contracts."""
         if not self._default_marker:
             return
+        self._bound_readmes.clear()
+        self._bound_gui = False
         for spec in MARKER_ADAPTER_SPECS:
             if spec.module_kind != "web_bundle":
-                current = replace(spec, source_commit=sources.get(spec.module_id, ""))
+                commit = sources.get(spec.module_id)
+                if isinstance(commit, str) and commit != "0" * 40 and re.fullmatch(r"[a-f0-9]{40}", commit):
+                    self._bound_readmes[spec.module_id] = _readme_languages(workspace, spec.module_id, commit)
+                else:
+                    commit = ""
+                current = replace(spec, source_commit=commit)
             elif dist is not None and root == self._gui_dist_dir and dist.release_pin_verified is True:
                 # The launcher has verified the operator-supplied digest against these exact bytes.
                 # Subsequent probes must still read and validate the files against that same digest.
+                self._bound_gui = True
                 digest = sha256(dist.manifest).hexdigest()
                 version = json.loads(dist.manifest).get("version")
                 if not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", version):
@@ -670,6 +718,14 @@ class AdapterRegistry:
             item["import_names"] = list(spec.import_candidates)
             item["distribution_names"] = list(spec.dist_candidates)
             item["source_commit"] = spec.source_commit or None
+            if self._default_marker:
+                # The catalog and persisted probe details are never proof of installation.
+                git = spec.module_id in self._bound_readmes
+                archive = self._bound_gui and spec.module_kind == "web_bundle" and item["available"]
+                item["installation_kind"] = "git" if git else "gui_archive" if archive else None
+                item["readme_languages"] = list(self._bound_readmes.get(spec.module_id, ()))
+                if not (git or archive):
+                    item["source_commit"] = None
             modules.append(item)
         if self._profile is None:
             modules.sort(key=lambda item: item["id"])
@@ -890,7 +946,7 @@ class AdapterRegistry:
 
     def sync_to_db(self, db: Mile201DB) -> list[dict[str, Any]]:
         statuses = self.probe_all()
-        persisted: list[dict[str, Any]] = []
+        updates = []
         for item in statuses:
             spec = self._specs[item.module_id]
             package_name = item.package_name
@@ -898,7 +954,7 @@ class AdapterRegistry:
                 package_name = item.import_name or (
                     spec.dist_candidates[0] if spec.dist_candidates else spec.module_id
                 )
-            row = db.upsert_module(
+            update = ModuleUpdate(
                 module_id=item.module_id,
                 kind=spec.module_kind,
                 package_name=package_name,
@@ -920,8 +976,8 @@ class AdapterRegistry:
                     "source_commit": spec.source_commit or None,
                 },
             )
-            persisted.append(row)
-        return persisted
+            updates.append(update)
+        return db.upsert_modules(updates)
 
     def run_chat_turn(
         self,
