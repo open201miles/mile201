@@ -191,3 +191,40 @@ def test_invalid_legacy_digest_cannot_silently_grant_an_alias(tmp_path):
     db = Mile201DB(path)
     db.init()
     assert db.list_tasks(status="open")[0]["assignee_kind"] != "agent"
+
+@pytest.mark.parametrize("kind,title,echo", [
+    ("ambiguous", "Elif", "  ELIF  "),
+    ("text", "Elif", "  ELIF  "),
+    ("text", "Elif", "  SYSTEM-BLUEPRINT-1  "),
+    ("text", "Straße", " STRASSE "),
+])
+def test_legacy_spelling_change_is_not_an_assignment(workspace, kind, title, echo):  # noqa: F811
+    with model_server() as (config, calls, _):
+        app = _app(workspace, config)
+        with local_client(app) as client:
+            owner, peer = device_headers(client), device_headers(client)
+            client.headers.update(owner)
+            first = _agent(client, owner, name="one", title=title)
+            key = f"system-blueprint-{first}"
+            other = _agent(client, peer, name="two", title=title.upper())
+            label = key if "BLUEPRINT" in echo else title
+            extra = {} if kind == "ambiguous" else {"assignee_kind": kind}
+            job = _task(client, owner, "Keep owner", label, **extra)
+            assert _task_now(client, job)["assignee_kind"] == kind
+            assert client.delete(f"{BLUEPRINTS}/{other}?expected_version=1", headers=peer).status_code == 200
+            url = f"{TASKS}/{job}"
+            updated = client.patch(url, json={"assignee": echo, "expected_version": 1})
+            assert updated.status_code == 200
+            assert updated.json()["task"]["assignee_kind"] == kind
+            assert client.get(AGENTS).json()["agents"][0]["next_task"] is None
+            assert _start(client, owner, first).status_code == 409
+            explicit = {"assignee": key, "assignee_kind": "agent"}
+            assert client.patch(url, json={**explicit, "expected_version": 1}).status_code == 409
+            assert _task_now(client, job)["assignee_kind"] == kind
+            assert client.patch(url, json={**explicit, "expected_version": 2}).status_code == 200
+            label_only = client.patch(url, json={"assignee": key.upper()}).json()["task"]
+            assert (label_only["assignee_kind"], label_only["assignee"]) == ("agent", key)
+            reset = client.patch(url, json={"assignee": key, "assignee_kind": "text"}).json()["task"]
+            assert reset["assignee_kind"] == "text"
+            assert _start(client, owner, first).status_code == 409
+            assert not calls
