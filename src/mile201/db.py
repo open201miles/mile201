@@ -14,12 +14,12 @@ from typing import Any, Callable, Iterator
 
 from mile201.task_identity import AgentDirectory, migrate_assignments
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 _MIGRATIONS = {
     1: "initial_core_schema", 2: "isolated_gui_chat_turns", 3: "local_device_auth",
     4: "device_role_blueprints", 5: "device_agent_profiles", 6: "device_agent_runs",
     7: "device_agent_appointments", 8: "agent_auto_work", 9: "device_agent_permissions",
-    10: "appointment_role_versions", 11: "stable_task_assignments",
+    10: "appointment_role_versions", 11: "stable_task_assignments", 12: "device_agent_display_names",
 }
 _PENDING_TASK_CONTEXT = "device_agent_permissions_pending_task_context"
 _PROFILE_COLUMNS = {"blueprint_id", "profile_version", "blueprint_version", "backend", "model", "configured_at"}
@@ -373,6 +373,15 @@ class Mile201DB:
                 # The pre-profile host can retain empty tables. Never trust unrecorded assignments.
                 raise inconsistent
         profiles = columns("device_agent_profiles")
+        display = profiles.pop("display_name", None)
+        if version >= 12 and display is None:
+            raise inconsistent
+        if display is not None:
+            if display != ("TEXT", 0, None, 0):
+                raise inconsistent
+            if version < 12 and (version >= 5 or conn.execute("SELECT 1 FROM device_agent_profiles LIMIT 1").fetchone()):
+                # A pre-profile workspace can retain an empty table, never an unrecorded alias.
+                raise inconsistent
         appointments = columns("device_agent_appointments")
         role_column = appointments.pop("blueprint_version", None)
         if role_column is not None and role_column != ("INTEGER", 0, None, 0):
@@ -386,7 +395,7 @@ class Mile201DB:
         )
         if version >= 9 or any(v >= 9 for v in history):
             expected = {v: name for v, name in _MIGRATIONS.items() if v <= version}
-            if (version not in (9, 10, 11) or history != expected or not complete
+            if (version not in (9, 10, 11, 12) or history != expected or not complete
                     or (version >= 10) != (role_column is not None)):
                 raise inconsistent
             if version >= 10 and conn.execute(
@@ -474,6 +483,8 @@ class Mile201DB:
             if "allow_task_context" not in columns:
                 conn.execute("""ALTER TABLE device_agent_profiles ADD COLUMN allow_task_context INTEGER
                                 CHECK (allow_task_context IN (0,1))""")
+            if "display_name" not in columns:
+                conn.execute("ALTER TABLE device_agent_profiles ADD COLUMN display_name TEXT")
             appointments = {row["name"] for row in conn.execute("PRAGMA table_info(device_agent_appointments)")}
             if "include_tasks" not in appointments:
                 # NULL identifies old appointments whose descriptions may contain a generated task list.

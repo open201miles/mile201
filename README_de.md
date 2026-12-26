@@ -332,6 +332,13 @@ Bei Mehrdeutigkeit bleibt die Aufgabe als `ambiguous` stehen, bis jemand die ID 
 die gespeicherte Zuweisung bei der Umstellung, steigt die Aufgabenversion. Eine Umbenennung verschiebt
 keine Aufträge.
 
+Ab Schema 12 kannst du den Agenten auf seinem gekoppelten Gerät über
+`POST /api/agents/{id}/display-name` umbenennen. Übermittle `configuration_version` aus der
+aktuellen Agentenliste und `display_name` mit 1 bis 160 druckbaren Zeichen. Der eigene Name
+ersetzt bei neuen Zuweisungen beide bisherigen Bezeichnungen. Mit dem JSON-Wert `null` gilt wieder
+der Titel der aktiven Rolle. ID, Rollenversion, Zeitpläne, Modell und Berechtigungen bleiben erhalten.
+Eine neue Rollenbindung verlangt weiterhin eine neue Freigabe für Gedächtnis und Aufgabenkontext.
+
 Das eigene Gerät sieht unter `GET /api/system/core-agents` das gewählte Modell für die nächste Anfrage
 (`next_execution`) und das tatsächlich angefragte Modell (`active_execution`) getrennt. Der gemeinsame
 Laufplatz (`run_slot`) kann nach dem Anhalten schon frei sein, während der Host noch auf eine zu

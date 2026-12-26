@@ -337,6 +337,12 @@ host resolves a name or title once across all devices, ignoring case and surroun
 Conflicting labels stay `ambiguous` until someone explicitly selects an ID. A change to the stored
 assignee during migration increments the task version. A rename never moves an assigned task.
 
+With schema 12, use `POST /api/agents/{id}/display-name` on the owner device with
+`configuration_version` from the current agent list and `display_name` (1–160 printable characters).
+A custom name replaces both legacy labels for new assignments. Use JSON `null` to return to the
+active role title. The profile keeps its ID, role version, schedules, model and permissions.
+A new role binding still requires fresh consent for memory and task context.
+
 The owner sees the current host choice (`next_execution`) and the model actually receiving the current
 request (`active_execution`) separately at `GET /api/system/core-agents`. The shared logical `run_slot`
 can be free after a stop while the host still awaits a discarded reply (`pending_replies`). A stop

@@ -223,7 +223,7 @@ class BlueprintStore:
             agents.append({
                 **dict(row), **({"backend": config.backend, "model": config.model} if config else {}),
                 "auto_work": bool(row["auto_work"]), "allow_task_context": row["allow_task_context"] == 1,
-                "id": f"system-blueprint-{row['blueprint_id']}", "name": snapshot["title"],
+                "id": f"system-blueprint-{row['blueprint_id']}", "name": row["display_name"] or snapshot["title"],
                 "description": snapshot["description"], "persona_role": snapshot["persona_role"],
                 "chat_slot_id": chat_slot_id(snapshot), "model_fallbacks": [], "mode": "safe",
                 "status": "running" if running else "ready" if reason is None else "configured",
