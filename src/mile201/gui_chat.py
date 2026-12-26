@@ -21,7 +21,7 @@ from starlette.concurrency import run_in_threadpool
 from mile201.adapters import AdapterRegistry
 from mile201.blueprints import ROLE_SLOT, BlueprintStore
 from mile201.db import Mile201DB
-from mile201.device_auth import LOOPBACK_HOSTS, device_session_id, request_device_id
+from mile201.device_auth import LOOPBACK_HOSTS, authenticate_device, device_session_id, request_device_id
 
 SLOT = "buddha_chat"  # Default slot in the shared GUI's chat page.
 CHAT_ID_PATTERN = re.compile(r"slot:([A-Za-z0-9_-]{1,80}):[a-f0-9]{32}")
@@ -340,6 +340,16 @@ def build_gui_chat_router(
         execution = snapshot["contractus"].get("execution", {})
         return model_reason(execution, snapshot["persona_prompt"], active.config, active.module)
 
+    def confirm_access(request: Request, slot: str, role: dict[str, Any] | None) -> None:
+        # History may have blocked on a concurrent writer. An initial read is not a lasting grant.
+        if device_auth and authenticate_device(db, request)["id"] != request_device_id(request):
+            raise HTTPException(401, "device_credential_invalid")
+        if role:
+            if resolve_role(request, slot) != role:
+                raise HTTPException(409, "agent_role_source_changed")
+            if reason := blueprints.source_reason(role["snapshot"], verify=True):
+                raise HTTPException(409, reason)
+
     def require_local_gui_chat_access(request: Request) -> None:
         if request.client is None or request.client.host not in LOOPBACK_HOSTS:
             raise HTTPException(403, "gui_chat_loopback_only")
@@ -463,6 +473,7 @@ def build_gui_chat_router(
             for speaker, column in (("user", "prompt"), ("assistant", "answer"))
         ]
         persona = role["snapshot"]["persona_prompt"] if role else ""
+        await run_in_threadpool(confirm_access, request, slot, role)
         result = await ask_model(active.module, active.provider, persona, body.prompt, body.chat_id, history)
         if not result.ok:
             if result.status == "tool_limit":
