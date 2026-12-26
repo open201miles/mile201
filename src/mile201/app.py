@@ -65,7 +65,7 @@ from mile201.life import LifeStore, build_life_router
 from mile201.maintenance import BACKUP_MISSING, Maintenance, build_maintenance_router
 from mile201.module_actions import build_module_actions_router
 from mile201.notes import DeviceNotes, build_notes_router
-from mile201.roles import RoleLibrary, build_role_router
+from mile201.roles import RoleLibrary, build_role_router, installed_module_sources
 from mile201.routines import Routines
 from mile201.scheduler import SchedulerConfiguration, build_scheduler_router
 
@@ -613,6 +613,11 @@ def create_app(
     store = db or Mile201DB(db_path=db_path, workspace=workspace)
     store.init()
     registry = adapters or AdapterRegistry(gui_dist_dir=dist_path)
+    installed = store.path.parent.parent if store.path.parent.name == "state" else None
+    if registry.profile == "marker":
+        source_root = installed if workspace is None or installed == Path(workspace).expanduser().resolve() else None
+        sources = installed_module_sources(source_root, {spec.module_id: spec.repo_url for spec in registry.specs})
+        registry.bind_installation(sources, dist_path, dist)
     registry.reuse_verified_gui(dist_path, dist)
     registry.sync_to_db(store)
 
@@ -651,7 +656,6 @@ def create_app(
             build_control_router(store, registry, gui_info_fn=gui_info, require_auth=require_auth, chat=chat)
         )
     blueprints = None
-    installed = store.path.parent.parent if store.path.parent.name == "state" else None
     counts_device = None
     if device_auth:
         app.include_router(build_device_auth_router(store))
