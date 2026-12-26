@@ -332,9 +332,20 @@ Update die Rolle gewechselt hast. Sichere vor dem Update beide Datenbanken.
 
 **Agentenläufe:** Ein Agent bearbeitet mit dem lokalen Chatmodell eine Aufgabe nach der anderen,
 ohne Werkzeuge. `Lokal starten` (`POST /api/agent-studio/blueprints/{id}/start`) nimmt die älteste
-offene Aufgabe der höchsten Priorität, bei der als Zuständiger die ID des Agenten
-(`system-blueprint-<id>`) oder Name bzw. Titel seiner Rolle steht (Groß-/Kleinschreibung und
-Randleerzeichen zählen nicht). Ein Name, den zwei Agenten des Geräts teilen, gilt für keinen.
+offene Aufgabe der höchsten Priorität, die fest an die Agenten-ID (`system-blueprint-<id>`) gebunden ist.
+Ab Schema 11 sendest du für einen Agenten die ID und `assignee_kind` mit dem Wert `agent`. Für Menschen,
+Teams oder eigene Bezeichnungen nimmst du `text`. Freitext bleibt auch bei späterer Namensgleichheit
+Freitext. Bei älteren Anwendungen und unerledigten Altaufgaben ordnet der Host einen Namen oder Titel
+einmalig über alle Geräte hinweg zu. Großschreibung und äußere Leerzeichen spielen dabei keine Rolle.
+Bei Mehrdeutigkeit bleibt die Aufgabe als `ambiguous` stehen, bis jemand die ID auswählt. Ändert sich
+die gespeicherte Zuweisung bei der Umstellung, steigt die Aufgabenversion. Eine Umbenennung verschiebt
+keine Aufträge.
+
+Das eigene Gerät sieht unter `GET /api/system/core-agents` das gewählte Modell für die nächste Anfrage
+(`next_execution`) und das tatsächlich angefragte Modell (`active_execution`) getrennt. Der gemeinsame
+Laufplatz (`run_slot`) kann nach dem Anhalten schon frei sein, während der Host noch auf eine zu
+verwerfende Antwort wartet (`pending_replies`). Der Modellserver kann weiterrechnen. Eine verspätete
+Antwort schließt den angehaltenen Lauf nicht ab.
 Das Modell antwortet einmal mit dem gespeicherten Rollenprompt. Die Aufgabe steht danach auf `review`.
 Enthielt die Eingabe Merksätze oder die zusätzliche Aufgabenliste, bleibt die Antwort im Laufbeleg des
 Eigentümergeräts. Sonst ergänzt der Host die Aufgabe um die Antwort mit Agentenname und Zeit.
