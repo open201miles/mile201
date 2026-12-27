@@ -133,3 +133,17 @@ def test_dynamic_role_chat_does_not_create_agents_or_rebind_after_removal(tmp_pa
         assert _turn(c, owner, dynamic, "Read again").status_code == 409
         assert c.get(HISTORY, headers=owner, params={"chat_id": dynamic}).status_code == 200
         assert len(calls) == 1
+
+def test_explicit_skill_route_survives_case_but_never_falls_back_to_the_only_role(tmp_path):
+    _write(tmp_path, _prepare(tmp_path))
+    with model_server() as (config, calls, _), local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as c:
+        auth = device_headers(c)
+        both = choices(c, auth)
+        replies = [c.post(PREVIEW, headers=auth, json={"role_bindings": both, "text": text}).json()
+                   for text in ("$Sample check", "$sample check")]
+        assert replies[0] == replies[1]
+        assert replies[0]["parts"][0]["skill_id"] == "sample"
+        for text in ("$missing, reviewer", "@missing/ reviewer", "$sample reviewer"):
+            reply = c.post(PREVIEW, headers=auth, json={"role_bindings": both[1:], "text": text}).json()
+            assert reply["status"] == "missing" and "chat_slot_id" not in reply["parts"][0]
+        assert c.get(AGENTS, headers=auth).json()["agents"] == [] and calls == []

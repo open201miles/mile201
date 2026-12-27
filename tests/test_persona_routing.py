@@ -99,3 +99,56 @@ def test_mixed_selections_and_opaque_ids_do_not_collapse():
     assert preview("Was?", data, selected=a["id"])["parts"][0]["source_ref"] == a["id"]
     assert preview("Was?", data, selected=b["id"])["parts"][0]["source_ref"] == b["id"]
     assert preview("unknown", data, selected="tasks:QA_V2")["status"] == "missing"
+
+@pytest.mark.parametrize("text", ["$PingPong", "$PINGPONG prüfe", "$PingPong, bitte", "$pingpong:", "$pingpong."])
+def test_skill_shorthand_is_ascii_case_insensitive_and_never_uses_the_module(text):
+    skill = template("pingpong", skill="pingpong")
+    both = build_map([template("pingpong"), skill])
+    result = preview(text, both)
+    part = result["parts"][0]
+    assert result["status"] == "resolved" and part["reason"] == "explicit"
+    assert part["source_ref"] == skill["id"] and part["authority"] == "none"
+    assert preview(text, build_map([template("pingpong")]))["status"] == "missing"
+
+
+def test_role_shorthand_is_case_insensitive_but_a_qualified_id_must_be_exact():
+    first = template("QA-v2")
+    other = template("qa-v2", module="tools")
+    data = build_map([first, other])
+    assert preview("@Qa-V2 draft", build_map([first]))["parts"][0]["source_ref"] == first["id"]
+    for marker in ("@Qa-V2", "@QA-v2", "@qa-v2"):
+        result = preview(marker, data)
+        assert result["status"] == "clarify"
+        assert result["parts"][0]["candidates"] == [first["id"], other["id"]]
+    assert preview("@tasks:QA-v2 draft", data)["parts"][0]["source_ref"] == first["id"]
+    assert preview("@tasks:qa-v2 draft", data)["status"] == "missing"
+    assert preview("draft", data, selected="tasks:qa-v2")["status"] == "missing"
+
+
+@pytest.mark.parametrize("marker", ["$gone,", "$gone/", "$gone#x", "@missing,", "$ſample", "@unknown!"])
+def test_unknown_explicit_choice_is_not_replaced_by_a_keyword_or_typographic_alias(marker):
+    data = build_map([template("taskwriter", skill="sample")])
+    result = preview(marker + " write a task", data)
+    assert result["status"] == "missing"
+    assert result["parts"][0]["source_ref"] is None
+
+
+def test_distinct_explicit_clauses_are_not_sent_to_the_first_role_alone():
+    data = build_map([template("review", skill="sample"), template("taskwriter")])
+    result = preview("$Sample check and @tasks:taskwriter write a task", data)
+    assert result["status"] == "split"
+    assert [part["source_ref"] for part in result["parts"]] == ["skill:sample:review", "tasks:taskwriter"]
+    assert preview("$sample check and @gone draft", data)["status"] == "split"
+    assert preview("$sample check and explain", data)["status"] == "resolved"
+    assert preview("$sample check", build_map([
+        template("first", skill="sample"), template("second", skill="sample")]))["status"] == "clarify"
+
+def test_explicit_followup_is_not_lost_between_clauses_with_no_matching_keywords():
+    data = build_map([template("review", skill="sample"), template("taskwriter")])
+    result = preview("$sample read and explain and @taskwriter draft", data)
+    assert result["status"] == "split"
+    assert [part["status"] for part in result["parts"]] == ["resolved", "clarify", "resolved"]
+    result = preview("check and $absent verify", data)
+    assert result["status"] == "split" and result["parts"][-1]["status"] == "missing"
+    assert preview("read and write a ticket", data)["status"] == "resolved"
+    assert preview("review and @taskwriter draft", data, selected="tasks:taskwriter")["status"] == "resolved"

@@ -391,6 +391,26 @@ PingPong. Choose by source. Each template keeps its own component ID,
 revision, modes, providers and prompt. A provider name grants no permissions
 and the host never invokes a starter from the declaration.
 
+**Choose a role for a request**
+
+Select the agent's sources and try a sample request. The preview at
+`POST /api/agent-studio/route-preview` compares only the selected, verified
+roles. It shows the source without scheduling work. You can use a suggested
+role in chat without creating an agent.
+
+- `$PingPong check` selects the installed skill. If the skill is missing, a
+  module role of the same name cannot take its place.
+- `@PingPong check` asks you to choose when several roles match. These
+  short forms ignore case. Use the exact source ID shown in the library,
+  such as `@task-master:pingpong` or `@skill:pingpong:pingpong`, to specify one.
+- `$PingPong check and @task-master:taskwriter write a ticket` shows two
+  parts when both sources are selected. Review them separately. An ambiguous
+  or split request cannot start a model call.
+
+Display names and writing styles do not affect role selection. A role prompt
+grants no tools. When a role is assigned, the run receipt includes its source,
+revision, model and model server.
+
 Each role tied to a module or skill keeps its verified source, including copies. Before
 a model call or a scheduled assignment, the host checks the registered revision
 and the original prompt again. If the source was removed, changed or cannot be
