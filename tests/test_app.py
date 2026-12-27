@@ -683,10 +683,16 @@ def test_marker_modules_api_includes_optional_module_only_when_installed(
     client.headers.update({"Authorization": "Bearer test-token"})
     payload = client.get("/api/modules").json()
     modules = {module["id"]: module for module in payload["modules"]}
-    assert len(modules) == 15
-    talk_id = next(spec.module_id for spec in registry.specs if spec.requirement == "optional")
-    assert modules[talk_id]["required"] is False
-    assert modules[talk_id]["available"] is True
+    assert len(modules) == 18
+    optional_ids = {spec.module_id for spec in registry.specs if spec.requirement == "optional"}
+    assert optional_ids == {
+        f"{adapters_module._LEGACY_NAMESPACE}-talk", f"{adapters_module._LEGACY_NAMESPACE}-tray",
+        "llm-note", "clutch", "agents-heart",
+    }
+    for module_id in optional_ids:
+        assert modules[module_id]["required"] is False
+        assert modules[module_id]["available"] is True
+        assert modules[module_id]["source_commit"] is None
     assert payload["composition"]["all_required_available"] is True
 
 def test_marker_reports_the_launched_release_and_rechecks_files(tmp_path, release_dist):

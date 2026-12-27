@@ -76,6 +76,9 @@ def test_marker_catalog_uses_pinned_distribution_import_and_python_names() -> No
         ),
         f"{legacy}-talk": (f"{legacy}-talk", (f"{legacy}_talk",), ">=3.10", "optional"),
         "llm-note": ("llm-note", ("llm_note",), ">=3.10", "optional"),
+        f"{legacy}-tray": (f"{legacy}-tray", (f"{legacy}_tray",), ">=3.11", "optional"),
+        "agents-heart": ("agents-heart", ("agents_heart",), ">=3.11", "optional"),
+        "clutch": ("clutch-router", ("clutch",), ">=3.10", "optional"),
     }
 
     assert set(specs) == set(expected)
