@@ -180,3 +180,25 @@ def test_directed_followups_cannot_reach_the_model_unreviewed(tmp_path, separato
             done = _finished(c, auth, key, _start(c, auth, key))
             assert done["execution"]["error_code"] == "agent_route_split"
         assert not calls
+
+
+def test_leading_connective_blocks_an_unknown_target_in_chat_and_worker(tmp_path):
+    pytest.importorskip("miles201_chat")
+    _write(tmp_path, _prepare(tmp_path))
+    with model_server() as (config, calls, _), local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as c:
+        auth = device_headers(c)
+        both = choices(c, auth)
+        key = c.post(BLUEPRINTS, headers=auth, json=payload(both[1:])).json()["id"]
+        assert _setup(c, auth, key).status_code == 200
+        private = _chat(f"module-role-{key}-v1")
+        for text in ("Und $missing check", "Then $missing check", "Danach @missing lesen",
+                     "und danach $missing reviewer", "Anschließend $missing reviewer",
+                     "Und $Sample check", "Then $Sample check", "Und danach $Sample check and explain",
+                     "And then @doc-fixture:REVIEWER check"):
+            reply = _turn(c, auth, private, text)
+            assert reply.status_code == 409 and reply.json()["detail"] == "agent_route_missing"
+        _task(c, auth, "Und $missing check", f"system-blueprint-{key}")
+        done = _finished(c, auth, key, _start(c, auth, key))
+        assert done["execution"]["error_code"] == "agent_route_missing" and not calls
+        answer = c.post(PREVIEW, headers=auth, json={"role_bindings": both, "text": "Und $Sample check"}).json()
+        assert answer["parts"][0]["skill_id"] == "sample" and answer["status"] == "resolved"

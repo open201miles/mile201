@@ -160,3 +160,12 @@ def test_missing_directions_stay_separate_even_when_their_status_is_identical():
     assert [part["status"] for part in result["parts"]] == ["missing", "missing"]
     assert preview("write a ticket for someone@example.test", data)["status"] == "resolved"
     assert preview("please write a ticket", data, selected="tasks:taskwriter")["status"] == "resolved"
+
+
+@pytest.mark.parametrize("lead", ["Und ", "Then ", "Danach ", "und danach ", "Anschließend ", "And then\n", "  ; "])
+def test_leading_connective_keeps_the_first_directed_choice(lead):
+    data = build_map([template("review", skill="sample"), template("taskwriter")])
+    for request in ("$missing write a task", "@missing write a task", "$Sample check and write a task",
+                    "@taskwriter draft", "$Sample check and @taskwriter draft", "$missing " + " and explain" * 10):
+        assert preview(lead + request, data) == preview(request, data)
+    assert preview(lead, data)["authority"] == "none"

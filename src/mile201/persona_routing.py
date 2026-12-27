@@ -168,15 +168,17 @@ def preview(text: str, data: dict, *, selected=None, coordinator=None, style=Non
     if selected is not None:
         parts = [choose({selected}, "explicit")]
     else:
-        whole = choose(*_match(text, experts))
-        parts = [whole]
-        fragments = [piece for piece in _JOIN.split(text.strip()) if piece.strip()]
-        explicit_next = any(_MARKER.match(fragment.strip()) for fragment in fragments[1:])
+        fragments = [piece.strip() for piece in _JOIN.split(text.strip()) if piece.strip()]
+        # A leading connective ("Then $name ...") may leave the first real clause
+        # directed. Use the same boundaries for the first choice and later choices.
+        first_directed = bool(fragments and _MARKER.match(fragments[0]))
+        explicit_next = any(_MARKER.match(fragment) for fragment in fragments[1:])
+        parts = [choose(*_match(fragments[0] if first_directed else text, experts))]
         # Bound the response without hiding a late explicit role behind a truncated split.
         # A fixed-role fallback must never turn this ambiguity into permission to run.
         if len(fragments) > 9 and explicit_next:
             parts = [_outcome("clarify", "multiple_roles")]
-        elif 1 < len(fragments) <= 9 and (not _MARKER.match(text.strip()) or explicit_next):
+        elif 1 < len(fragments) <= 9 and (not first_directed or explicit_next):
             split = [choose(*_match(fragment, experts)) for fragment in fragments]
             # Do not silently drop a weak clause. A compound object (read and write a ticket)
             # is not by itself evidence that two experts are needed.
