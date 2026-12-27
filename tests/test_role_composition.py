@@ -147,3 +147,36 @@ def test_explicit_skill_route_survives_case_but_never_falls_back_to_the_only_rol
             reply = c.post(PREVIEW, headers=auth, json={"role_bindings": both[1:], "text": text}).json()
             assert reply["status"] == "missing" and "chat_slot_id" not in reply["parts"][0]
         assert c.get(AGENTS, headers=auth).json()["agents"] == [] and calls == []
+
+@pytest.mark.parametrize("separator", [
+    " and then ", " und danach ", " anschließend ", "; ", "\n", ". ", ", ", " and explain" * 8 + " and ",
+])
+@pytest.mark.parametrize("single", [False, True])
+def test_directed_followups_cannot_reach_the_model_unreviewed(tmp_path, separator, single):
+    pytest.importorskip("miles201_chat")
+    _write(tmp_path, _prepare(tmp_path))
+    with model_server() as (config, calls, _), local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as c:
+        auth = device_headers(c)
+        both = choices(c, auth)
+        bindings = both[1:] if single else both
+        text = ("read" + separator + "$missing check" if single else
+                "$Sample check" + separator + "@" + both[1]["id"] + " draft")
+        result = c.post(PREVIEW, headers=auth, json={"role_bindings": bindings, "text": text}).json()
+        assert result["status"] in {"split", "clarify"}, result
+        assert result["authority"] == "none"
+        if result["status"] == "clarify":
+            assert result["parts"][0]["reason"] == "multiple_roles"
+            assert not result["parts"][0]["source_ref"]
+        else:
+            last = result["parts"][-1]
+            assert last["source_ref"] == (both[1]["id"] if len(bindings) == 2 else None)
+            assert last["status"] == ("resolved" if len(bindings) == 2 else "missing")
+        key = c.post(BLUEPRINTS, headers=auth, json=payload(bindings)).json()["id"]
+        assert _setup(c, auth, key).status_code == 200
+        private = _chat(f"module-role-{key}-v1")
+        assert _turn(c, auth, private, text).status_code == 409
+        if separator == " and then ":
+            _task(c, auth, text, f"system-blueprint-{key}")
+            done = _finished(c, auth, key, _start(c, auth, key))
+            assert done["execution"]["error_code"] == "agent_route_split"
+        assert not calls

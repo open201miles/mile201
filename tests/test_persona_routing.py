@@ -152,3 +152,11 @@ def test_explicit_followup_is_not_lost_between_clauses_with_no_matching_keywords
     assert result["status"] == "split" and result["parts"][-1]["status"] == "missing"
     assert preview("read and write a ticket", data)["status"] == "resolved"
     assert preview("review and @taskwriter draft", data, selected="tasks:taskwriter")["status"] == "resolved"
+
+def test_missing_directions_stay_separate_even_when_their_status_is_identical():
+    data = build_map([template("taskwriter")])
+    result = preview("PingPong and $missing write a task", data)
+    assert result["status"] == "split"
+    assert [part["status"] for part in result["parts"]] == ["missing", "missing"]
+    assert preview("write a ticket for someone@example.test", data)["status"] == "resolved"
+    assert preview("please write a ticket", data, selected="tasks:taskwriter")["status"] == "resolved"

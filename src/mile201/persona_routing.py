@@ -24,7 +24,9 @@ _ACTIONS = {
 }
 _NEGATION = re.compile(r"\b(?:kein(?:e|en|em|er|es)?|nicht|ohne|not|no|never|without|don't)\b", re.I)
 _SENTENCES = re.compile(r"[.!?;\n]+|\b(?:sondern|instead|but|stattdessen)\b", re.I)
-_JOIN = re.compile(r"\s+(?:und|and|danach|anschliessend|then)\s+", re.I)
+# Repeated connectives and new sentences may introduce another explicit choice.
+# Split only at a word boundary. Email addresses and punctuation inside IDs stay intact.
+_JOIN = re.compile(r"(?<!\S)(?:(?:und|and|danach|anschlie(?:ss|ß)end|then)\s+)+|[.;!?,:]\s*(?=[$@])|\s(?=[$@])", re.I)
 _MARKER = re.compile(r"^([@$])(\S*)")
 
 
@@ -168,15 +170,20 @@ def preview(text: str, data: dict, *, selected=None, coordinator=None, style=Non
     else:
         whole = choose(*_match(text, experts))
         parts = [whole]
-        fragments = _JOIN.split(text, maxsplit=8)
+        fragments = [piece for piece in _JOIN.split(text.strip()) if piece.strip()]
         explicit_next = any(_MARKER.match(fragment.strip()) for fragment in fragments[1:])
-        if len(fragments) > 1 and (not _MARKER.match(text.strip()) or explicit_next):
+        # Bound the response without hiding a late explicit role behind a truncated split.
+        # A fixed-role fallback must never turn this ambiguity into permission to run.
+        if len(fragments) > 9 and explicit_next:
+            parts = [_outcome("clarify", "multiple_roles")]
+        elif 1 < len(fragments) <= 9 and (not _MARKER.match(text.strip()) or explicit_next):
             split = [choose(*_match(fragment, experts)) for fragment in fragments]
             # Do not silently drop a weak clause. A compound object (read and write a ticket)
             # is not by itself evidence that two experts are needed.
             # A second explicit choice always needs review, even beside a weak clause.
-            supported = explicit_next or all(p["reason"] != "insufficient_evidence" for p in split)
-            if supported and len({(p["source_ref"], p["status"]) for p in split}) > 1:
+            supported = all(p["reason"] != "insufficient_evidence" for p in split)
+            different = len({(p["source_ref"], p["status"]) for p in split}) > 1
+            if explicit_next or (supported and different):
                 parts = split
     return {"schema": ROUTE_SCHEMA, "status": "split" if len(parts) > 1 else parts[0]["status"],
             "authority": "none", "parts": parts}
