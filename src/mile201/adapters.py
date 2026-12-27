@@ -812,6 +812,14 @@ class AdapterRegistry:
                 reason="unsupported_requires_python",
             )
         if floor is not None and _runtime_python_version() < floor:
+            # A Python requirement explains an installed or receipt-bound module.
+            # It is not evidence that an optional distribution exists.
+            missing_optional = (
+                self._profile and spec.requirement == "optional"
+                and module_id not in self._bound_readmes
+                and module_id not in self._custom_probes
+                and _discover_distribution(spec) is None
+            )
             return AdapterStatus(
                 module_id=spec.module_id,
                 role=spec.role,
@@ -820,7 +828,7 @@ class AdapterRegistry:
                 state="unavailable",
                 package_name=spec.dist_candidates[0] if self._profile and spec.dist_candidates else "",
                 capabilities=list(spec.capabilities),
-                reason=_python_floor_reason(floor),
+                reason="optional_module_not_installed" if missing_optional else _python_floor_reason(floor),
             )
 
         if module_id in self._custom_probes:

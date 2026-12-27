@@ -123,6 +123,24 @@ def test_cli_rejects_unknown_profile_closed(capsys: pytest.CaptureFixture[str]) 
     assert "marker" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("module_id", ["agents-heart", f"{adapters_module._LEGACY_NAMESPACE}-tray"])
+@pytest.mark.parametrize("installed", [False, True])
+def test_optional_profile_module_on_older_python(monkeypatch, module_id, installed) -> None:
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 10))
+    monkeypatch.setattr(
+        adapters_module, "_discover_distribution",
+        lambda spec: (spec.dist_candidates[0], object()) if installed else None,
+    )
+    registry = AdapterRegistry(profile="marker")
+    status = registry.probe_one(module_id)
+    assert not status.available
+    assert status.reason == ("requires_python_3_11" if installed else "optional_module_not_installed")
+    modules, _ = registry.module_api_snapshot([
+        {"id": module_id, "status": status.state, "detail": {"reason": status.reason}},
+    ])
+    assert [row["id"] for row in modules] == ([module_id] if installed else [])
+
+
 def test_python_floor_reason_is_reported_for_marker_module(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 10), raising=False)
     status = AdapterRegistry(profile="marker").probe_one("201miles-chat")
