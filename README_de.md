@@ -393,6 +393,26 @@ ihre Komponentenkennung, Version, Modi, Anbieter und Rollenanweisung. Ein
 Anbietername erteilt keine Rechte. Die Anwendung führt kein Startskript aus
 der Rollenbeschreibung aus.
 
+**Eine Rolle für einen Auftrag auswählen**
+
+Wähle die Quellen des Agenten und gib einen Beispielauftrag ein. Die Vorschau
+über `POST /api/agent-studio/route-preview` vergleicht nur die gewählten,
+geprüften Rollen. Sie zeigt die Quelle und reserviert keinen Lauf. Du kannst
+die vorgeschlagene Rolle auch im Chat verwenden, ohne einen Agenten anzulegen.
+
+- `$PingPong prüfen` wählt den installierten Skill. Eine gleichnamige Modulrolle
+  kann ihn bei fehlender Installation nicht ersetzen.
+- `@PingPong prüfen` fragt bei mehreren passenden Rollen nach. Bei diesen
+  Kurzformen ist die Großschreibung egal. Mit `@task-master:pingpong` oder
+  `@skill:pingpong:pingpong` gibst du die genaue, angezeigte Kennung an.
+- `$PingPong prüfen und @task-master:taskwriter ein Ticket schreiben` zeigt
+  zwei Teilaufträge, sofern beide Quellen gewählt sind. Prüfe sie einzeln.
+  Mehrdeutige oder aufgeteilte Aufträge starten keinen Modellaufruf.
+
+Der Anzeigename und der Schreibstil haben keinen Einfluss auf die Fachwahl.
+Eine Rollenanweisung gewährt keine Werkzeugrechte. Bei erfolgreicher Besetzung
+nennt der Laufbeleg Quelle, Revision, Modell und Modelldienst.
+
 Mit einer Modul- oder Skillrolle übernimmst du auch ihre geprüfte Herkunft. Das gilt ebenso
 für Kopien. Vor dem Modellaufruf oder einem neuen Terminauftrag prüft der Host
 die Version und die ursprüngliche Rollenanweisung. Fehlt die Quelle, hat sie

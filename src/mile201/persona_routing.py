@@ -24,8 +24,10 @@ _ACTIONS = {
 }
 _NEGATION = re.compile(r"\b(?:kein(?:e|en|em|er|es)?|nicht|ohne|not|no|never|without|don't)\b", re.I)
 _SENTENCES = re.compile(r"[.!?;\n]+|\b(?:sondern|instead|but|stattdessen)\b", re.I)
-_JOIN = re.compile(r"\s+(?:und|and|danach|anschliessend|then)\s+", re.I)
-_MARKER = re.compile(r"^([@$])([a-z0-9._:-]+)(?=\s|$)", re.I)
+# Repeated connectives and new sentences may introduce another explicit choice.
+# Split only at a word boundary. Email addresses and punctuation inside IDs stay intact.
+_JOIN = re.compile(r"(?<!\S)(?:(?:und|and|danach|anschlie(?:ss|ß)end|then)\s+)+|[.;!?,:]\s*(?=[$@])|\s(?=[$@])", re.I)
+_MARKER = re.compile(r"^([@$])(\S*)")
 
 
 def _fold(value: str) -> str:
@@ -113,11 +115,20 @@ def _tokens(text):
 def _match(text, experts):
     marker = _MARKER.match(text.strip())
     if marker:
-        kind, key = marker.groups()
+        kind, token = marker.groups()
+        # A misspelled explicit choice must not become an implicit keyword or a fixed appointment.
+        # Only the user's shorthand is case-insensitive. Stored identifiers stay opaque.
+        key = token.rstrip(",;!?")
+        if not key.isascii():
+            return set(), "explicit"
         if kind == "$":
-            keys = {ref for ref, e in experts.items() if any(x["skill"] == key for x in e["endpoint_skills"])}
+            name = key.rstrip(".:").lower()
+            keys = {ref for ref, e in experts.items() if any(x["skill"] == name for x in e["endpoint_skills"])}
+        elif ":" in key.rstrip(":"):
+            keys = {key} if key in experts else set()
         else:
-            keys = {ref for ref, e in experts.items() if ref == key or e["role_id"] == key}
+            name = key.rstrip(":").lower()
+            keys = {ref for ref, e in experts.items() if e["role_id"].lower() == name}
         return keys, "explicit"
 
     terms = _tokens(text)
@@ -157,16 +168,24 @@ def preview(text: str, data: dict, *, selected=None, coordinator=None, style=Non
     if selected is not None:
         parts = [choose({selected}, "explicit")]
     else:
-        whole = choose(*_match(text, experts))
-        parts = [whole]
-        fragments = _JOIN.split(text, maxsplit=8)
-        if len(fragments) > 1 and not _MARKER.match(text.strip()):
+        fragments = [piece.strip() for piece in _JOIN.split(text.strip()) if piece.strip()]
+        # A leading connective ("Then $name ...") may leave the first real clause
+        # directed. Use the same boundaries for the first choice and later choices.
+        first_directed = bool(fragments and _MARKER.match(fragments[0]))
+        explicit_next = any(_MARKER.match(fragment) for fragment in fragments[1:])
+        parts = [choose(*_match(fragments[0] if first_directed else text, experts))]
+        # Bound the response without hiding a late explicit role behind a truncated split.
+        # A fixed-role fallback must never turn this ambiguity into permission to run.
+        if len(fragments) > 9 and explicit_next:
+            parts = [_outcome("clarify", "multiple_roles")]
+        elif 1 < len(fragments) <= 9 and (not first_directed or explicit_next):
             split = [choose(*_match(fragment, experts)) for fragment in fragments]
             # Do not silently drop a weak clause. A compound object (read and write a ticket)
             # is not by itself evidence that two experts are needed.
-            if all(p["reason"] != "insufficient_evidence" for p in split) and len(
-                {(p["source_ref"], p["status"]) for p in split}
-            ) > 1:
+            # A second explicit choice always needs review, even beside a weak clause.
+            supported = all(p["reason"] != "insufficient_evidence" for p in split)
+            different = len({(p["source_ref"], p["status"]) for p in split}) > 1
+            if explicit_next or (supported and different):
                 parts = split
     return {"schema": ROUTE_SCHEMA, "status": "split" if len(parts) > 1 else parts[0]["status"],
             "authority": "none", "parts": parts}
