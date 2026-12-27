@@ -76,6 +76,9 @@ def test_marker_catalog_uses_pinned_distribution_import_and_python_names() -> No
         ),
         f"{legacy}-talk": (f"{legacy}-talk", (f"{legacy}_talk",), ">=3.10", "optional"),
         "llm-note": ("llm-note", ("llm_note",), ">=3.10", "optional"),
+        f"{legacy}-tray": (f"{legacy}-tray", (f"{legacy}_tray",), ">=3.11", "optional"),
+        "agents-heart": ("agents-heart", ("agents_heart",), ">=3.11", "optional"),
+        "clutch": ("clutch-router", ("clutch",), ">=3.10", "optional"),
     }
 
     assert set(specs) == set(expected)
@@ -118,6 +121,24 @@ def test_cli_rejects_unknown_profile_closed(capsys: pytest.CaptureFixture[str]) 
         build_parser().parse_args(["serve", "--profile", "future-tier"])
     assert raised.value.code == 2
     assert "marker" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("module_id", ["agents-heart", f"{adapters_module._LEGACY_NAMESPACE}-tray"])
+@pytest.mark.parametrize("installed", [False, True])
+def test_optional_profile_module_on_older_python(monkeypatch, module_id, installed) -> None:
+    monkeypatch.setattr(adapters_module, "_runtime_python_version", lambda: (3, 10))
+    monkeypatch.setattr(
+        adapters_module, "_discover_distribution",
+        lambda spec: (spec.dist_candidates[0], object()) if installed else None,
+    )
+    registry = AdapterRegistry(profile="marker")
+    status = registry.probe_one(module_id)
+    assert not status.available
+    assert status.reason == ("requires_python_3_11" if installed else "optional_module_not_installed")
+    modules, _ = registry.module_api_snapshot([
+        {"id": module_id, "status": status.state, "detail": {"reason": status.reason}},
+    ])
+    assert [row["id"] for row in modules] == ([module_id] if installed else [])
 
 
 def test_python_floor_reason_is_reported_for_marker_module(monkeypatch: pytest.MonkeyPatch) -> None:

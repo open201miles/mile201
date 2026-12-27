@@ -78,3 +78,28 @@ def test_catalog_or_custom_registry_never_supplies_installed_help(tmp_path):
     registry = AdapterRegistry(profile="marker", specs=(module,))
     registry.bind_installation({"mile201": "a" * 40}, None, None, workspace=tmp_path)
     assert "installation_kind" not in snapshot()
+
+
+def test_marker_profile_modules_require_own_source_evidence_and_never_change_readiness(tmp_path):
+    registry = AdapterRegistry(profile="marker")
+    tray_id = next(s.module_id for s in registry.specs if s.repo_url.endswith("/201miles-tray"))
+    optional = {"agents-heart": "agents-heart", "clutch": "clutch", tray_id: "201miles-tray"}
+    candidates = {spec.module_id: spec for spec in registry.specs if spec.module_id in optional}
+    rows = [{"id": name, "status": "unavailable", "detail": {"reason": "optional_module_not_installed"}}
+            for name in optional]
+    assert registry.module_api_snapshot(rows)[0] == []
+    commits = {name: str(n) * 40 for n, name in enumerate(optional, 1)}
+    registry.bind_installation(commits, None, None, workspace=tmp_path)
+    reports, composition = registry.module_api_snapshot(rows)
+    assert {row["id"]: row["source_commit"] for row in reports} == commits
+    assert all(not row["available"] and not row["required"] and row["installation_kind"] == "git"
+               and row["reason"] == "optional_module_not_installed" for row in reports)
+    assert not set(composition["missing_required"]) & set(optional)
+    assert {k: v.repo_url for k, v in candidates.items()} == {
+        name: f"https://github.com/open201miles/{repo}" for name, repo in optional.items()
+    }
+    registry.bind_installation({"agents-heart": "0" * 40, "clutch": "latest"}, None, None, workspace=tmp_path)
+    assert registry.module_api_snapshot(rows)[0] == []
+    rows[0].update(status="available", detail={})
+    row, = registry.module_api_snapshot(rows)[0]
+    assert row["available"] and row["source_commit"] is None and not row["readme_languages"]

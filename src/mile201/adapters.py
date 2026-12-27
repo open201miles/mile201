@@ -336,6 +336,41 @@ MARKER_ADAPTER_SPECS: tuple[AdapterSpec, ...] = (
         profile="marker",
         source_commit="87f8bf2decf7c2a614eee07a22c4161de9d64227",
     ),
+    # Optional profile components. A package probe does not opt a user into role
+    # dispatch, start a tray or supply a source revision for the help links.
+    AdapterSpec(
+        module_id=f"{_LEGACY_NAMESPACE}-tray",
+        role="Desktop tray controls",
+        repo_url="https://github.com/open201miles/201miles-tray",
+        capabilities=("system-tray",),
+        import_candidates=(f"{_LEGACY_NAMESPACE}_tray",),
+        dist_candidates=(f"{_LEGACY_NAMESPACE}-tray",),
+        requires_python=">=3.11",
+        requirement="optional",
+        profile="marker",
+    ),
+    AdapterSpec(
+        module_id="agents-heart",
+        role="Agent assignment checks",
+        repo_url="https://github.com/open201miles/agents-heart",
+        capabilities=("control.agents.assignment-auth",),
+        import_candidates=("agents_heart",),
+        dist_candidates=("agents-heart",),
+        requires_python=">=3.11",
+        requirement="optional",
+        profile="marker",
+    ),
+    AdapterSpec(
+        module_id="clutch",
+        role="Model selection",
+        repo_url="https://github.com/open201miles/clutch",
+        capabilities=("routing.model",),
+        import_candidates=("clutch",),
+        dist_candidates=("clutch-router",),
+        requires_python=">=3.10",
+        requirement="optional",
+        profile="marker",
+    ),
     # Not part of the bundle snapshot above: the host's own optional notes page uses it.
     AdapterSpec(
         module_id="llm-note",
@@ -706,7 +741,10 @@ class AdapterRegistry:
                 continue
             detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
             reason = detail.get("reason")
-            if self._profile and spec.requirement == "optional" and reason == "optional_module_not_installed":
+            if (
+                self._profile and spec.requirement == "optional" and reason == "optional_module_not_installed"
+                and spec.module_id not in self._bound_readmes
+            ):
                 continue
             item = dict(row)
             item["available"] = row.get("status") == "available"
@@ -774,6 +812,14 @@ class AdapterRegistry:
                 reason="unsupported_requires_python",
             )
         if floor is not None and _runtime_python_version() < floor:
+            # A Python requirement explains an installed or receipt-bound module.
+            # It is not evidence that an optional distribution exists.
+            missing_optional = (
+                self._profile and spec.requirement == "optional"
+                and module_id not in self._bound_readmes
+                and module_id not in self._custom_probes
+                and _discover_distribution(spec) is None
+            )
             return AdapterStatus(
                 module_id=spec.module_id,
                 role=spec.role,
@@ -782,7 +828,7 @@ class AdapterRegistry:
                 state="unavailable",
                 package_name=spec.dist_candidates[0] if self._profile and spec.dist_candidates else "",
                 capabilities=list(spec.capabilities),
-                reason=_python_floor_reason(floor),
+                reason="optional_module_not_installed" if missing_optional else _python_floor_reason(floor),
             )
 
         if module_id in self._custom_probes:
