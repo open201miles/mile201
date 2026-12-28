@@ -487,3 +487,190 @@ def test_replaced_device_during_prepare_must_not_supply_a_stale_target(workspace
         assert view.status_code in {404, 409}
         assert "target" not in view.text and "offer" not in view.text
         assert not log.lookups
+
+@pytest.mark.parametrize("operation", ["preview", "allow"])
+def test_elapsed_appointment_during_authorization(workspace, monkeypatch, operation):
+    with _ready(workspace, monkeypatch) as (client, log, control):
+        # The next run is less than one offer lifetime away.
+        start = notice.datetime.now(notice.timezone.utc) + notice.timedelta(seconds=850)
+
+        class NearDue(notice.datetime):
+            @classmethod
+            def now(cls, tz):
+                return start
+
+        monkeypatch.setattr(notice, "datetime", NearDue)
+        choice = ({**log.change, "action": "preview", "event": "due", "language": "en"}
+                  if operation == "preview" else _offer(client, log, "due", "en"))
+        plan, current = control._plan, control._current
+        resolving = []
+
+        def observe(*args):
+            result = plan(*args)
+            resolving.append(notice._utc(result.due_at))
+            return result
+
+        def delayed(*args):
+            if resolving:
+                class Clock(notice.datetime):
+                    @classmethod
+                    def now(cls, tz):
+                        return resolving[-1]
+                monkeypatch.setattr(notice, "datetime", Clock)
+            return current(*args)
+
+        monkeypatch.setattr(control, "_plan", observe)
+        monkeypatch.setattr(control, "_current", delayed)
+        reply = client.post(PATH, json=choice)
+        assert resolving and reply.status_code == 409
+        assert control._grant is None and not log.lookups
+
+
+def _reach_deadline(monkeypatch, grant, clock):
+    if clock == "monotonic":
+        monkeypatch.setattr(notice, "_now", lambda: grant.expires)
+    else:
+        class Clock(notice.datetime):
+            @classmethod
+            def now(cls, tz):
+                return grant.expires_at
+        monkeypatch.setattr(notice, "datetime", Clock)
+
+
+@pytest.mark.parametrize("clock", ["wall", "monotonic"])
+def test_elapsed_permission_while_reading_status(workspace, monkeypatch, clock):
+    with _ready(workspace, monkeypatch) as (client, log, control):
+        tag = _allow(client, log)
+        original = control._versions
+
+        def delayed(*args):
+            result = original(*args)
+            _reach_deadline(monkeypatch, control._grant, clock)
+            return result
+
+        monkeypatch.setattr(control, "_versions", delayed)
+        view = client.get(PATH).json()
+        assert view["id"] == tag and view["state"] == "expired"
+        assert _cancel(client, tag).status_code == 409
+        assert not log.lookups
+
+
+@pytest.mark.parametrize("clock", ["wall", "monotonic"])
+@pytest.mark.parametrize("step", ["_versions", "_event"])
+@pytest.mark.parametrize("event", ["due", "result"])
+def test_elapsed_permission_after_connect(workspace, monkeypatch, clock, step, event):
+    with _ready(workspace, monkeypatch) as (client, log, control):
+        _allow(client, log, event)
+        _round(client, seconds=901)
+        assert _ended(client, _tasks(client)[0]["id"])["status"] == "review"
+        original, expired = getattr(control, step), []
+
+        def delayed(*args):
+            result = original(*args)
+            if log.checks:
+                expired.append(True)
+                _reach_deadline(monkeypatch, control._grant, clock)
+            return result
+
+        monkeypatch.setattr(control, step, delayed)
+        control.advance()
+        control._worker.join(5)
+        assert not control._worker.is_alive() and expired
+        assert log.checks == [1] and log.closes == 1
+        assert not log.deliveries
+        assert client.get(PATH).json()["state"] == "expired"
+
+
+@pytest.mark.parametrize("step", ["_versions", "_event"])
+def test_elapsed_permission_before_secret_lookup(workspace, monkeypatch, step):
+    with _ready(workspace, monkeypatch) as (client, log, control):
+        _allow(client, log, "due")
+        _round(client, seconds=901)
+        assert _ended(client, _tasks(client)[0]["id"])["status"] == "review"
+        original, expired = getattr(control, step), []
+
+        def delayed(*args):
+            result = original(*args)
+            if control._grant.state == "preparing":
+                expired.append(True)
+                _reach_deadline(monkeypatch, control._grant, "wall")
+            return result
+
+        monkeypatch.setattr(control, step, delayed)
+        control.advance()
+        control._worker.join(5)
+        assert not control._worker.is_alive() and expired
+        assert not log.lookups and not log.checks and not log.deliveries
+        assert client.get(PATH).json()["state"] == "expired"
+
+@pytest.mark.parametrize("event", ["due", "completed"])
+@pytest.mark.parametrize("field", ["device", "chat", "bot", "profile", "connector", "unchanged"])
+def test_verify_choice_after_final_event_read(monkeypatch, event, field):
+    current = SimpleNamespace(target=notice._Target("a" * 32, "42", "501"), version=1, enabled=True)
+    env = SimpleNamespace(changing=threading.RLock(), runs=SimpleNamespace(holds_workspace=True),
+                          scheduler=SimpleNamespace(module_reason=None))
+    control = notice.RoutineNotices(env, lambda: [
+        {"id": "connectors", "status": "available", "enabled": current.enabled},
+    ], None)
+    sent, connected = [], []
+    now = notice.datetime.now(notice.timezone.utc)
+    plan = notice._Plan(current.target, "system-blueprint-3", "briefing", 1, 1, 1,
+                        "due" if event == "due" else "result", "de", now.isoformat())
+    grant = notice._Grant(plan, "a" * 32, notice._now() + 30, now + notice.timedelta(seconds=30), state="preparing")
+    control._grant = grant
+
+    class Channel:
+        def __init__(self, config, secret_adapter):
+            pass
+
+        def connect(self):
+            connected.append(True)
+            return True
+
+        def send_private_notice(self, *args, **kwargs):
+            sent.append(True)
+            return True
+
+        def disconnect(self):
+            pass
+
+    def delayed(item):
+        if connected:
+            if field == "profile":
+                current.version += 1
+            if field == "connector":
+                current.enabled = False
+            if field in {"device", "chat", "bot"}:
+                changed = {**vars(plan.target), field: "9" if field != "device" else "b" * 32}
+                current.target = notice._Target(**changed)
+        return event
+
+    monkeypatch.setattr(notice, "_keyring", lambda: object)
+    monkeypatch.setattr(notice, "_target", lambda: current.target)
+    monkeypatch.setattr(notice, "_provider", lambda registry: (SimpleNamespace, Channel))
+    monkeypatch.setattr(control, "_versions", lambda *args: (current.version, 1))
+    monkeypatch.setattr(control, "_event", delayed)
+    control._deliver(grant, event)
+    assert connected == [True]
+    assert sent == ([True] if field == "unchanged" else [])
+    assert grant.state == ("sent" if field == "unchanged" else "changed")
+
+@pytest.mark.parametrize("operation", ["read", "revoke"])
+def test_elapsed_permission_during_last_authentication(workspace, monkeypatch, operation):
+    with _ready(workspace, monkeypatch) as (client, log, control):
+        tag = _allow(client, log)
+        authenticate, checks = notice.authenticate_device, []
+
+        def delayed(*args):
+            device = authenticate(*args)
+            checks.append(True)
+            if len(checks) == 2:
+                _reach_deadline(monkeypatch, control._grant, "wall")
+            return device
+
+        monkeypatch.setattr(notice, "authenticate_device", delayed)
+        if operation == "revoke":
+            assert _cancel(client, tag).status_code == 409
+        else:
+            assert client.get(PATH).json()["state"] == "expired"
+        assert len(checks) >= 2 and not log.lookups

@@ -154,6 +154,9 @@ class _Grant:
     occurrence: str | None = None
     task_id: int | None = None
 
+    def elapsed(self):
+        return _now() >= self.expires or datetime.now(timezone.utc) >= self.expires_at
+
     def view(self):
         return {**self.plan.view(), "id": self.id, "state": self.state, "expires_at": self.expires_at.isoformat()}
 
@@ -221,11 +224,16 @@ class RoutineNotices:
             return None
         return _Plan(target, agent_id, trigger_id, revision, *versions, choice["event"], choice["language"], due.isoformat())
 
-    def _valid(self, grant):
+    def _active(self, grant):
         if grant is not self._grant or grant.state not in ("waiting", "preparing"):
-            return None
-        if _now() >= grant.expires or datetime.now(timezone.utc) >= grant.expires_at:
+            return False
+        if grant.elapsed():
             grant.state = "expired"
+            return False
+        return True
+
+    def _valid(self, grant):
+        if not self._active(grant):
             return None
         plan = grant.plan
         try:
@@ -233,10 +241,11 @@ class RoutineNotices:
             if (available and available[0] == plan.target
                     and self._versions(plan.target, plan.agent, plan.trigger_id, plan.revision)
                     == (plan.profile_version, plan.blueprint_version) and self._current(plan.target)):
-                return available
+                return available if self._active(grant) else None
         except Exception:
             pass
-        grant.state = "changed"
+        if self._active(grant):
+            grant.state = "changed"
         return None
 
     def request(self, request, choice=None):
@@ -251,6 +260,8 @@ class RoutineNotices:
             target = available[0]
             if not grant or grant.plan.target != target:
                 grant = None
+            else:
+                self._active(grant)  # Authentication may have taken us past the deadline.
             if choice is None:
                 if not grant:
                     return {"state": "idle"}
@@ -271,19 +282,22 @@ class RoutineNotices:
             if (plan is None or not self._current(target)
                     or authenticate_device(request.app.state.db, request)["id"] != device):
                 raise HTTPException(409, "notice_changed")
+            # The next occurrence can become due while checking the device or module.
+            code = uuid.uuid4().hex
+            due = _utc(plan.due_at)
+            tick = _now()
+            now = datetime.now(timezone.utc)
+            if not 0 < (due - now).total_seconds() < WINDOW:
+                raise HTTPException(409, "notice_changed")
             if action == "preview":
-                code = uuid.uuid4().hex
-                self._offer = (code, _now() + OFFER_SECONDS, plan,
-                               datetime.now(timezone.utc) + timedelta(seconds=OFFER_SECONDS))
+                self._offer = (code, tick + OFFER_SECONDS, plan, now + timedelta(seconds=OFFER_SECONDS))
                 return {**plan.view(), "state": "preview", "offer": code,
                         "expires_in": OFFER_SECONDS, "window_seconds": WINDOW}
             if (not self._offer or self._offer[0] != choice["offer"]
-                    or self._offer[1] <= _now() or self._offer[2] != plan
-                    or self._offer[3] <= datetime.now(timezone.utc)):
+                    or self._offer[1] <= tick or self._offer[2] != plan or self._offer[3] <= now):
                 raise HTTPException(409, "notice_changed")
             self._offer = None
-            self._grant = grant = _Grant(plan, uuid.uuid4().hex, _now() + WINDOW,
-                                         datetime.now(timezone.utc) + timedelta(seconds=WINDOW))
+            self._grant = grant = _Grant(plan, code, tick + WINDOW, now + timedelta(seconds=WINDOW))
             return grant.view()
 
     def appointed(self, trigger, revision, scheduled, occurrence, task_id, agent, version):
@@ -351,6 +365,8 @@ class RoutineNotices:
                 if not self._valid(grant):
                     return
                 event = self._event(grant)
+                if not self._active(grant):
+                    return
                 if event == "skip":
                     grant.state = "skipped"
                 elif event:
@@ -364,8 +380,10 @@ class RoutineNotices:
         channel, confirmed = None, False
         try:
             with self.routines.changing:
+                if not self._active(grant) or self._event(grant) != event:
+                    return
                 available = self._valid(grant)
-                if not available or self._event(grant) != event:
+                if not available:
                     return
             target, (config_type, channel_type), backend = available
             config = config_type(name="notice", connector_type="telegram", auth_type="token_ref",
@@ -377,14 +395,20 @@ class RoutineNotices:
                     return
             if channel.connect() is not True:
                 return
+            send = channel.send_private_notice
+            message, bot = MESSAGES[grant.plan.language][event], int(target.bot)
             with self.routines.changing:
-                if self._valid(grant) != available or self._event(grant) != event:
+                # The event read can block. Recheck the device, target, versions and
+                # both clocks after that read, before committing to one dispatch.
+                if (not self._active(grant) or self._event(grant) != event
+                        or self._valid(grant) != available or not self._active(grant)):
                     return
-                # Revocation and dispatch contend for this single transition.
                 grant.state = "sending"
-            confirmed = channel.send_private_notice(
-                target.chat, MESSAGES[grant.plan.language][event], expected_bot_id=int(target.bot),
-            ) is True
+            if grant.elapsed():
+                with self.routines.changing:
+                    grant.state = "expired"
+                return
+            confirmed = send(target.chat, message, expected_bot_id=bot) is True
         except Exception:
             pass  # The remote receipt and exception may contain private data.
         finally:
