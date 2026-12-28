@@ -585,6 +585,32 @@ scheduled context. Its only candidate is the model already selected on the host.
 provider or invalid assignment stops the request with `agent_role_dispatch_unavailable`.
 Check the installation and restart the host. Changing the setting grants no tool access.
 
+### Module routing and skill checks
+
+A module may include `semantic-persona-routing.map.v1.json` next to its manifest
+at the same Git revision. Use the local role ID and full `source_ref` in
+`roles.experts`. The words in each group in `signals` must occur together.
+Experts and coordinators link to each other. A module can suggest skills as
+`lexical-candidate`. Only a selected installed skill role can supply a direct
+endpoint. An invalid map disables the affected module's roles. Role exports
+retain the verified relationships.
+
+The preview includes a `skill_review` per part. Even a verified endpoint has
+`authority: none`. The `candidates` list contains unconfirmed suggestions.
+The comparison never starts a model or invokes a skill. Role selection also
+works without this optional check.
+
+To enable local comparison, set `MILE201_CONTROLCENTER_NODE` to an absolute
+Node.js executable path and `MILE201_CONTROLCENTER_ROOT` to the package root
+of [ControlCenter MCP](https://github.com/open201miles/controlcenter-mcp)
+0.7.4. Keep both locations under operator control. The host checks three public
+package files by digest and calls `findSkills` and `resolveSemanticRoute`
+locally. They share the same search algorithm and count as a single signal.
+The comparison sees only the selected role relationships, skill metadata and
+matching words from that inventory. It never searches other skill directories.
+The preview reports `not_configured` when disabled and `unavailable` on failure.
+A package update requires a fresh review.
+
 ### Offer a single skill read
 
 A trusted native host can offer a preconfigured read for a bound skill role via
@@ -593,7 +619,7 @@ profile and blueprint versions, source reference, revision, allowed mode and pro
 and a reviewed Python reader. The reader receives only the verified instructions for that role.
 It must implement its own timeout, restrict the operation to the named read and return one of
 `idle`, `ready`, `pending`, `available`, `unavailable` or `ok`. Run with a trusted installation of
-`agents-heart` for the assignment. The built-in server registers no readers. Models, prompts and
+`agents-heart` for the assignment. By default the server registers no readers. Models, prompts and
 HTTP clients cannot register them. A reader runs in the host process with its privileges.
 
 On the owner device, `GET /api/agents/{id}/skill-actions` lists pending offers and recent receipts.
@@ -602,6 +628,33 @@ Confirm the exact offer once using `POST` to the same path with
 The host can call `revoke(approval_id)` while an offer is pending. Recheck the receipt after a
 lost reply. An unconfirmed completion may already have performed the read. All offers and the
 last 256 receipts across devices live in this process only. Restarting clears them.
+
+### Check PingPong status once
+
+The built-in check is off by default. It requires `agents-heart`, a bound
+`skill:pingpong:pingpong` role from [skills](https://github.com/open201miles/skills)
+at `dccfdd8a8f82979ee730ac968438f4f2b1bd1209` and operator approval for
+one specific device and profile version.
+
+Set `MILE201_PINGPONG_READER_CONFIG` in the host process to the absolute path
+of a local JSON file under your control. Include only the following fields.
+
+- `device` is the paired device ID. Keep access tokens out of this file.
+- `blueprint_id`, `profile_version` and `blueprint_version` are positive
+  integers from the reviewed profile. Recheck the assignment after each change.
+- `slot` identifies the inbox. `sync_root` is an absolute path to the
+  local tree containing `agents/registry`. Keep the whole tree under your
+  control and avoid linked directories.
+- `reader` is the absolute path to `pingpong_runtime.py` from the revision
+  above. The host checks its digest before use.
+
+Open the agent profile and select **Prepare PingPong check**.
+`POST /api/agents/{id}/skill-actions/offer` takes only the source, revision
+and both versions from `available_read`. Only **Read once** confirms the offer
+and starts the check in a separate process. The result is either `idle` or
+`pending`. The check has five seconds, a limit of 4,096 entries per directory
+and a total input file budget of 4 MiB. Revoking the operator configuration
+blocks pending checks at confirmation time.
 
 ## Check a local service
 

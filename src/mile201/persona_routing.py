@@ -52,17 +52,23 @@ def build_map(templates, *, coordinators=None, styles=None, signals=None) -> dic
     It cannot be used to bind a template, choose a provider or construct a file path.
     """
     experts, skills, groups, personas, gaps = {}, {}, [], [], []
+    parents = {key: list(refs) for key, refs in (coordinators or {}).items()}
+    candidates = {}
     for item in sorted(templates, key=lambda x: x["id"]):
         if not item["draft_available"]:
             continue
         ref = item["id"]
         if ref in experts:
             raise ValueError("duplicate verified role")
+        hints = item.get("routing", {}) if item.get("source") == "module_manifest_role" else {}
+        for group in hints.get("coordinators", []):
+            parents.setdefault(group, []).append(ref)
+        candidates[ref] = hints.get("candidates", [])
         role = {
             "id": _identifier(ref), "source_ref": ref, "source_revision": item["source_revision"],
             "name": item["label"], "description": (item.get("request") or "").strip() or item["label"], "role_id": item["role_id"],
             "endpoint_skills": [], "candidate_skills": [], "parent_roles": [], "personas": [],
-            "signals": (signals or {}).get(ref, []),
+            "signals": (signals or {}).get(ref, hints.get("signals", [])),
         }
         skill = item.get("skill_id")
         # Never coerce an incompatible endpoint into a different installed skill ID.
@@ -86,7 +92,12 @@ def build_map(templates, *, coordinators=None, styles=None, signals=None) -> dic
                            key: sorted(expert["id"] for expert in linked), **(
                                {"skills": [], "display_name": owner} if key == "roles" else {"personas": []})})
 
-    links(coordinators, groups, "experts", "parent_roles")
+    # A relationship is a suggestion, never a new endpoint or a reason to run.
+    for ref, names in candidates.items():
+        experts[ref]["candidate_skills"] = [
+            {"skill": name, "resolution": "lexical-candidate"} for name in sorted(set(names)) if name in skills
+        ]
+    links(parents, groups, "experts", "parent_roles")
     links(styles, personas, "roles", "personas")
     return {"schema": MAP_SCHEMA, "roles": {"coordinators": groups, "experts": list(experts.values())},
             "personas": personas, "skills": list(skills.values()), "gaps": gaps, "issues": []}

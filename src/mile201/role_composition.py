@@ -8,6 +8,7 @@ import re
 
 from fastapi import HTTPException
 
+from mile201.controlcenter import review
 from mile201.persona_routing import build_map, preview
 from mile201.roles import ORIGIN_SCHEMA, SHA, RoleLibrary
 
@@ -123,7 +124,9 @@ def preview_choices(library: RoleLibrary | None, request: dict) -> dict:
         raise HTTPException(422, "invalid_role_preview")
     choices = request.get("role_bindings")
     roles = _verified(_current(library), choices)
-    result = _plan(query, choices, roles, selected=selected)
+    data = build_map(roles)
+    result = _plan(query, choices, roles, selected=selected, data=data)
+    review(result["parts"], data, query)
     index = {r["id"]: r for r in roles}
     for part in result["parts"]:
         if part["status"] == "resolved":
@@ -131,9 +134,10 @@ def preview_choices(library: RoleLibrary | None, request: dict) -> dict:
     return result
 
 
-def _plan(text: str, choices: list, roles: list, *, selected=None) -> dict:
+def _plan(text: str, choices: list, roles: list, *, selected=None, data=None) -> dict:
     styles = {item["id"]: item["style"] for item in choices}
-    data = build_map(roles)
+    if data is None:
+        data = build_map(roles)
     result = preview(text, data, selected=selected)
     if (len(choices) == 1 and selected is None and result["status"] == "clarify"
             and result["parts"][0]["reason"] == "insufficient_evidence"):

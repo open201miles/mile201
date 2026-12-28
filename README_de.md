@@ -603,6 +603,34 @@ bereits am Host eingestellte Modell. Bei einer fehlenden Komponente oder einer u
 Besetzung bricht der Auftrag mit `agent_role_dispatch_unavailable` ab. Prüfe dann die Installation
 und starte den Host neu. Die Einstellung erteilt keine Werkzeugrechte.
 
+### Rollenkarte und Skill-Abgleich
+
+Ein Modul kann neben seinem Manifest eine `semantic-persona-routing.map.v1.json`
+im selben Git-Stand liefern. Die Einträge in `roles.experts` verwenden die lokale
+Rollen-ID und die vollständige `source_ref`. Jede Gruppe in `signals` steht für
+Wörter, die zusammen vorkommen müssen. Fachrollen und Koordinatoren verlinken
+einander. Ein Modul darf mögliche Skills als `lexical-candidate` nennen. Nur
+eine installierte und ausgewählte Skill-Rolle kann einen direkten Skill belegen.
+Eine ungültige Karte sperrt die Rollen des betroffenen Moduls. Beim Export der
+Rollen bleiben die geprüften Zuordnungen erhalten.
+
+Die Vorschau gibt je Teilauftrag `skill_review` zurück. Die Angabe
+`authority: none` gilt auch für einen bestätigten Treffer. `candidates` sind
+unbestätigte Vorschläge. Der Abgleich startet weder ein Modell noch ein Werkzeug.
+Die Wahl der Rolle funktioniert auch ohne den optionalen Abgleich.
+
+Für den lokalen Vergleich setzt der Betreiber `MILE201_CONTROLCENTER_NODE` auf
+den absoluten Pfad zu Node.js und `MILE201_CONTROLCENTER_ROOT` auf das
+Paketverzeichnis von [ControlCenter MCP](https://github.com/open201miles/controlcenter-mcp)
+0.7.4. Beide Verzeichnisse müssen unter seiner Kontrolle stehen. Der Host
+prüft die drei öffentlichen Paketdateien anhand ihrer Prüfsummen und ruft
+`findSkills` und `resolveSemanticRoute` lokal auf. Beide teilen eine Textsuche.
+Sie liefern deshalb zusammen nur einen Suchhinweis. Die Suche erhält ausschließlich
+die gewählte Rollenstruktur, Skill-Metadaten und passende Wörter aus diesem
+Bestand. Sie durchsucht keine anderen Skill-Verzeichnisse. Fehlt die Einrichtung,
+erscheint `not_configured`, bei einem Fehler `unavailable`. Änderungen am
+Paketstand erfordern eine erneute Prüfung.
+
 ### Einen einzelnen Lesezugriff anbieten
 
 Ein vertrauenswürdiger Host kann über `app.state.skill_actions.approve(...)` eine feste Leseaktion
@@ -612,7 +640,7 @@ eine kurze Bezeichnung und eine geprüfte Python-Funktion. Die Funktion erhält 
 Anleitung dieser Rolle. Sie muss die Laufzeit begrenzen, sich auf den benannten Lesezugriff
 beschränken und einen der Werte `idle`, `ready`, `pending`, `available`, `unavailable` oder `ok`
 zurückgeben. Die Besetzung benötigt eine vertrauenswürdige Installation von `agents-heart`.
-Der Server bietet von sich aus keine Leseaktionen an. Modelle, Rollentexte und HTTP-Clients
+Standardmäßig bietet der Server keine Leseaktionen an. Modelle, Rollentexte und HTTP-Clients
 können keine Funktionen registrieren. Die Funktion läuft im Hostprozess mit dessen Rechten.
 
 Auf dem berechtigten Gerät liefert `GET /api/agents/{id}/skill-actions` Angebote und letzte Belege.
@@ -622,6 +650,34 @@ Solange ein Angebot offen ist, kann der Host es über `revoke(approval_id)` zur�
 Prüfe bei einer verlorenen Antwort zuerst den Beleg. Auch bei unbestätigtem Abschluss kann
 die Leseaktion bereits erfolgt sein. Der Prozess hält alle Angebote und geräteübergreifend
 die letzten 256 Belege im Arbeitsspeicher. Beim Neustart verfallen sie.
+
+### PingPong-Status einmal lesen
+
+Die eingebaute Prüfung ist ausgeschaltet. Sie benötigt `agents-heart`, die
+gebundene Rolle `skill:pingpong:pingpong` aus [skills](https://github.com/open201miles/skills)
+im Stand `dccfdd8a8f82979ee730ac968438f4f2b1bd1209` und eine ausdrückliche
+Freigabe für genau ein Gerät und eine Rollenversion.
+
+Setze `MILE201_PINGPONG_READER_CONFIG` im Hostprozess auf den absoluten Pfad
+einer lokalen JSON-Datei unter deiner Kontrolle. Trage nur diese Felder ein.
+
+- `device` bezeichnet die Geräte-ID der Kopplung. Gib hier kein Zugriffstoken ein.
+- `blueprint_id`, `profile_version` und `blueprint_version` sind positive
+  Ganzzahlen des geprüften Profils. Prüfe die Zuordnung nach jeder Änderung erneut.
+- `slot` benennt den Posteingang. `sync_root` ist der absolute Pfad zum
+  lokalen Stamm mit `agents/registry`. Der gesamte Baum muss unter deiner
+  Kontrolle liegen. Verwende keine verlinkten Verzeichnisse.
+- `reader` ist der absolute Pfad zu `pingpong_runtime.py` aus dem angegebenen
+  Stand. Der Host prüft die Datei vor der Verwendung anhand ihrer Prüfsumme.
+
+Öffne das Agentenprofil und wähle **PingPong-Prüfung vorbereiten**.
+`POST /api/agents/{id}/skill-actions/offer` übernimmt nur Quelle, Revision
+und beide Versionen aus `available_read`. Erst **Einmal lesen** bestätigt das
+Angebot und startet die Prüfung im getrennten Prozess. Sie meldet nur `idle`
+oder `pending`. Die Prüfung hat fünf Sekunden Zeit. Pro Verzeichnis sind
+höchstens 4096 Einträge und insgesamt 4 MiB geprüfte Eingabedateien zulässig.
+Entfernst du die Freigabe aus der Hostkonfiguration, werden ausstehende
+Angebote bei der Bestätigung erneut geprüft und abgewiesen.
 
 ## Einen lokalen Dienst prüfen
 

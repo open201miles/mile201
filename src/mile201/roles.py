@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from mile201.adapters import _LEGACY_NAMESPACE
 from mile201.device_auth import request_device_id
+from mile201.role_hints import MAP_FILE, module_hints
 from mile201.skill_registry import SKILL_ID, SKILL_REPOSITORY, SKILL_SOURCE, skill_roles
 
 MODULE_MANIFEST = f"{_LEGACY_NAMESPACE}-module.v2.json"
@@ -308,6 +309,9 @@ class _PinnedGit:
             self._trees[oid] = entries
         return self._trees[oid]
 
+    def has_root_entry(self, filename: str) -> bool:
+        return filename.encode() in self._tree(self.root_tree)
+
     def text(self, path: str, *, limit: int) -> str:
         parts = _literal_parts(path)
         oid = self.root_tree
@@ -390,6 +394,14 @@ def _bound_module_roles(source: _PinnedGit, module_id: str, commit: str) -> list
             "component_id": f"module:{module_id}", "modes": modes, "request": request,
             "providers": providers, "draft_available": bool(prompt.strip()),
         })
+    if source.has_root_entry(MAP_FILE):
+        try:
+            hints = module_hints(_read_document(source.text(MAP_FILE, limit=64 * 1024)), module_id, seen)
+        except (KeyError, TypeError, ValueError, RecursionError) as exc:
+            raise RoleUnavailable("role_routing_invalid") from exc
+        for item in result:
+            if item["role_id"] in hints:
+                item["routing"] = hints[item["role_id"]]
     return result
 
 
