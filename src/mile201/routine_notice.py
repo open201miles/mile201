@@ -199,12 +199,16 @@ class RoutineNotices:
         if not trigger or trigger["revision"] != revision:
             return None
         with self.routines.runs.store.transaction() as conn:
-            profile = conn.execute(
-                """SELECT p.profile_version, p.blueprint_version FROM device_agent_profiles p
-                   JOIN device_blueprints b ON b.id=p.blueprint_id JOIN device_credentials d ON d.id=b.device_id
-                   WHERE b.id=? AND b.device_id=? AND b.deleted=0 AND d.revoked_at IS NULL""",
-                (agent, target.device),
-            ).fetchone()
+            return self._profile(conn, target, agent)
+
+    @staticmethod
+    def _profile(conn, target, agent):
+        profile = conn.execute(
+            """SELECT p.profile_version, p.blueprint_version FROM device_agent_profiles p
+               JOIN device_blueprints b ON b.id=p.blueprint_id JOIN device_credentials d ON d.id=b.device_id
+               WHERE b.id=? AND b.device_id=? AND b.deleted=0 AND d.revoked_at IS NULL""",
+            (agent, target.device),
+        ).fetchone()
         return (profile["profile_version"], profile["blueprint_version"]) if profile else None
 
     def _plan(self, target, choice):
@@ -238,9 +242,9 @@ class RoutineNotices:
         plan = grant.plan
         try:
             available = self._available(plan.target.device)
-            if (available and available[0] == plan.target
+            if (available and available[0] == plan.target and self._current(plan.target)
                     and self._versions(plan.target, plan.agent, plan.trigger_id, plan.revision)
-                    == (plan.profile_version, plan.blueprint_version) and self._current(plan.target)):
+                    == (plan.profile_version, plan.blueprint_version) and _target() == plan.target):
                 return available if self._active(grant) else None
         except Exception:
             pass
@@ -320,19 +324,22 @@ class RoutineNotices:
     def _event(self, grant):
         if not grant.occurrence:
             return None
-        plan = grant.plan
         with self.routines.runs.store.transaction() as conn:
-            task = conn.execute(
-                """SELECT t.status FROM device_agent_appointments a JOIN tasks t ON t.id=a.task_id
-                   WHERE a.occurrence=? AND a.trigger_id=? AND a.task_id=? AND a.blueprint_id=?
-                   AND a.blueprint_version=? AND t.assignee_kind='agent' AND t.assignee=?""",
-                (grant.occurrence, plan.trigger_id, grant.task_id, plan.agent, plan.blueprint_version, plan.agent_id),
-            ).fetchone()
-            rows = conn.execute(
-                """SELECT start_request_id, blueprint_id, state, error_code, service_instance
-                   FROM device_agent_runs WHERE task_id=? ORDER BY rowid LIMIT ?""",
-                (grant.task_id, len(RETRY_DELAYS) + 2),
-            ).fetchall()
+            return self._read_event(conn, grant)
+
+    def _read_event(self, conn, grant):
+        plan = grant.plan
+        task = conn.execute(
+            """SELECT t.status FROM device_agent_appointments a JOIN tasks t ON t.id=a.task_id
+               WHERE a.occurrence=? AND a.trigger_id=? AND a.task_id=? AND a.blueprint_id=?
+               AND a.blueprint_version=? AND t.assignee_kind='agent' AND t.assignee=?""",
+            (grant.occurrence, plan.trigger_id, grant.task_id, plan.agent, plan.blueprint_version, plan.agent_id),
+        ).fetchone()
+        rows = conn.execute(
+            """SELECT start_request_id, blueprint_id, state, error_code, service_instance
+               FROM device_agent_runs WHERE task_id=? ORDER BY rowid LIMIT ?""",
+            (grant.task_id, len(RETRY_DELAYS) + 2),
+        ).fetchall()
         if not task or len(rows) > len(RETRY_DELAYS) + 1:
             return "skip"
         for index, row in enumerate(rows):
@@ -376,6 +383,24 @@ class RoutineNotices:
             except Exception:
                 grant.state = "unconfirmed"
 
+    def _reserve(self, grant, event):
+        # The schedule is protected by routines.changing. Profile edits, logout
+        # and task changes use the workspace database. Serialize the transition
+        # with all three, after the last potentially slow module lookup.
+        plan = grant.plan
+        with self.routines.runs.store.transaction(write=True) as conn:
+            versions = self._profile(conn, plan.target, plan.agent)
+            current = self._read_event(conn, grant)
+            if not self._active(grant):
+                return False
+            if (versions != (plan.profile_version, plan.blueprint_version) or current != event
+                    or self._closed or _target() != plan.target):
+                grant.state = "changed"
+                return False
+            grant.state = "sending"
+        # Never hold a database transaction while calling the provider.
+        return True
+
     def _deliver(self, grant, event):
         channel, confirmed = None, False
         try:
@@ -398,12 +423,9 @@ class RoutineNotices:
             send = channel.send_private_notice
             message, bot = MESSAGES[grant.plan.language][event], int(target.bot)
             with self.routines.changing:
-                # The event read can block. Recheck the device, target, versions and
-                # both clocks after that read, before committing to one dispatch.
                 if (not self._active(grant) or self._event(grant) != event
-                        or self._valid(grant) != available or not self._active(grant)):
+                        or self._valid(grant) != available or not self._reserve(grant, event)):
                     return
-                grant.state = "sending"
             if grant.elapsed():
                 with self.routines.changing:
                     grant.state = "expired"

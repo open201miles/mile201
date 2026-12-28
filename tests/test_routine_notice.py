@@ -4,7 +4,7 @@ import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -604,7 +604,9 @@ def test_elapsed_permission_before_secret_lookup(workspace, monkeypatch, step):
         assert client.get(PATH).json()["state"] == "expired"
 
 @pytest.mark.parametrize("event", ["due", "completed"])
-@pytest.mark.parametrize("field", ["device", "chat", "bot", "profile", "connector", "unchanged"])
+@pytest.mark.parametrize("field", [
+    "device", "chat", "bot", "profile", "connector", "late_profile", "late_event", "unchanged",
+])
 def test_verify_choice_after_final_event_read(monkeypatch, event, field):
     current = SimpleNamespace(target=notice._Target("a" * 32, "42", "501"), version=1, enabled=True)
     env = SimpleNamespace(changing=threading.RLock(), runs=SimpleNamespace(holds_workspace=True),
@@ -650,6 +652,10 @@ def test_verify_choice_after_final_event_read(monkeypatch, event, field):
     monkeypatch.setattr(notice, "_provider", lambda registry: (SimpleNamespace, Channel))
     monkeypatch.setattr(control, "_versions", lambda *args: (current.version, 1))
     monkeypatch.setattr(control, "_event", delayed)
+    env.runs.store = SimpleNamespace(transaction=lambda *, write: nullcontext())
+    # These two changes only appear in the final, coordinated workspace read.
+    monkeypatch.setattr(control, "_profile", lambda *args: (2 if field == "late_profile" else current.version, 1))
+    monkeypatch.setattr(control, "_read_event", lambda *args: "skip" if field == "late_event" else event)
     control._deliver(grant, event)
     assert connected == [True]
     assert sent == ([True] if field == "unchanged" else [])
@@ -674,3 +680,40 @@ def test_elapsed_permission_during_last_authentication(workspace, monkeypatch, o
         else:
             assert client.get(PATH).json()["state"] == "expired"
         assert len(checks) >= 2 and not log.lookups
+
+@pytest.mark.parametrize("event", ["due", "result"])
+@pytest.mark.parametrize("change", ["profile", "logoff", "unchanged"])
+def test_check_appointment_again_after_module_read(workspace, monkeypatch, change, event):
+    """Use a local appointment and the in-memory channel. No provider is contacted."""
+    with _ready(workspace, monkeypatch) as (client, log, control):
+        _allow(client, log, event)
+        _round(client, seconds=901)
+        assert _ended(client, _tasks(client)[0]["id"])["status"] == "review"
+        modules = control.modules
+        reading, resume = threading.Event(), threading.Event()
+        reads = []
+
+        def snapshot():
+            rows = modules()
+            if log.checks:
+                reads.append(True)
+                if len(reads) == 3:
+                    reading.set()
+                    assert resume.wait(10)
+            return rows
+
+        monkeypatch.setattr(control, "modules", snapshot)
+        control.advance()
+        try:
+            assert reading.wait(5) and not log.deliveries
+            assert control._grant.state == "preparing"
+            if change == "profile":
+                assert _setup(client, log.owner, log.agent).status_code == 200
+            if change == "logoff":
+                assert client.post("/api/device-auth/logout").status_code == 204
+        finally:
+            resume.set()
+            control._worker.join(5)
+        assert not control._worker.is_alive() and log.closes == 1
+        assert len(log.deliveries) == int(change == "unchanged")
+        assert control._grant.state == ("sent" if change == "unchanged" else "changed")
