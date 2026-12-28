@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Filter text assignments for personal tasks before pagination. Keep a same-name agent separate.
+- Offer two independently granted, read-only views for local aggregate health data and a selected agenda with exports.
+
 - Compare selected roles against optional pinned module hints and a local ControlCenter inventory in route previews.
 - Prepare a PingPong status check on one operator-approved profile and confirm the read separately. The check is disabled by default.
 

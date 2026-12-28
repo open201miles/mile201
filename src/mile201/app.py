@@ -65,6 +65,7 @@ from mile201.gui_chat import SLOT as CHAT_SLOT
 from mile201.gui_dist import MANIFEST, VerifiedGuiDist, configured_gui_dist, verify_gui_dist
 from mile201.life import ROUTES as LIFE_ROUTES
 from mile201.life import LifeStore, build_life_router
+from mile201.life_sources import LifeViews
 from mile201.maintenance import Maintenance, build_maintenance_router
 from mile201.module_actions import build_module_actions_router
 from mile201.notes import DeviceNotes, build_notes_router
@@ -692,6 +693,7 @@ def create_app(
     blueprints = None
     counts_device = None
     summaries = {}
+    life_views = None
     personal_device = None
     if device_auth:
         app.include_router(build_device_auth_router(store))
@@ -701,6 +703,9 @@ def create_app(
             counts_device = os.environ.get("MILE201_COUNTS_DEVICE_ID")
             personal_device = os.environ.get("MILE201_PERSONAL_DEVICE_ID")
             summaries = summary_grants()
+            life_views = LifeViews(store.path.parent, registry)
+            if life_views.grants:
+                app.include_router(life_views.router())
         if summaries:
             app.include_router(build_summary_router(store.path.parent, summaries))
         if personal_device:
@@ -760,11 +765,15 @@ def create_app(
         request: Request,
         task_status: str | None = Query(default=None, alias="status"),
         priority: str | None = Query(default=None),
+        assigned_to: str | None = Query(default=None),
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
         try:
-            items = store.list_tasks(status=task_status, priority=priority, limit=limit, offset=offset)
+            if assigned_to is not None and request.query_params.getlist("assigned_to") != ["user"]:
+                raise ValidationError("Unsupported personal task filter")
+            items = store.list_tasks(status=task_status, priority=priority, limit=limit, offset=offset,
+                                     personal=assigned_to == "user")
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if runs:
@@ -1003,7 +1012,8 @@ def create_app(
         endpoints = [
             {"method": "GET", "path": "/health", "kind": "read", "available": True, "auth": "none"},
             {"method": "GET", "path": "/api/status", "kind": "read", "available": True, "auth": "none"},
-            {"method": "GET", "path": "/api/tasks", "kind": "read", "available": True, "auth": "none"},
+            {"method": "GET", "path": "/api/tasks", "kind": "read", "available": True, "auth": "none",
+             "assigned_to_filters": ["user"]},
             {"method": "POST", "path": "/api/tasks", "kind": "write", "available": True, "auth": auth_mode,
              "assignee_kinds": ["text", "agent"]},
             {"method": "PATCH", "path": "/api/tasks/{id}", "kind": "write", "available": True, "auth": auth_mode,
@@ -1034,6 +1044,8 @@ def create_app(
             {"method": "GET", "path": "/api/gui/backend-origin", "kind": "read", "available": True, "auth": "none"},
             {"method": "GET", "path": "/api/gui/capabilities", "kind": "read", "available": True, "auth": "none"},
         ]
+        if life_views:
+            endpoints.extend(life_views.capabilities(request_device_id(request)))
         for path, (granted_device, _) in summaries.items():
             if request_device_id(request) == granted_device:
                 reason = summary_reason(path)
