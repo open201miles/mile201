@@ -80,15 +80,18 @@ def _provider(registry):
 
 
 class _Secrets:
-    def __init__(self, profile, backend):
-        self.profile = profile
-        self.backend = backend
+    def __init__(self, profile, backend, confirm):
+        self.profile, self.backend, self.confirm = profile, backend, confirm
 
     def get_secret(self, key: str) -> str:
         if key == "username":
+            self.confirm()
             return self.profile.login
         if key == "password":
-            value = self.backend().get_password(self.profile.key, self.profile.login)
+            backend = self.backend()
+            self.confirm()
+            value = backend.get_password(self.profile.key, self.profile.login)
+            self.confirm()  # A system dialog may have been open for some time.
             return value if isinstance(value, str) else ""
         return ""
 
@@ -140,12 +143,22 @@ class AccountAccess:
         self.registry = registry
         self._busy = Lock()
 
+    def _enabled(self):
+        return any(row["id"] == "connectors" and row["enabled"] and row["status"] == "available"
+                   for row in self.modules())
+
+    def _confirm(self, request, profile):
+        # No provider or keyring code may run between this check and the handoff.
+        enabled = self._enabled()
+        device = authenticate_device(request.app.state.db, request)["id"]
+        if device != profile.device or not enabled or _profile(profile.service) != profile:
+            raise HTTPException(409, "account_choice_changed")
+
     def _available(self, device: str | None, service: str):
         profile = _profile(service)
         if not profile or device != profile.device:
             return None
-        if not any(row["id"] == "connectors" and row["enabled"] and row["status"] == "available"
-                   for row in self.modules()):
+        if not self._enabled():
             return None
         try:
             api = _provider(self.registry)
@@ -185,14 +198,22 @@ class AccountAccess:
             profile, provider, config, backend = source
             if choice["binding"] != profile.binding:
                 raise HTTPException(409, "account_choice_changed")
+
+            def confirm():
+                self._confirm(request, profile)
+
+            confirm()
             try:
-                reply = provider.check_account(config, secret_adapter=_Secrets(profile, backend))
+                reply = provider.check_account(config, secret_adapter=_Secrets(profile, backend, confirm))
                 verified = _result(service, reply)
             except Exception:
-                raise HTTPException(503, "account_status_unavailable") from None
-            if (authenticate_device(request.app.state.db, request)["id"] != device
-                    or self.binding(device, service) != profile.binding):
+                verified = None
+            binding = self.binding(device, service)
+            confirm()
+            if binding != profile.binding:
                 raise HTTPException(409, "account_choice_changed")
+            if verified is None:
+                raise HTTPException(503, "account_status_unavailable")
             return verified
         finally:
             self._busy.release()

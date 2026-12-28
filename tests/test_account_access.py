@@ -297,3 +297,74 @@ def test_a_pending_read_excludes_another_and_rechecks_device_revocation(accounts
         assert status.status_code == 200 and status.json()["messages"] == 4
         assert client.post(CHECK, json=calendar, headers=auth).status_code == 200
         assert provider.check_account.call_count == 2
+
+@pytest.mark.parametrize("kind", ["mail", "calendar"])
+@pytest.mark.parametrize("change", ["logout", "device", "login", "endpoint", "module"])
+@pytest.mark.parametrize("phase", ["prepare", "return"])
+def test_choice_must_still_apply_after_configuration_check(accounts, monkeypatch, kind, change, phase):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    client, auth, peer, provider, _, _ = accounts
+    choice = _body(client, auth, kind)
+    other = _client_id(client, peer)
+    entered, finish = Event(), Event()
+
+    def delayed(config):
+        if provider.check_account.called == (phase == "return"):
+            entered.set()
+            assert finish.wait(15)
+        return True
+
+    provider.configured.side_effect = delayed
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(client.post, CHECK, json=choice, headers=auth)
+        try:
+            assert entered.wait(10)
+            if change == "logout":
+                assert client.post("/api/device-auth/logout", headers=auth).status_code == 204
+            elif change == "module":
+                client.app.state.db.upsert_module(module_id="connectors", enabled=False, status="disabled")
+            else:
+                endpoint = PROFILES[kind][0].replace("example.invalid", "new.example.invalid")
+                field, value = {"device": ("DEVICE_ID", other), "login": ("LOGIN", "other@example.invalid"),
+                                "endpoint": ("ENDPOINT", endpoint)}[change]
+                monkeypatch.setenv("MILE201_" + kind.upper() + "_" + field, value)
+        finally:
+            finish.set()
+        result = future.result(timeout=15)
+    assert provider.check_account.call_count == int(phase == "return")
+    assert result.status_code == (401 if change == "logout" else 409)
+    assert "account_verified" not in result.text and "messages" not in result.text
+
+@pytest.mark.parametrize("kind", ["mail", "calendar"])
+@pytest.mark.parametrize("change", ["logout", "device", "login", "endpoint", "module"])
+def test_delayed_keyring_does_not_hand_back_an_obsolete_secret(accounts, monkeypatch, kind, change):
+    client, auth, peer, provider, backend, _ = accounts
+    choice = _body(client, auth, kind)
+    other = _client_id(client, peer)
+    use = []
+
+    def delayed(*_):
+        if change == "logout":
+            assert client.post("/api/device-auth/logout", headers=auth).status_code == 204
+        elif change == "module":
+            client.app.state.db.upsert_module(module_id="connectors", enabled=False, status="disabled")
+        else:
+            endpoint = PROFILES[kind][0].replace("example.invalid", "new.example.invalid")
+            field, value = {"device": ("DEVICE_ID", other), "login": ("LOGIN", "other@example.invalid"),
+                            "endpoint": ("ENDPOINT", endpoint)}[change]
+            monkeypatch.setenv("MILE201_" + kind.upper() + "_" + field, value)
+        return "fixture-example"
+
+    def read(config, *, secret_adapter):
+        if secret_adapter.get_secret("password"):
+            use.append(True)
+        return {"status": "unavailable"}
+
+    backend.get_password.side_effect = delayed
+    provider.check_account.side_effect = read
+    reply = client.post(CHECK, json=choice, headers=auth)
+    assert not use
+    assert reply.status_code == (401 if change == "logout" else 409)
+    assert "fixture-example" not in reply.text
