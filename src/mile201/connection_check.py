@@ -3,6 +3,7 @@ from collections.abc import Callable
 
 from fastapi import APIRouter, HTTPException, Request
 
+from mile201.account_access import AccountAccess
 from mile201.device_auth import request_device_id
 from mile201.life import LifeStore
 from mile201.scheduler import SchedulerConfiguration
@@ -12,7 +13,8 @@ SERVICES = ("mail", "calendar", "telegram", "briefing")
 
 
 def build_connection_router(
-    modules: Callable[[], list[dict]], life: LifeStore, scheduler: SchedulerConfiguration
+    modules: Callable[[], list[dict]], life: LifeStore, scheduler: SchedulerConfiguration,
+    accounts: AccountAccess | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -25,7 +27,11 @@ def build_connection_router(
         if len(query.multi_items()) != 1 or service not in SERVICES:
             raise HTTPException(400, "choose_one_service")
 
-        # The public connectors adapter provides messaging, not an email account adapter.
+        if accounts and service in ("mail", "calendar"):
+            binding = accounts.binding(request_device_id(request), service)
+            if binding:
+                return {"service": service, "scope": "local_capabilities", "reason": "account_check_available",
+                        "account_verified": False, "binding": binding}
         if service == "mail":
             reason = "mail_provider_missing"
         elif service == "calendar":

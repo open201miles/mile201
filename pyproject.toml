@@ -47,6 +47,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+accounts = ["keyring>=25,<26"]
 ecosystem = [
   "assistant-core",
   "201miles-chat",
