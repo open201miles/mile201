@@ -19,6 +19,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
+from mile201.account_access import AccountAccess
 from mile201.adapters import AdapterRegistry
 from mile201.agent_history import ROUTES as HISTORY_ROUTES
 from mile201.agent_history import build_agent_history_router
@@ -731,7 +732,9 @@ def create_app(
         app.include_router(build_governance_router(rules, locks))
         scheduler = SchedulerConfiguration(store.path, registry)
         app.include_router(build_scheduler_router(scheduler))
-        app.include_router(build_connection_router(store.list_modules, life, scheduler))
+        accounts = AccountAccess(store.list_modules, registry)
+        app.include_router(build_connection_router(store.list_modules, life, scheduler, accounts))
+        app.include_router(accounts.router())
         roles = RoleLibrary(workspace or installed, role_module_pins, exported_roles)
         app.include_router(build_role_router(roles))
         app.state.blueprints = blueprints = BlueprintStore(store, roles)
@@ -1071,6 +1074,7 @@ def create_app(
             {"id": "settings", "path": "/settings", "status": "configured", "missing": []},
         ]
         if device_auth:
+            endpoints.extend(accounts.capabilities(request_device_id(request)))
             endpoints.append({"method": "GET", "path": CONNECTION_CHECK, "kind": "read",
                               "available": True, "auth": auth_mode})
             scheduler_reason = scheduler.status()["reason_code"]

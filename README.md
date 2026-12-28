@@ -715,14 +715,49 @@ The equivalent read is `GET /api/connections/check?service=mail`. Replace `mail`
 The result describes local support only. No account is verified, no credentials are
 read and no message, agent or schedule is started.
 
-- Mail has no account provider in this host. The calendar module supports the internal
-  calendar at `/life`. Neither option links an external account.
+- The internal calendar at `/life` is independent of mail and calendar accounts.
+  The optional check below needs separate configuration.
 - A messaging module in the local inventory does not enable Telegram delivery.
   The host still needs private credential storage, destination approval and revocation.
 - For a morning briefing open `/routinen`, choose the morning briefing template and
   review the agent, local time, time zone and days. The agent needs task access and
   the schedule must include the task list. Saving can activate execution. Close the
   dialog without saving to preview only. Review results in the workspace.
+
+### Check one external inbox or calendar
+
+This option is off by default. It requires a device-authenticated host, the optional
+`accounts` dependencies, a loaded `connectors` module with `account_check` and an
+operational native credential store (macOS Keychain, Windows Credential Manager or
+Linux Secret Service). The standard installer does not provision this setup. A check
+contacts the configured service once. It does not start synchronization, import
+messages or events, or send messages.
+
+1. In the private host environment choose one paired device per service. Set
+   `MILE201_MAIL_DEVICE_ID` (32 lowercase hex digits), `MILE201_MAIL_ENDPOINT`
+   (for example `imaps://mail.example.invalid`) and `MILE201_MAIL_LOGIN`.
+   For a calendar use `MILE201_CALENDAR_DEVICE_ID`, `MILE201_CALENDAR_ENDPOINT`
+   (a collection such as `https://calendar.example.invalid/dav/demo/`) and
+   `MILE201_CALENDAR_LOGIN`. Use a bare login and the standard TLS port. Never
+   put a password in an address, environment variable or command line.
+2. In that environment run `python -m mile201.account_access mail` or
+   `python -m mile201.account_access calendar`. The output is the credential
+   service name for this configuration. Store the dedicated account password
+   using this service name and the exact login in the host user's native store.
+   Use an account with minimal read access. Endpoint, device or login changes
+   require a new entry. Restart the host after configuration changes.
+3. On the chosen device run the local check. The response may now offer
+   `account_check_available` and an opaque `binding`. This is not a successful
+   sign-in. Only after explicit confirmation submit `POST /api/connections/read-status`
+   with JSON `{"service":"mail","binding":"<value from the local check>","confirm":true}`
+   or the corresponding calendar choice. The OS may ask to unlock its credential store.
+
+An IMAP check returns total and unread counts for INBOX. A CalDAV check confirms
+read permission for that collection. Neither retrieves individual items.
+Treat an unavailable response as inconclusive. The host rejects overlapping
+checks and discards results after revocation or a configuration change. To turn
+the feature off, unset the corresponding device setting and restart the host.
+Revoke the separate app password at the provider when it is no longer needed.
 
 ## HTTP & Control APIs
 

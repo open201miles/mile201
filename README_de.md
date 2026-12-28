@@ -741,14 +741,55 @@ Ersetze `mail` bei Bedarf durch `calendar`, `telegram` oder `briefing`. Die Prü
 setzt eine Geräteanmeldung voraus und zeigt nur die lokale Unterstützung. Sie liest
 keine Zugangsdaten, prüft kein Konto und startet weder Versand noch Agent oder Zeitplan.
 
-- Ein Anbieter für E-Mail-Konten fehlt im Host. Das Kalendermodul unterstützt den
-  internen Kalender unter `/life`. Beide Optionen verknüpfen kein externes Konto.
+- Der interne Kalender unter `/life` funktioniert unabhängig von Mail- und
+  Kalenderkonten. Die folgende Kontoprüfung erfordert eine eigene Einrichtung.
 - Ein Nachrichtenmodul im lokalen Bestand aktiviert keinen Telegram-Versand.
   Dafür fehlen noch die sichere Ablage der Zugangsdaten sowie Freigabe und Widerruf des Ziels.
 - Öffne für die Tagesübersicht `/routinen`, wähle die Vorlage Morgenbriefing und
   prüfe Agent, lokale Uhrzeit, Zeitzone und Tage. Der Agent braucht Zugriff auf Aufgaben.
   Gib auch im Zeitplan die Aufgabenliste frei. Speichern kann die Ausführung aktivieren.
   Für die Vorschau schließe den Dialog ohne Speichern. Ergebnisse bleiben im Arbeitsbereich.
+
+### Ein Postfach oder einen externen Kalender prüfen
+
+Diese Möglichkeit ist standardmäßig ausgeschaltet. Du brauchst einen Host mit
+Geräteanmeldung, die optionalen Abhängigkeiten aus `accounts`, das geladene Modul
+`connectors` mit `account_check` und einen funktionierenden Zugangsspeicher
+(macOS-Schlüsselbund, Windows-Anmeldeinformationsverwaltung oder Secret Service
+unter Linux). Der Standardinstaller richtet das nicht ein. Eine bestätigte Prüfung
+kontaktiert den gewählten Dienst einmal. Sie startet keine Synchronisierung,
+importiert keine Nachrichten oder Termine und versendet nichts.
+
+1. Lege in der privaten Umgebung des Hosts pro Dienst ein gekoppeltes Gerät fest.
+   Setze `MILE201_MAIL_DEVICE_ID` (32 kleine Hexadezimalzeichen),
+   `MILE201_MAIL_ENDPOINT` (etwa `imaps://mail.example.invalid`) und
+   `MILE201_MAIL_LOGIN`. Für Kalender heißen die Einstellungen
+   `MILE201_CALENDAR_DEVICE_ID`, `MILE201_CALENDAR_ENDPOINT` (eine Sammlung wie
+   `https://calendar.example.invalid/dav/demo/`) und `MILE201_CALENDAR_LOGIN`.
+   Verwende den Anmeldenamen und den üblichen TLS-Port. Passwörter gehören
+   weder in die Adresse noch in Umgebungsvariablen oder die Befehlszeile.
+2. Rufe in dieser Umgebung `python -m mile201.account_access mail` oder
+   `python -m mile201.account_access calendar` auf. Die Ausgabe ist der
+   Dienstname für den Zugangsspeicher. Hinterlege dort unter diesem Dienstnamen
+   und dem genauen Anmeldenamen ein eigenes Passwort für diesen Zugang. Nutze das
+   Benutzerkonto des Hostprozesses und beschränke den Dienstzugang auf die nötigen
+   Leserechte. Bei einem Wechsel von Adresse, Gerät oder Anmeldename brauchst du
+   einen neuen Eintrag. Starte den Host nach der Änderung neu.
+3. Prüfe den Dienst auf dem gewählten Gerät lokal. Die Antwort kann jetzt
+   `account_check_available` mit einer Kennung `binding` enthalten. Damit steht die
+   Prüfung zur Verfügung. Erst nach ausdrücklicher Bestätigung folgt
+   `POST /api/connections/read-status` mit
+   `{"service":"mail","binding":"<Kennung der lokalen Prüfung>","confirm":true}`
+   oder der entsprechenden Kalenderauswahl. Das Betriebssystem kann zur Freigabe
+   des Zugangsspeichers auffordern.
+
+Die IMAP-Prüfung zählt alle und die ungelesenen Nachrichten im Posteingang.
+CalDAV bestätigt den Lesezugriff auf die ausgewählte Kalendersammlung. Der Host
+ruft keine einzelnen Einträge ab. Wenn die Prüfung nicht möglich ist, bleibt der
+Zugriff ungeklärt. Der Host lehnt parallele Prüfungen ab und verwirft nach Widerruf
+oder geänderter Konfiguration verspätete Ergebnisse. Zum Abschalten entfernst du
+die Gerätezuordnung aus der Hostkonfiguration und startest den Host neu. Widerrufe
+ein nicht mehr benötigtes App-Passwort beim Anbieter.
 
 ## HTTP- und Control-APIs
 
