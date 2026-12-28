@@ -526,7 +526,9 @@ class AgentRuns:
                         # Provider selection can take time. A stopped run or a revoked source must not reach the model.
                         if reason := self.store.source_reason(snapshot, verify=True):
                             raise HTTPException(409, reason)
-                        with self.store.transaction() as conn:
+                        # Reserve the writer before rechecking the run and its profile. A concurrent
+                        # notice can otherwise invalidate the read snapshot before the receipt update.
+                        with self.store.transaction(write=assignment is not None) as conn:
                             if self._closing.is_set() or not conn.execute(
                                 "SELECT 1 FROM device_agent_runs WHERE generation=? AND state='running'", (generation,),
                             ).fetchone():

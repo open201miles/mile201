@@ -1,5 +1,6 @@
 """An appointment follows the source resolution and can never grant another device control."""
 
+import sqlite3
 import threading
 
 import pytest
@@ -13,8 +14,9 @@ from test_role_chat import _chat, _turn
 from test_role_composition import PREVIEW, choices, payload
 from test_roles import LIBRARY
 
-from mile201 import role_dispatch
+from mile201 import agent_runs, role_dispatch
 from mile201.app import create_app
+from mile201.blueprints import BlueprintStore
 from mile201.db import Mile201DB
 
 
@@ -105,6 +107,55 @@ def test_removed_skill_during_dispatch_blocks_inference(tmp_path, local, monkeyp
         run = _finished(c, own, agent, _start(c, own, agent))
         assert run["execution"]["error_code"].startswith("agent_role_source_")
     assert len(tickets) == 1 and tickets[0].ended and not calls
+
+
+def test_profile_check_and_assignment_cannot_lose_the_write_slot(tmp_path, local, monkeypatch):
+    """A second connection commits between SELECT and UPDATE on the old deferred transaction."""
+    c, own, _, _, agent, _, calls, _ = local
+    db = Mile201DB(workspace=tmp_path)
+    check = BlueprintStore.active_profile
+    appoint = role_dispatch.appoint
+    ask = agent_runs.ask_model
+    selected = threading.local()
+    writes = []
+
+    def competing_write(phase):
+        try:
+            with db._connect(timeout=0) as other:
+                other.execute("INSERT INTO kv_state (key, value_json, updated_at) VALUES (?, 'true', CURRENT_TIMESTAMP)",
+                              (phase,))
+        except sqlite3.OperationalError as exc:
+            if str(exc) != "database is locked":
+                raise
+            writes.append((phase, "busy"))
+        else:
+            writes.append((phase, "committed"))
+
+    def select(*args, **kwargs):
+        result = appoint(*args, **kwargs)
+        selected.pending = result is not None
+        return result
+
+    def profile(*args, **kwargs):
+        result = check(*args, **kwargs)
+        if getattr(selected, "pending", False):
+            selected.pending = False
+            competing_write("during-profile-check")
+        return result
+
+    async def model(*args, **kwargs):
+        competing_write("before-model")
+        return await ask(*args, **kwargs)
+
+    monkeypatch.setattr(role_dispatch, "appoint", select)
+    monkeypatch.setattr(BlueprintStore, "active_profile", staticmethod(profile))
+    monkeypatch.setattr(agent_runs, "ask_model", model)
+    _task(c, own, "$sample Check", f"system-blueprint-{agent}")
+    run = _finished(c, own, agent, _start(c, own, agent))
+    assert run["execution"]["state"] == "completed", (writes, run["execution"].get("error_code"))
+    assert writes == [("during-profile-check", "busy"), ("before-model", "committed")]
+    assert len(calls) == 1
+    assert c.get(RUNS, headers=own).json()["runs"][0]["role_assignment"] == run["role_assignment"]
 
 
 def test_late_answer_closes_once_as_interrupted(local, monkeypatch):
