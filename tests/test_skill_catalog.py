@@ -46,7 +46,8 @@ def _bind(root, raw, *, verify=True):
     source = {"skills_registry": pin}
     (root / "installer/architecture/marker.source-pins.v1.json").write_text(json.dumps(source))
     tx = {
-        "schema": REPORT_SCHEMA, "apply": True, "verify": {"all_ok": verify}, "components": [],
+        "schema": REPORT_SCHEMA, "apply": True, "verify": {"all_ok": verify},
+        "components": [{"kind": "module", "ref": "module:mile201", "status": "resolved"}],
         "source_pins": {**source, "status": "verified"},
     }
     receipt = {"schema": INSTALL_SCHEMA, "workspace": str(root), "plan": {"transaction": tx}}
@@ -144,3 +145,99 @@ def test_empty_catalog_and_unavailable_are_distinct(catalog):
     response = client.get(URL, headers=headers)
     assert response.status_code == 200
     assert response.json()["entries"] == [] and response.json()["count"] == 0
+
+@pytest.mark.parametrize(("stage", "replace"), [
+    ("pin", "receipt"), ("registry", "receipt"), ("registry", "pin"),
+])
+def test_mixed_generation_was_never_a_valid_installation(catalog, monkeypatch, stage, replace):
+    from mile201 import skill_catalog
+
+    client, headers, root = catalog
+    files = {
+        "registry": _bind(root, _registry(_entry())),
+        "pin": root / "installer/architecture/marker.source-pins.v1.json",
+        "receipt": root / "ocean.install.json",
+    }
+    incoming = files[stage]
+    valid = incoming.read_bytes()
+    incoming.write_bytes(b"{}")
+    assert client.get(URL, headers=headers).status_code == 503
+    read = skill_catalog._contents
+    changed = False
+
+    def during_update(path):
+        nonlocal changed
+        if not changed and path == incoming:
+            changed = True
+            files[replace].write_bytes(b"{}")
+            incoming.write_bytes(valid)
+        return read(path)
+
+    monkeypatch.setattr(skill_catalog, "_contents", during_update)
+    response = client.get(URL, headers=headers)
+    assert changed
+    assert response.status_code == 503
+    assert response.json() == {"detail": "public_skill_catalog_unavailable"}
+    assert client.get(URL, headers=headers).status_code == 503
+
+
+@pytest.mark.parametrize("index", range(3), ids=["receipt", "pin", "registry"])
+def test_inputs_are_rechecked_after_projection(catalog, monkeypatch, index):
+    from mile201 import skill_catalog
+
+    client, headers, root = catalog
+    registry = _bind(root, _registry(_entry()))
+    files = (root / "ocean.install.json", root / "installer/architecture/marker.source-pins.v1.json", registry)
+    target = files[index]
+    previous = target.read_bytes()
+    project = skill_catalog._project
+
+    def during_render(row):
+        result = project(row)
+        target.write_bytes(b"{}")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(skill_catalog, "_project", during_render)
+        response = client.get(URL, headers=headers)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "public_skill_catalog_unavailable"}
+    target.write_bytes(previous)
+    assert client.get(URL, headers=headers).json()["count"] == 1
+
+@pytest.mark.parametrize("components", [
+    [], [None], [{}], [{"kind": "module", "ref": "skill:invalid"}],
+    [{"kind": "module", "ref": "module: "}],
+    [{"kind": "module", "ref": "module:host"}, {"kind": "module", "ref": "module:host"}],
+    [{"kind": "module", "ref": "module:one", "detail": {"catalog_id": "other"}}],
+    [{"kind": "module", "ref": "module:one", "detail": {"placement_id": "other"}}],
+    [{"kind": "module", "ref": "module:one", "detail": {"binding": {"catalog_id": "other"}}}],
+    [{"kind": "skill", "ref": "skill:example", "detail": {"placement_id": "other"}}],
+    [{"kind": "unknown", "ref": "unknown:one"}], [{"kind": "module", "ref": "module:../wrong"}],
+])
+def test_receipt_requires_a_coherent_component_list(catalog, components):
+    client, headers, root = catalog
+    _bind(root, _registry(_entry()))
+    receipt = root / "ocean.install.json"
+    document = json.loads(receipt.read_bytes())
+    document["plan"]["transaction"]["components"] = components
+    receipt.write_text(json.dumps(document), encoding="utf-8")
+    response = client.get(URL, headers=headers)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "public_skill_catalog_unavailable"}
+
+
+def test_explicit_alias_and_legacy_components_are_accepted(catalog):
+    client, headers, root = catalog
+    _bind(root, _registry())
+    receipt = root / "ocean.install.json"
+    document = json.loads(receipt.read_bytes())
+    binding = {"placement_id": "alias", "catalog_id": "provider"}
+    document["plan"]["transaction"]["components"] = [
+        {"kind": "module", "ref": "module:mile201"},
+        {"kind": "module", "ref": "module:alias", "detail": {"binding": binding}},
+        {"kind": "skill", "ref": "skill:example"},
+        {"kind": "access_surface", "ref": "access_surface:desktop"},
+    ]
+    receipt.write_text(json.dumps(document), encoding="utf-8")
+    assert client.get(URL, headers=headers).json()["count"] == 0

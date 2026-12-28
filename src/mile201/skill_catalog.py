@@ -6,6 +6,7 @@ import hashlib
 import re
 from pathlib import Path
 
+from mile201.module_identity import validate_components
 from mile201.roles import _installed_transaction, _plain, _read_document
 from mile201.skill_registry import HASH, REGISTRY, SKILL_ID
 
@@ -24,6 +25,12 @@ def _contents(path: Path) -> bytes:
         raw = stream.read(MAX_BYTES + 1)
     _check(len(raw) <= MAX_BYTES)
     return raw
+
+
+def _stamp(path: Path) -> tuple[int, ...]:
+    _plain(path, directory=False)
+    info = path.lstat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _label(value, limit: int) -> str:
@@ -64,11 +71,15 @@ def _project(item: dict) -> dict:
 
 def public_skill_catalog(workspace: Path, source: Path, registry: Path) -> dict:
     """Bind the public registry to the same deployment as the installed workspace."""
+    paths = (workspace / "ocean.install.json", source, registry)
+    initial = tuple(map(_stamp, paths))
     transaction = _installed_transaction(workspace)
+    validate_components(transaction["components"])
     pins = transaction["source_pins"]
     _check(pins["status"] == "verified" and transaction["verify"]["all_ok"] is True)
     pin = pins["skills_registry"]
-    _check(pin == _read_document(_contents(source))["skills_registry"])
+    source_bytes = _contents(source)
+    _check(pin == _read_document(source_bytes)["skills_registry"])
     match = REGISTRY.fullmatch(pin["uri"])
     _check(match and HASH.fullmatch(pin["sha256"]))
     raw = _contents(registry)
@@ -81,6 +92,10 @@ def public_skill_catalog(workspace: Path, source: Path, registry: Path) -> dict:
     _check(len(rows) == summary["component_count"])
     entries = [_project(row) for row in rows]
     _check(len({row["name"] for row in entries}) == len(entries))
+    # An update can replace the three inputs separately. Recheck in reverse order after projection.
+    _check(_contents(registry) == raw and _contents(source) == source_bytes)
+    _check(_installed_transaction(workspace) == transaction)
+    _check(tuple(map(_stamp, paths)) == initial)
     return {
         "schema": SCHEMA, "authority": "none", "revision": match[1],
         "count": len(entries), "entries": entries,

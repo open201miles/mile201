@@ -830,6 +830,9 @@ fehlendem Workspace antworten die Endpunkte mit HTTP 503.
 Ein gekoppeltes Gerät kann `GET /api/modules/skill-catalog` ohne Parameter
 abrufen. Bei jedem Aufruf vergleicht der Host den Installationsbeleg mit
 der festgelegten öffentlichen Quelle und prüft die lokale Katalogdatei.
+Der Beleg muss Komponenten mit schlüssigen Namen und Zuordnungen nennen.
+Vor der Ausgabe prüft der Host alle drei Quellen erneut. Ändert sich eine
+während des Abrufs, meldet er für diese Anfrage HTTP 503.
 Die Antwort `mile201.public-skills.v1` nennt den Stand, die Anzahl und
 die Einträge mit übersetzten Titeln, Beschreibungen, Versionen und ihrem
 Veröffentlichungsstatus. `authority` bleibt `none`. Der Abruf installiert

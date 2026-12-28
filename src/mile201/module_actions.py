@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 
 from mile201.device_auth import request_device_id
+from mile201.module_identity import validate_catalog_id
 from mile201.skill_catalog import public_skill_catalog
 
 CONFIG_ENV = "MILE201_MODULE_INSTALLER_CONFIG"
@@ -27,10 +28,6 @@ INSTALLER_TIMEOUT = 120
 Action = Literal["install", "remove"]
 CATALOG_STATES = ("absent", "installed", "pending", "blocked", "modified", "unmanaged")
 CATALOG_ACTIONS = {"absent": ["install"], "installed": ["remove"]}
-RESERVED_NAMES = {
-    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
-    *(f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)),
-}
 
 
 class ModuleRequest(BaseModel):
@@ -40,14 +37,7 @@ class ModuleRequest(BaseModel):
     @field_validator("catalog_id")
     @classmethod
     def safe_id(cls, value: str) -> str:
-        # Match the installer's portable path rules, also excluding option-like IDs.
-        if (
-            value.startswith("-") or value.endswith((".", " "))
-            or any(ord(char) < 32 or char in '<>:"|?*/\\' for char in value)
-            or value.split(".", 1)[0].upper() in RESERVED_NAMES
-        ):
-            raise ValueError("Invalid catalog ID")
-        return value
+        return validate_catalog_id(value)
 
 
 class ApplyRequest(ModuleRequest):
