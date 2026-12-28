@@ -27,7 +27,7 @@ def workspace(tmp_path, monkeypatch):
 
 
 @contextmanager
-def _ready(directory, monkeypatch, *, text="PRIVATE", configure=True):
+def _ready(directory, monkeypatch, *, text="PRIVATE", configure=True, installed=False):
     log = SimpleNamespace(lookups=[], checks=[], deliveries=[], closes=0, connected=True, reported=True,
                           during_connect=None, before_get=None)
 
@@ -62,7 +62,8 @@ def _ready(directory, monkeypatch, *, text="PRIVATE", configure=True):
             log.closes += 1
 
     monkeypatch.setattr(notice, "_keyring", lambda: Vault)
-    monkeypatch.setattr(notice, "_provider", lambda registry: (SimpleNamespace, Channel))
+    if not installed:
+        monkeypatch.setattr(notice, "_provider", lambda registry: (SimpleNamespace, Channel))
     for part in ("DEVICE_ID", "BOT_ID", "CHAT_ID"):
         monkeypatch.delenv("MILE201_TELEGRAM_" + part, raising=False)
     with _host(directory) as (client, owner, calls, release):
@@ -77,7 +78,13 @@ def _ready(directory, monkeypatch, *, text="PRIVATE", configure=True):
             monkeypatch.setenv("MILE201_TELEGRAM_DEVICE_ID", log.device)
             monkeypatch.setenv("MILE201_TELEGRAM_BOT_ID", "501")
             monkeypatch.setenv("MILE201_TELEGRAM_CHAT_ID", "42")
-        yield client, log, client.app.state.routines.notices
+        control = client.app.state.routines.notices
+        if not installed:
+            # The in-memory channel also needs its own module record in a minimal host.
+            monkeypatch.setattr(control, "modules", lambda: [
+                {"id": "connectors", "enabled": True, "status": "available"},
+            ])
+        yield client, log, control
 
 
 def _caps(client, headers=None):
@@ -121,6 +128,33 @@ def _drive(client, status, *, until=4):
 
 def _cancel(client, tag):
     return client.post(PATH, json={"action": "revoke", "id": tag})
+
+
+@pytest.mark.parametrize("entries", [[], [{"id": "connectors", "enabled": False, "status": "available"}],
+                                     [{"id": "connectors", "enabled": True, "status": "unavailable"}]])
+def test_module_must_be_present_and_enabled_even_with_a_test_channel(workspace, monkeypatch, entries):
+    with _ready(workspace, monkeypatch) as (client, log, control):
+        assert _caps(client) == ["GET", "POST"]
+        monkeypatch.setattr(control, "modules", lambda: entries)
+        assert not _caps(client)
+        assert client.get(PATH).status_code == 404
+        assert client.post(PATH, json={**log.change, "action": "preview", "event": "due",
+                                       "language": "de"}).status_code == 404
+        assert not log.lookups and not log.checks and not log.deliveries
+
+
+def test_removing_the_module_during_connect_prevents_delivery(workspace, monkeypatch):
+    with _ready(workspace, monkeypatch) as (client, log, control):
+        _allow(client, log, "due")
+        log.during_connect = lambda: monkeypatch.setattr(control, "modules", lambda: [])
+        _round(client, seconds=901)
+        control.advance()
+        for _ in range(120):
+            if log.closes:
+                break
+            time.sleep(0.02)
+        assert log.closes == 1 and len(log.lookups) == len(log.checks) == 1
+        assert not log.deliveries and not _caps(client)
 
 
 def test_default_does_not_reveal_or_attempt_delivery(workspace, monkeypatch):
@@ -362,7 +396,6 @@ def test_loaded_telegram_connector_uses_only_the_approved_fixed_message(workspac
     api = pytest.importorskip("connectors.telegram_connector")
     if not hasattr(api.TelegramConnector, "send_private_notice"):
         pytest.skip("Optional private status delivery is not installed")
-    provider = notice._provider
     seen = []
 
     def reply(request, timeout):
@@ -377,8 +410,7 @@ def test_loaded_telegram_connector_uses_only_the_approved_fixed_message(workspac
 
     transport = SimpleNamespace(Request=urllib.request.Request, urlopen=reply)
     monkeypatch.setattr(api, "urllib", SimpleNamespace(request=transport, error=urllib.error))
-    with _ready(workspace, monkeypatch) as (client, log, control):
-        monkeypatch.setattr(notice, "_provider", provider)
+    with _ready(workspace, monkeypatch, installed=True) as (client, log, control):
         assert _caps(client) == ["GET", "POST"]
         _allow(client, log, "result", "de")
         assert not seen
