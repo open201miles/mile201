@@ -8,6 +8,7 @@ import re
 import stat
 import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from subprocess import DEVNULL, PIPE, run
 
@@ -91,6 +92,16 @@ class PingPongReader:
 
     @classmethod
     def load(cls, device: str, agent: int) -> PingPongReader | None:
+        result = cls._configured(device, agent)
+        if result is not None:
+            try:
+                result._program()
+            except (OSError, ValueError):
+                return None
+        return result
+
+    @classmethod
+    def _configured(cls, device: str, agent: int) -> PingPongReader | None:
         try:
             config = _path(os.environ.get("MILE201_PINGPONG_READER_CONFIG", ""))
             raw = _read(config, 8192)
@@ -104,10 +115,8 @@ class PingPongReader:
                 return None
             info = _plain(config)
             fingerprint = (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, hashlib.sha256(raw).digest())
-            result = cls(config, fingerprint, device, agent, data["profile_version"],
-                         data["blueprint_version"], data["slot"], _path(data["sync_root"]), _path(data["reader"]))
-            result._program()
-            return result
+            return cls(config, fingerprint, device, agent, data["profile_version"],
+                       data["blueprint_version"], data["slot"], _path(data["sync_root"]), _path(data["reader"]))
         except (OSError, ValueError, RecursionError, OverflowError):
             return None
 
@@ -129,21 +138,22 @@ class PingPongReader:
         return dict(profile_version=self.profile_version, blueprint_version=self.blueprint_version,
                     source_ref=SOURCE, revision=REVISION, provider="codex", mode="ListenSync", label="PingPong")
 
-    def preflight(self) -> None:
+    def prepare(self):
+        """Check the current installation, then bind immutable input before final authorization."""
         if self.load(self.device, self.blueprint_id) != self:
             raise Revoked
         try:
+            program = self._program()
             _check_tree(self.sync_root)
         except (OSError, ValueError) as exc:
             raise Revoked from exc
+        return partial(self._status, program)
 
-    def __call__(self, _instruction: str) -> str:
-        try:
-            program = self._program()
-        except (OSError, ValueError) as exc:
-            raise Revoked from exc
-        if self.load(self.device, self.blueprint_id) != self:
+    def verify_config(self):
+        if self._configured(self.device, self.blueprint_id) != self:
             raise Revoked
+
+    def _status(self, program: bytes, _instruction: str) -> str:
         result = run([sys.executable, "-I", "-B", "-", "check", "--slot", self.slot,
                       "--sync-root", str(self.sync_root), "--json"],
                      input=program, stdout=PIPE, stderr=DEVNULL, timeout=5, env={})

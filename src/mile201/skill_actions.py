@@ -32,7 +32,7 @@ class _Offer:
     mode: str
     provider: str
     label: str
-    reader: Callable[[str], str]
+    reader: Callable[[str], str] | PingPongReader
     deadline: float
 
     def summary(self) -> dict:
@@ -105,12 +105,12 @@ class SkillActions:
 
     def approve(self, *, device: str, blueprint_id: int, profile_version: int, blueprint_version: int,
                 source_ref: str, revision: str, mode: str, provider: str, label: str,
-                reader: Callable[[str], str]) -> str:
+                reader: Callable[[str], str] | PingPongReader) -> str:
         """Offer one fixed operation for five minutes. Its implementation and timeout belong to the host."""
         if (not all(isinstance(s, str) and s.strip() and s.isprintable() and len(s) <= 255
                     for s in (device, source_ref, revision, mode, provider, label))
                 or not all(type(v) is int and v > 0 for v in (blueprint_id, profile_version, blueprint_version))
-                or not callable(reader)):
+                or not (callable(reader) or isinstance(reader, PingPongReader))):
             raise ValueError("invalid native read offer")
         offer = _Offer(device, blueprint_id, profile_version, blueprint_version, source_ref, revision,
                        mode, provider, label, reader, _now() + 300)
@@ -222,9 +222,11 @@ class SkillActions:
             started = key_id is not None and _read_event(events, fields, "started")
             if not started:
                 raise HTTPException(503, "agent_assignment_unavailable")
-            if isinstance(offer.reader, PingPongReader):
-                offer.reader.preflight()
+            reader = offer.reader
+            prepared = reader.prepare() if isinstance(reader, PingPongReader) else reader
             instruction = self._instruction(offer)
+            if isinstance(reader, PingPongReader):
+                reader.verify_config()
             # Reading an installed source may take longer than a profile change or device logout.
             # Re-open the short transaction after all filesystem and provider work has finished.
             self._bound_snapshot(offer)
@@ -240,7 +242,7 @@ class SkillActions:
         if not blocked:
             status, outcome = "error", "error"
             try:
-                value = offer.reader(instruction)
+                value = prepared(instruction)
                 if isinstance(value, str) and value in _OUTCOMES:
                     status, outcome = "completed", value
             except Revoked:

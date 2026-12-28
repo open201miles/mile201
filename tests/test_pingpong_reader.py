@@ -204,3 +204,36 @@ def test_profile_change_while_inspecting_sync_entries_blocks_launch(ping, monkey
 
     monkeypatch.setattr(a.reader, "_check_tree", inspect)
     assert send(a, key).status_code == 409 and not a.runs
+
+@pytest.mark.parametrize("change", ["profile", "role", "expiry", "inputs", "operator"])
+def test_changes_while_preparing_program_prevent_read(ping, change, monkeypatch):
+    from mile201 import skill_actions
+
+    a = ping
+    key = a.post().json()["approval_id"]
+    original = a.reader.PingPongReader._program
+    reads = []
+
+    def prepare(reader):
+        program = original(reader)
+        reads.append(True)
+        if len(reads) == 2:
+            if change == "profile":
+                assert _setup(a.c, a.owner, a.key).status_code == 200
+            elif change == "role":
+                a.proof["roles"][0]["modes"] = ["WriteSync"]
+                _write(a.tmp_path, a.tx)
+            elif change == "expiry":
+                monkeypatch.setattr(skill_actions, "_now", lambda: float("inf"))
+            elif change == "inputs":
+                (a.root / "agents/registry/test.state.json").write_bytes(b"x" * (4 * 1024 * 1024 + 1))
+            else:
+                a.config.write_text(json.dumps(dict(a.setup, slot="changed")))
+        return program
+
+    monkeypatch.setattr(a.reader.PingPongReader, "_program", prepare)
+    result = send(a, key)
+    assert len(reads) >= 2
+    assert result.status_code == (404 if change == "expiry" else 409)
+    assert not a.runs
+    assert send(a, key).status_code == 404
