@@ -1019,6 +1019,8 @@ def create_app(
             {"method": "PATCH", "path": "/api/tasks/{id}", "kind": "write", "available": True, "auth": auth_mode,
              "assignee_kinds": ["text", "agent"]},
             {"method": "GET", "path": "/api/modules", "kind": "read", "available": True, "auth": "none"},
+            {"method": "GET", "path": "/api/modules/skill-catalog", "kind": "read",
+             "available": device_auth and module_actions_configured, "auth": "device-bearer"},
             {"method": "GET", "path": "/api/modules/catalog", "kind": "read",
              "available": device_auth and module_actions_configured, "auth": "device-bearer"},
             *(

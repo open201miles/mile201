@@ -798,6 +798,19 @@ Start mile201 with `--workspace` or its workspace database at `state/mile201.db`
 The endpoints return HTTP 503 if the configuration is invalid, a required
 file is missing, or the workspace is unavailable.
 
+A paired device can call `GET /api/modules/skill-catalog` without any
+parameters. The host checks the installed receipt against the operator’s
+source pin and the exact local public registry bytes on each request.
+The receipt must list components with consistent names and bindings.
+The host rechecks all three inputs after preparing the response. A change
+during the read makes this request unavailable (HTTP 503). The
+`mile201.public-skills.v1` response contains a revision, count and entries
+with translated labels, descriptions, versions and publication states.
+`authority` is always `none`. An entry does not install a skill, supply a
+prompt, select a role or grant a tool. Use `GET /api/agenten/library` for
+verified role templates. A verified empty catalog returns zero entries.
+Missing or inconsistent inputs return HTTP 503. No network lookup runs.
+
 `GET /api/modules/catalog` requires a paired device bearer and works without
 an `Origin` header. It calls the configured installer's `ocean module list --json`
 once and returns `{ok, modules, blocked?}` with `Cache-Control: no-store`.
