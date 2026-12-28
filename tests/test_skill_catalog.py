@@ -241,3 +241,26 @@ def test_explicit_alias_and_legacy_components_are_accepted(catalog):
     ]
     receipt.write_text(json.dumps(document), encoding="utf-8")
     assert client.get(URL, headers=headers).json()["count"] == 0
+
+@pytest.mark.parametrize("placement", [True, False])
+@pytest.mark.parametrize("name", ["-alias", "a" * 256, "a" * 255, "normal"])
+def test_receipt_identity_does_not_authorize_an_installer_argument(catalog, placement, name):
+    from mile201.module_actions import ModuleRequest
+
+    client, headers, root = catalog
+    _bind(root, _registry(_entry()))
+    receipt = root / "ocean.install.json"
+    document = json.loads(receipt.read_bytes())
+    alias, provider = (name, "provider") if placement else ("alias", name)
+    binding = {"placement_id": alias, "catalog_id": provider}
+    document["plan"]["transaction"]["components"] = [
+        {"kind": "module", "ref": "module:" + alias, "detail": {"binding": binding}},
+    ]
+    receipt.write_text(json.dumps(document), encoding="utf-8")
+    if name.startswith("-") or len(name) > 255:
+        with pytest.raises(ValueError):
+            ModuleRequest(catalog_id=name)
+    else:
+        assert ModuleRequest(catalog_id=name).catalog_id == name
+    response = client.get(URL, headers=headers)
+    assert response.status_code == 200 and response.json()["authority"] == "none"
