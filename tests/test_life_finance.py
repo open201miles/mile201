@@ -119,3 +119,33 @@ def test_one_broken_source_does_not_invent_zeroes(tmp_path, snapshot, monkeypatc
         data = client.get(PATH, headers=auth).json()
         assert data[table] == {"state": "unavailable"}
         assert all(data[k]["state"] == "measured" for k in data if k != table)
+
+@pytest.mark.parametrize("value", ["\t", "\n", "\u00a0", "\t \r\n", "a\x00b", "a\u200bb", " m "])
+def test_unusable_identifiers_cannot_hide_duplicate_mail(value):
+    from mile201.life_finance import counts
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(SCHEMA)
+        db.execute("UPDATE financial_emails SET message_id=? WHERE id=2", (value,))
+        assert counts(db, frozenset({"mail"}))["mail"] == {"state": "unavailable"}
+
+
+@pytest.mark.parametrize("stamp,valid", [
+    ("2024-01-01unbekannt", False), ("2024-01-01T27:65:00", False),
+    ("2024-01-01 31:23:00", False), ("2024-01-012", False), ("2024-01-01T", False),
+    ("2024-01-01T15:22:00+05:90", False), ("2024-01-01T15:22:00+24:00", False),
+    ("2024-02-31T12:15:00Z", False), ("2024-01-01", True), ("2024-01-01T15:22", True),
+    ("2024-01-01 15:22:30.022", True), ("2024-01-01T12:22:03-05:30", True),
+    ("2024-01-01T12:22:03.550001Z", True),
+])
+def test_due_wishes_validate_the_entire_local_timestamp(stamp, valid):
+    from mile201.life_finance import counts
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(SCHEMA)
+        db.execute("UPDATE wish_items SET review_at=? WHERE id=3", (stamp,))
+        result = counts(db, frozenset({"wishlist"}))["wishlist"]
+        if valid:
+            assert result == {"state": "measured", "total": 3, "review_due": 2}
+        else:
+            assert result == {"state": "unavailable"}

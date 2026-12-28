@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
-from datetime import date
+from datetime import date, datetime
 
 PATH = "/api/life/finance"
 
@@ -56,12 +57,17 @@ def _subscriptions(db, columns):
             "unverified": active - yes - no, "unknown": unknown}
 
 
+def _usable_message_id(value):
+    return isinstance(value, str) and bool(value) and value.isprintable() and value.strip() == value
+
+
 def _mail(db, columns):
     db.execute("PRAGMA temp_store=MEMORY")
+    db.create_function("life_message_id_ok", 1, _usable_message_id)
     total, unique, ignored, valid = db.execute("""
         SELECT count(*), count(DISTINCT message_id), count(*) FILTER(WHERE status='ignoriert'),
             count(*) FILTER(WHERE status IN ('neu','verarbeitet','exportiert','ignoriert')
-                            AND typeof(message_id)='text' AND trim(message_id)<>'')
+                            AND life_message_id_ok(message_id))
         FROM financial_emails
     """).fetchone()
     if total != valid or total != unique:
@@ -79,19 +85,29 @@ def _household(db, columns):
     return {"income": income, "expenses": expenses}
 
 
+def _review_day(value) -> date:
+    # The source compares calendar dates in its own local time. If a timestamp is
+    # present, validate the entire value without shifting its day to this time zone.
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,6})?)?"
+        r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?)?", value,
+    ):
+        raise ValueError
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+
+
 def _wishlist(db, columns):
     total = due = 0
     today = date.today()
-    for status, review in db.execute("SELECT status, substr(review_at, 1, 10) FROM wish_items"):
+    for status, review in db.execute("SELECT status, review_at FROM wish_items"):
         if status == "discarded":
             continue
         if status not in {"cooling_off", "review_due", "approved", "saving", "funded"}:
             raise ValueError
+        review_day = _review_day(review)
         total += 1
         if status == "cooling_off":
-            if not isinstance(review, str) or date.fromisoformat(review).isoformat() != review:
-                raise ValueError
-            due += date.fromisoformat(review) <= today
+            due += review_day <= today
         elif status == "review_due":
             due += 1
     return {"total": total, "review_due": due}
