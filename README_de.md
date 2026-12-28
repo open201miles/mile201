@@ -352,6 +352,24 @@ Fehlende Werte sind `null`. Fehlen beide Quelltabellen, ist das Format ungeeigne
 weicht das Finanzabbild ab oder ist die Kopie in Benutzung, kann der Host mit HTTP 503
 antworten. Keine Datenbank wird angelegt, migriert oder im Browser benannt.
 
+**Kennzahlen im Life-Bereich.** Für dasselbe Finanzgerät und dieselbe Prüfsumme
+liefert `GET /api/life/finance` ohne Parameter die Anzahl der Konten mit erfasstem
+Saldo und die Kreditanzahl nach Aktivstatus. Gezählt wird über die gesamte Kopie.
+Währung, Budgetziel und Gesamtsaldo werden nicht abgeleitet. Die Abozahlen aus
+`abo_subscriptions` benötigen zusätzlich die Freigabe desselben Geräts über
+`MILE201_PERSONAL_DEVICE_ID`.
+
+Weitere Zähler sind standardmäßig aus. Prüfe zuerst, wem die Daten in derselben
+ruhenden Kopie gehören. Gib erst danach die gewünschten Bereiche einzeln in
+`MILE201_FINANCE_EXTRA_COUNTS` an. Trenne sie durch Kommas ohne Leerzeichen.
+`mail` zählt lokale Einträge aus `financial_emails` und die darin als ignoriert
+markierten Nachrichten. Es gibt keinen Zugriff auf ein Postfach. `household` zählt
+Einnahmen- und Ausgabenbuchungen aus `household_finances`. `wishlist` zählt
+behaltene Wünsche in `wish_items` sowie fällige Prüfungen zum lokalen Tagesdatum.
+Unbekannte oder doppelte Namen sperren die Zusatzbereiche. Entferne die Variable
+und starte den Host neu, um sie zu widerrufen. Jeder Bereich meldet getrennt
+`measured`, `missing`, `not_granted` oder `unavailable`. Nur gemessene Anzahlen können null sein.
+
 Spaltenvertrag aus den öffentlichen Tabellendefinitionen für
 `bank_accounts`, `credit_contracts`, `steuer_dokumente` und `steuer_posten`.
 BACH `506beef1aa39e3dc47d9f2d8c08ab42c10fe9d88`, `system/data/schema/schema.sql`.

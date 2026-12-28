@@ -14,6 +14,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
+from mile201 import life_finance
 from mile201.device_auth import request_device_id
 from mile201.personal_counts import read_snapshot
 from mile201.personal_views import page_parameters
@@ -26,7 +27,7 @@ _IMAGE_SLOT = BoundedSemaphore()
 
 
 def summary_reason(path: str) -> str | None:
-    if path == FINANCE and not callable(getattr(sqlite3.Connection, "serialize", None)):
+    if path in (FINANCE, life_finance.PATH) and not callable(getattr(sqlite3.Connection, "serialize", None)):
         return "finance_snapshot_check_unavailable"
     return None
 
@@ -37,6 +38,7 @@ def summary_grants() -> dict[str, tuple[str, str]]:
     digest = os.environ.get("MILE201_FINANCE_SNAPSHOT_SHA256", "")
     if finance and re.fullmatch("[0-9a-f]{64}", digest):
         grants[FINANCE] = (finance, digest)
+        grants[life_finance.PATH] = (finance, digest)
     tax = os.environ.get("MILE201_TAX_DEVICE_ID")
     profile = os.environ.get("MILE201_TAX_PROFILE", "")
     if tax and profile and profile == profile.strip() and profile.isprintable():
@@ -65,14 +67,18 @@ def _amount(value: Any) -> float | None:
     return value
 
 
-def _finance(db: sqlite3.Connection, digest: str, limit: int, offset: int) -> dict | None:
+def _approved(db: sqlite3.Connection, digest: str) -> bool:
     # Hash the same read transaction as the SELECTs. Never reopen the path for hashing.
     size = db.execute("PRAGMA page_size").fetchone()[0] * db.execute("PRAGMA page_count").fetchone()[0]
     if size > _MAX_BYTES:
-        return None
+        return False
     with _IMAGE_SLOT:
-        if hashlib.sha256(db.serialize()).hexdigest() != digest:
-            return None
+        return hashlib.sha256(db.serialize()).hexdigest() == digest
+
+
+def _finance(db: sqlite3.Connection, digest: str, limit: int, offset: int) -> dict | None:
+    if not _approved(db, digest):
+        return None
     accounts = _present(db, "bank_accounts", {"id", "balance", "balance_date"})
     credits = _present(db, "credit_contracts", {"id", "active", "monthly_payment"})
     queries = []
@@ -149,6 +155,23 @@ def build_summary_router(state: Path, grants: dict[str, tuple[str, str]]) -> API
         @router.get(FINANCE)
         def finance(request: Request) -> dict:
             return read(request, FINANCE)
+
+    if life_finance.PATH in grants:
+        device, digest = grants[life_finance.PATH]
+        sections = life_finance.approved_sections(device)
+
+        @router.get(life_finance.PATH)
+        def totals(request: Request) -> dict:
+            if request_device_id(request) != device:
+                raise HTTPException(404, "not_available")
+            if reason := summary_reason(life_finance.PATH):
+                raise HTTPException(503, reason)
+            if request.query_params:
+                raise HTTPException(400, "invalid_query")
+            result = read_snapshot(state, lambda db: life_finance.counts(db, sections) if _approved(db, digest) else None)
+            if result is None:
+                raise HTTPException(503, "not_available")
+            return result
 
     if TAX in grants:
         @router.get(TAX)
