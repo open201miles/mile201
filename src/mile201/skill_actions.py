@@ -15,6 +15,7 @@ from starlette.concurrency import run_in_threadpool
 
 from mile201.agent_memory import AgentID
 from mile201.blueprints import BlueprintStore, DeviceID, _body
+from mile201.pingpong_reader import PingPongReader, Revoked
 from mile201.role_composition import source_reason
 
 _OUTCOMES = frozenset({"available", "unavailable", "idle", "ready", "pending", "ok"})
@@ -31,7 +32,7 @@ class _Offer:
     mode: str
     provider: str
     label: str
-    reader: Callable[[str], str]
+    reader: Callable[[str], str] | PingPongReader
     deadline: float
 
     def summary(self) -> dict:
@@ -94,28 +95,64 @@ class SkillActions:
             if (role["id"] == offer.source_ref and role.get("skill_id")
                     and role["source_revision"] == offer.revision
                     and offer.mode in role["modes"] and offer.provider in role["providers"]):
+                if isinstance(offer.reader, PingPongReader):
+                    try:
+                        offer.reader.verify_role(role)
+                    except Revoked:
+                        raise HTTPException(409, "agent_action_not_permitted") from None
                 return role["prompt_text"]
         raise HTTPException(409, "agent_action_not_permitted")
 
     def approve(self, *, device: str, blueprint_id: int, profile_version: int, blueprint_version: int,
                 source_ref: str, revision: str, mode: str, provider: str, label: str,
-                reader: Callable[[str], str]) -> str:
+                reader: Callable[[str], str] | PingPongReader) -> str:
         """Offer one fixed operation for five minutes. Its implementation and timeout belong to the host."""
         if (not all(isinstance(s, str) and s.strip() and s.isprintable() and len(s) <= 255
                     for s in (device, source_ref, revision, mode, provider, label))
                 or not all(type(v) is int and v > 0 for v in (blueprint_id, profile_version, blueprint_version))
-                or not callable(reader)):
+                or not (callable(reader) or isinstance(reader, PingPongReader))):
             raise ValueError("invalid native read offer")
         offer = _Offer(device, blueprint_id, profile_version, blueprint_version, source_ref, revision,
                        mode, provider, label, reader, _now() + 300)
         self._instruction(offer)
         with self._lock:
             self._expire()
+            if isinstance(reader, PingPongReader):
+                for key, pending in list(self._pending.items()):
+                    if pending.owned_by(device, blueprint_id) and isinstance(pending.reader, PingPongReader):
+                        if pending.reader == reader:
+                            return key
+                        del self._pending[key]
             if len(self._pending) >= 128:
                 raise HTTPException(503, "agent_action_limit")
             key = secrets.token_hex(16)
             self._pending[key] = offer
             return key
+
+    @staticmethod
+    def _reader(device: str, agent: int) -> PingPongReader | None:
+        reader = PingPongReader.load(device, agent)
+        if reader is None:
+            return None
+        try:
+            from agents_heart import begin_assignment, finish_assignment
+        except ImportError:
+            return None
+        return reader if callable(begin_assignment) and callable(finish_assignment) else None
+
+    def offer(self, device: str, agent: int, payload: dict) -> dict:
+        if (set(payload) != {"source_ref", "revision", "profile_version", "blueprint_version"}
+                or any(type(payload[k]) is not int or payload[k] <= 0 for k in ("profile_version", "blueprint_version"))
+                or any(not isinstance(payload[k], str) for k in ("source_ref", "revision"))):
+            raise HTTPException(422, "invalid_agent_action")
+        reader = self._reader(device, agent)
+        if not reader:
+            raise HTTPException(404, "agent_action_not_available")
+        summary = reader.summary()
+        if any(summary[k] != v for k, v in payload.items()):
+            raise HTTPException(409, "agent_action_not_permitted")
+        key = self.approve(device=device, blueprint_id=agent, **summary, reader=reader)
+        return {"approval_id": key, **summary}
 
     def revoke(self, key: str) -> None:
         with self._lock:
@@ -124,13 +161,23 @@ class SkillActions:
     def listing(self, device: str, agent: int) -> dict:
         with self.store.transaction() as conn:
             profile = self.store.active_profile(conn, agent, device=device)
+        reader = self._reader(device, agent)
+        if reader is not None:
+            try:
+                self._instruction(_Offer(device, agent, **reader.summary(), reader=reader, deadline=_now() + 300))
+            except HTTPException:
+                reader = None
         with self._lock:
             self._expire()
             pending = [{"approval_id": key, **v.summary()} for key, v in self._pending.items()
                        if v.owned_by(device, agent) and v.profile_version == profile["profile_version"]
-                       and v.blueprint_version == profile["blueprint_version"]]
+                       and v.blueprint_version == profile["blueprint_version"]
+                       and (not isinstance(v.reader, PingPongReader) or v.reader == reader)]
             recent = [item.copy() for d, a, item in self._recent if (device, agent) == (d, a)]
-        return {"pending": pending, "recent": recent}
+        result = {"pending": pending, "recent": recent}
+        if reader:
+            result["available_read"] = reader.summary()
+        return result
 
     def confirm(self, device: str, agent: int, payload: dict) -> dict:
         key = payload.get("approval_id")
@@ -175,12 +222,18 @@ class SkillActions:
             started = key_id is not None and _read_event(events, fields, "started")
             if not started:
                 raise HTTPException(503, "agent_assignment_unavailable")
+            reader = offer.reader
+            prepared = reader.prepare() if isinstance(reader, PingPongReader) else reader
             instruction = self._instruction(offer)
+            if isinstance(reader, PingPongReader):
+                reader.verify_config()
             # Reading an installed source may take longer than a profile change or device logout.
             # Re-open the short transaction after all filesystem and provider work has finished.
             self._bound_snapshot(offer)
             if offer.deadline <= _now():
                 raise HTTPException(404, "agent_action_not_available")
+        except Revoked:
+            blocked = HTTPException(409, "agent_action_not_permitted")
         except HTTPException as exc:
             blocked = exc
         except Exception:
@@ -189,9 +242,12 @@ class SkillActions:
         if not blocked:
             status, outcome = "error", "error"
             try:
-                value = offer.reader(instruction)
+                value = prepared(instruction)
                 if isinstance(value, str) and value in _OUTCOMES:
                     status, outcome = "completed", value
+            except Revoked:
+                blocked = HTTPException(409, "agent_action_not_permitted")
+                status, outcome = "interrupted", "not_run"
             except Exception:
                 pass  # Never expose private adapter text or paths.
         try:
@@ -219,6 +275,12 @@ def build_skill_action_router(actions: SkillActions) -> APIRouter:
     @router.get("/api/agents/{agent_id}/skill-actions")
     def listing(agent_id: AgentID, device: DeviceID) -> dict:
         return actions.listing(device, int(agent_id.removeprefix("system-blueprint-")))
+
+    @router.post("/api/agents/{agent_id}/skill-actions/offer")
+    async def offer(agent_id: AgentID, device: DeviceID, request: Request) -> dict:
+        return await run_in_threadpool(
+            actions.offer, device, int(agent_id.removeprefix("system-blueprint-")), await _body(request),
+        )
 
     @router.post("/api/agents/{agent_id}/skill-actions")
     async def confirm(agent_id: AgentID, device: DeviceID, request: Request) -> dict:

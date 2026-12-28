@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Compare selected roles against optional pinned module hints and a local ControlCenter inventory in route previews.
+- Prepare a PingPong status check on one operator-approved profile and confirm the read separately. The check is disabled by default.
+
 - Paired devices can check one local service capability at a time without contacting a provider or starting a schedule.
 
 - Paired devices can export their routine library as a Routinika v1 bundle when the installed calendar library supports stable exchange identifiers.

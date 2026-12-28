@@ -81,7 +81,7 @@ Organization = "https://github.com/open201miles"
 where = ["src"]
 
 [tool.setuptools.package-data]
-mile201 = ["py.typed"]
+mile201 = ["py.typed", "controlcenter.mjs"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
