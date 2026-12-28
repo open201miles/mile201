@@ -791,6 +791,53 @@ oder geänderter Konfiguration verspätete Ergebnisse. Zum Abschalten entfernst 
 die Gerätezuordnung aus der Hostkonfiguration und startest den Host neu. Widerrufe
 ein nicht mehr benötigtes App-Passwort beim Anbieter.
 
+### Eine private Telegram-Meldung zum nächsten Termin anfordern
+
+Die Funktion ist standardmäßig aus. Sie nutzt den vorhandenen Zeitplan.
+Sie legt keinen Zeitplan an, startet keinen Bot zum Empfang und liest keinen
+Chat. Der Host benötigt das Connector-Paket mit `send_private_notice`, den
+oben beschriebenen Passwortspeicher des Betriebssystems und drei Einstellungen.
+
+- `MILE201_TELEGRAM_DEVICE_ID` enthält die 32 Hexadezimalzeichen in Kleinschreibung des
+  gekoppelten Geräts, dem der Agent gehört.
+- `MILE201_TELEGRAM_BOT_ID` und `MILE201_TELEGRAM_CHAT_ID` enthalten die
+  Kennungen des Bots und des gewünschten privaten Chats. Verwende positive
+  Dezimalzahlen ohne führende Nullen. Benutzername, Gruppe und Kanal sind
+  keine zulässigen Ziele.
+- Mit diesen Einstellungen zeigt `python -m mile201.routine_notice` den
+  Dienstnamen für den Passwortspeicher. Verwende die Bot-Kennung als
+  Kontonamen und hinterlege dort den Bot-Token. Trage den Token niemals in
+  eine Einstellung, Aufgabe oder die Oberfläche ein.
+
+Öffne die Zeitpläne auf dem freigegebenen Gerät. Wähle einen aktiven Zeitplan
+für einen deiner Agenten und eine Meldungsart. Prüfe Zeitpunkt, Bot, privaten
+Chat und die möglichen Texte. Bestätige erst, wenn alle Angaben stimmen.
+Eine Erinnerung bedeutet, dass die geplante Aufgabe angelegt wurde. Die
+Ergebnismeldung informiert über Abschluss oder endgültigen Fehler. Bei der
+Auswahl „Nur Fehler“ entfällt die Nachricht nach einem erfolgreichen Lauf.
+Ein manueller Stopp zählt nicht als Fehler. Agentenantworten, Aufgabeninhalte,
+Namen und Fehlertexte bleiben lokal. Telegram erfährt das Ereignis und seinen
+Zeitpunkt.
+
+Auf dem freigegebenen Gerät liest `GET /api/routines/notice` den aktuellen
+Status. Für `POST /api/routines/notice` sendest du JSON mit einer Aktion.
+
+1. `preview` nimmt `trigger_id`, `revision`, `agent_id`, `event` (`due`,
+   `result`, `error`) und `language` (`de`, `en`). Die Vorschau liest kein Passwort.
+2. Innerhalb von 120 Sekunden nimmt `allow` dieselben Felder, das erhaltene
+   `offer` und `confirm` mit dem Wert true. Auf dem Host kann genau eine
+   Freigabe aktiv sein.
+3. `revoke` nimmt die `id` der Freigabe. Du kannst während der Wartezeit und
+   Vorbereitung widerrufen. Mit Beginn des Versands ist kein Rückruf mehr möglich.
+
+Die Freigabe gilt für einen künftigen Termin innerhalb von sieben Tagen. Sie ist
+an den Stand des Zeitplans, des Agentenprofils und der Vorlage gebunden. Sie
+verfällt nach sieben Tagen oder beim Neustart des Hosts. Änderungen an Gerät,
+Ziel oder Zeitplan können sie früher beenden. Der Beleg bleibt im Arbeitsspeicher.
+Eine Bestätigung durch die API sagt nichts darüber aus, ob jemand die Nachricht
+gelesen hat. Auch bei unklarer Rückmeldung kann sie schon angekommen sein.
+Der Host wiederholt den Versand deshalb nie automatisch.
+
 ## HTTP- und Control-APIs
 
 Beim Start mit `mile201 serve` stellt der Runtime-Host echte datenbankgestützte Lese- und Schreib-Endpunkte bereit:

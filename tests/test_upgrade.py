@@ -60,7 +60,8 @@ def test_published_schema_3_workspace_keeps_task_device_chat_and_settings(tmp_pa
     path = tmp_path / "mile201.db"
     token = "m201d_" + "x" * 43
     with closing(sqlite3.connect(path)) as conn, conn:
-        conn.executescript(SCHEMA_3)
+        # Build the historical fixture in one transaction before opening it with the real host.
+        conn.executescript("BEGIN;\n" + SCHEMA_3)
         conn.execute("INSERT INTO tasks (title, version, created_at, updated_at) VALUES ('Bestand', 4, ?, ?)", (STAMP, STAMP))
         conn.execute("INSERT INTO device_credentials VALUES (?, 'Altgerät', ?, ?, NULL)",
                      (DEVICE, hashlib.sha256(token.encode()).hexdigest(), STAMP))
@@ -134,7 +135,8 @@ def _legacy_agent(path, version):
     snapshot = json.dumps({"id": 7, "version": 1, "name": "old-role", "title": "Alt", "description": "",
                            "persona_role": "task_worker", "persona_prompt": "Role", "kind": "role"})
     with closing(sqlite3.connect(path)) as conn, conn:
-        conn.executescript({5: SCHEMA_5, 6: SCHEMA_6, 7: SCHEMA_7, 8: SCHEMA_8}[version])
+        schema = {5: SCHEMA_5, 6: SCHEMA_6, 7: SCHEMA_7, 8: SCHEMA_8}[version]
+        conn.executescript("BEGIN;\n" + schema)
         conn.execute("INSERT INTO device_credentials VALUES (?, 'Altgerät', ?, ?, NULL)",
                      (DEVICE, hashlib.sha256(token.encode()).hexdigest(), STAMP))
         conn.execute("INSERT INTO device_blueprints VALUES (7, ?, 'old-role', 1, 0)", (DEVICE,))
@@ -154,6 +156,7 @@ def _schema_nine(path, *, pending=False):
     _legacy_agent(path, 8)
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.executescript("""
+            BEGIN;
             ALTER TABLE device_agent_profiles ADD COLUMN memory_mode TEXT NOT NULL DEFAULT 'none'
                 CHECK (memory_mode IN ('none','private','shared','both'));
             ALTER TABLE device_agent_profiles ADD COLUMN allow_task_context INTEGER CHECK (allow_task_context IN (0,1));

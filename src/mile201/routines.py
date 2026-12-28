@@ -102,6 +102,7 @@ class Routines:
         # A change must not come between the claim of an appointment and its start: the claim would then hold up
         # the schedule for 15 minutes.
         self.changing = threading.Lock()
+        self.notices = None
         self._thread: threading.Thread | None = None
         if scheduler.module_reason is None:
             registry = scheduler.module.ExecutorRegistry(include_standard=False)
@@ -161,6 +162,8 @@ class Routines:
 
     def close(self) -> None:
         self._closed.set()
+        if self.notices:
+            self.notices.close()
         if self._thread:
             self._thread.join(timeout=10)
 
@@ -183,6 +186,8 @@ class Routines:
                     if not worker_failed:
                         log.exception("Assigned tasks could not be processed")
                     worker_failed = True
+                if self.notices:
+                    self.notices.advance()
             self._closed.wait(POLL_SECONDS)
 
     @staticmethod
@@ -299,6 +304,9 @@ class Routines:
                             VALUES (?, ?, ?, ?, ?, ?, ?)""",
                          (context.occurrence_id, trigger, blueprint_id, task_id, _utc_now(),
                           payload.get("include_tasks") is True, version))
+        if self.notices:
+            self.notices.appointed(trigger, payload["_agent_trigger"]["revision"], _moment(context.scheduled_for),
+                                   context.occurrence_id, task_id, blueprint_id, version)
         return {"task_id": task_id}
 
     @staticmethod
