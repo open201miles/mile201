@@ -827,6 +827,17 @@ Starte mile201 mit `--workspace` oder seiner Workspace-Datenbank unter
 `state/mile201.db`. Bei ungültiger Konfiguration, fehlenden Dateien oder
 fehlendem Workspace antworten die Endpunkte mit HTTP 503.
 
+Ein gekoppeltes Gerät kann `GET /api/modules/skill-catalog` ohne Parameter
+abrufen. Bei jedem Aufruf vergleicht der Host den Installationsbeleg mit
+der festgelegten öffentlichen Quelle und prüft die lokale Katalogdatei.
+Die Antwort `mile201.public-skills.v1` nennt den Stand, die Anzahl und
+die Einträge mit übersetzten Titeln, Beschreibungen, Versionen und ihrem
+Veröffentlichungsstatus. `authority` bleibt `none`. Der Abruf installiert
+keine Skills und vergibt keine Rollen oder Werkzeugrechte. Die geprüften
+Rollenvorlagen liefert `GET /api/agenten/library`. Ein geprüfter, leerer
+Katalog enthält null Einträge. Fehlen Belege oder widersprechen sie sich,
+folgt HTTP 503. Der Abruf braucht keine externe Verbindung.
+
 `GET /api/modules/catalog` erfordert ein gekoppeltes Gerätetoken und
 funktioniert ohne `Origin`-Header. Der Endpunkt ruft einmal
 `ocean module list --json` des konfigurierten Installers auf und liefert

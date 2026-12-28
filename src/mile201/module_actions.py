@@ -15,10 +15,11 @@ from tempfile import TemporaryFile
 from threading import Lock
 from typing import Annotated, Any, Callable, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 
 from mile201.device_auth import request_device_id
+from mile201.skill_catalog import public_skill_catalog
 
 CONFIG_ENV = "MILE201_MODULE_INSTALLER_CONFIG"
 PREVIEW_TTL = 300
@@ -297,6 +298,22 @@ def build_module_actions_router(
         report = _run_installer(command, action, body.catalog_id, expected_commit=entry.commit)
         refresh()
         return report
+
+    @router.get("/skill-catalog")
+    def skill_catalog(request: Request, response: Response) -> dict[str, Any]:
+        authorize_device(request)
+        if request.query_params:
+            raise HTTPException(400, "unexpected_query")
+        if command is None or workspace is None:
+            raise HTTPException(503, "public_skill_catalog_unavailable")
+        try:
+            source = Path(command[command.index("--source-pins") + 1])
+            registry = Path(command[command.index("--skills-registry") + 1])
+            result = public_skill_catalog(workspace, source, registry)
+        except (OSError, KeyError, ValueError, TypeError, RecursionError, OverflowError):
+            raise HTTPException(503, "public_skill_catalog_unavailable") from None
+        response.headers["Cache-Control"] = "no-store"
+        return result
 
     @router.get("/catalog")
     def catalog(request: Request) -> dict[str, Any]:
