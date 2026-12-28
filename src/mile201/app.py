@@ -74,6 +74,7 @@ from mile201.personal_summaries import build_summary_router, summary_grants, sum
 from mile201.personal_views import ROUTES as PERSONAL_ROUTES
 from mile201.personal_views import build_personal_router
 from mile201.roles import RoleLibrary, build_role_router, installed_module_sources
+from mile201.routine_notice import RoutineNotices, build_notice_router
 from mile201.routines import Routines
 from mile201.scheduler import SchedulerConfiguration, build_scheduler_router
 from mile201.skill_actions import SkillActions, build_skill_action_router
@@ -754,11 +755,13 @@ def create_app(
             nonlocal routines, runs
             runner = AgentRuns(store, blueprints, chat, memory)
             app.state.routines = routines = Routines(scheduler, runner)
+            routines.notices = RoutineNotices(routines, store.list_modules, registry)
             blueprints.runner = runs = runner
 
         prepare_workers()
         maintenance = Maintenance(memory, scheduler, routines, database=store.path)
         app.include_router(build_agent_run_router(lambda: runs))
+        app.include_router(build_notice_router())
         app.include_router(build_agent_memory_router(blueprints, memory))
         app.include_router(build_maintenance_router(maintenance))
 
@@ -1075,6 +1078,7 @@ def create_app(
         ]
         if device_auth:
             endpoints.extend(accounts.capabilities(request_device_id(request)))
+            endpoints.extend(routines.notices.capabilities(request_device_id(request)))
             endpoints.append({"method": "GET", "path": CONNECTION_CHECK, "kind": "read",
                               "available": True, "auth": auth_mode})
             scheduler_reason = scheduler.status()["reason_code"]

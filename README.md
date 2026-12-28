@@ -759,6 +759,47 @@ checks and discards results after revocation or a configuration change. To turn
 the feature off, unset the corresponding device setting and restart the host.
 Revoke the separate app password at the provider when it is no longer needed.
 
+### Request one private Telegram notice for the next appointment
+
+This optional feature is off by default. It uses the existing schedule runner.
+It never creates a schedule, starts a bot listener or reads a personal chat.
+An operator needs the connectors package with `send_private_notice`, the native
+keyring backend described above and three host settings.
+
+- Set `MILE201_TELEGRAM_DEVICE_ID` to the 32 lowercase hexadecimal characters
+  of the paired device that owns the agent.
+- Set `MILE201_TELEGRAM_BOT_ID` and `MILE201_TELEGRAM_CHAT_ID` to the bot ID
+  and the intended private owner's chat ID. Use positive decimal IDs without
+  leading zeroes. A username, group or channel is not a valid destination.
+- With these settings, run `python -m mile201.routine_notice` to see the service
+  name in the native credential store. Use the bot ID as the account and store
+  the bot token there. Never put the token in a setting, a task or the GUI.
+
+On the authorized device, open the schedule page. Choose an enabled schedule
+that belongs to one of your agents, then choose a notice and review the exact
+time, bot, private chat and possible messages. Confirm only if these are correct.
+A due notice means the scheduled task was created. A result notice reports
+completion or final failure. Error-only notices skip successful runs.
+Manual cancellation is not a failure. No agent reply, task content, name or
+error text is sent. Telegram still learns about the event and its timing.
+
+When enabled, the device can query `GET /api/routines/notice`. For
+`POST /api/routines/notice`, use JSON and the following actions.
+
+1. `preview` takes `trigger_id`, `revision`, `agent_id`, `event` (`due`,
+   `result`, `error`) and `language` (`de`, `en`). It does not read the keyring.
+2. Within 120 seconds, `allow` takes the same fields, the returned `offer`
+   and `confirm` set to true. Only one grant can be active on this host.
+3. `revoke` takes its `id`. You can cancel when waiting or preparing.
+   Once dispatch begins the message cannot be recalled here.
+
+The grant binds one future appointment within seven days, including the
+schedule revision and the agent's profile and blueprint versions. It expires
+after seven days or on host restart. Changes to the target, device or schedule
+can invalidate it earlier. The receipt is held in memory. An API confirmation
+does not show that a person read the message. An uncertain result may mean the
+message already arrived. The host never automatically repeats a delivery.
+
 ## HTTP & Control APIs
 
 When running `mile201 serve`, the runtime exposes real, database-backed read and write endpoints:
