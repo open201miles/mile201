@@ -352,6 +352,22 @@ Responses include `items`, `total`, `limit`, `offset`, `next_offset` and two sou
 Two missing sources, an unsupported schema, a different financial snapshot or a busy
 database can yield HTTP 503. Neither route creates, migrates or discloses a database path.
 
+**Life counts.** The same finance device and image digest allow `GET /api/life/finance`
+without parameters. It counts accounts with recorded balances and credit agreements
+by activity across the entire copy. Currency, a budget target and the sum of balances
+are never inferred. Subscription counts from `abo_subscriptions` require the same
+device to be explicitly selected for `MILE201_PERSONAL_DEVICE_ID`.
+
+Additional counters are off by default. Only after inspecting the same offline
+snapshot and confirming ownership, list individual names in
+`MILE201_FINANCE_EXTRA_COUNTS`, separated by commas without spaces.
+`mail` counts local `financial_emails` records and ignored messages. It never
+contacts a mailbox. `household` counts income and expense entries in
+`household_finances`. `wishlist` counts retained `wish_items` and reviews
+due as of the host's local date. Unknown or repeated names disable these extras.
+Remove the setting and restart to revoke them. Each section reports
+`measured`, `missing`, `not_granted` or `unavailable`. Only measured counts can be zero.
+
 The columns follow the public definitions of
 `bank_accounts`, `credit_contracts`, `steuer_dokumente` and `steuer_posten`.
 BACH `506beef1aa39e3dc47d9f2d8c08ab42c10fe9d88`, `system/data/schema/schema.sql`.
