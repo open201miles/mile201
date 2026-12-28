@@ -364,6 +364,42 @@ der Abfrage sperren die Ausgabe. Fehlt diese SQLite-Funktion, meldet der Host
 dem freigegebenen Gerät `finance_snapshot_check_unavailable`. Die Ansicht der
 Steuerjahre bleibt unabhängig verwendbar.
 
+## Persönliche Aufgaben, Agenda und Gesundheitsübersicht
+
+`GET /api/tasks?assigned_to=user` filtert vor dem Blättern nach der Textzuordnung `user`.
+Der Host meldet den Filter über `assigned_to_filters: ["user"]`. Speichere die Zuständigkeit
+mit `assignee: "user"` und `assignee_kind: "text"`, damit ein gleichnamiger Agent
+keine Aufgabe übernimmt. Alle gekoppelten Geräte teilen sich die Aufgaben des Arbeitsbereichs.
+
+Agenda und Gesundheitsübersicht sind standardmäßig aus. Sie brauchen eine Geräteanmeldung
+und die passenden Lesefunktionen in `assistant-core`. Jede Ansicht ist genau einem Gerät
+zugeordnet. Die Einrichtung löst weder einen Import noch eine Suche oder Übertragung aus.
+
+1. Wähle eine ruhende Kopie, deren Inhalt für dieses Gerät bestimmt ist. Verwende einen
+   privaten lokalen Arbeitsbereich außerhalb der Synchronisation. Prüfe den Speicherort selbst,
+   da sich umbenannte Netzlaufwerke am Pfad allein nicht zuverlässig erkennen lassen.
+   Die Kopie muss unverändert bleiben. Andere Programme dürfen sie während der Nutzung
+   nicht ersetzen.
+2. Lege die Kopie unter dem angegebenen Namen ab. Setze die beiden Variablen in der Umgebung
+   des Hosts. Verwende die Geräte-ID der Kopplung, **niemals** das Zugriffstoken, sowie
+   den SHA-256-Wert der Datei. Starte den Host neu. Eine geänderte Kopie braucht eine neue Prüfsumme.
+3. Um den Zugriff zurückzunehmen, entferne beide Einstellungen und starte den Host neu.
+   Kontrolliere nach einer Änderung die Antwort von `/api/gui/capabilities` auf dem gekoppelten Gerät.
+
+| Lokale Datei | Benötigte Einstellungen | Ansicht |
+|---|---|---|
+| `state/agenda-snapshot.json` bis 2 MiB | `MILE201_AGENDA_DEVICE_ID` und `MILE201_AGENDA_SNAPSHOT_SHA256` | `GET /api/agenda` und `GET /api/agenda/export` |
+| `state/health-snapshot.db` bis 64 MiB | `MILE201_HEALTH_DEVICE_ID` und `MILE201_HEALTH_SNAPSHOT_SHA256` | `GET /api/life/overview` |
+
+Die Agenda liest ein ausgewähltes Dokument im Format `agent-agenda.v1` oder ein kompatibles
+JSON-Objekt mit der Liste `items`. Filtere mit `horizon=all|short|mid|long`. Für die Ausgabe
+gibt es `format=pdf|html|md|txt` und wahlweise `language=de|en`. HTML erhält alle Schriftzeichen,
+wenn die eingebaute PDF-Schrift sie nicht darstellen kann. Planverweise und Eigentümer bleiben
+ausgeblendet. Es werden keine persönlichen Aufgaben als Ersatz geladen.
+Die Gesundheitsübersicht nach U4A nennt nur Zählwerte, Energieangabe und letztes Datum.
+Fehlende Messwerte bleiben leer. Eine fehlende Datei meldet `empty_configured`. Der Host
+greift auf keine laufende Gesundheitsdatenbank zu.
+
 ## Rollen, Rollenchat und Agentenprofile
 
 Der Reiter **Rollen** (`/agenten/blueprints?tab=roles`) zeigt die Rollen, die installierte

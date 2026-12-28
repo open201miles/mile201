@@ -608,6 +608,7 @@ class Mile201DB:
         *,
         status: str | None = None,
         priority: str | None = None,
+        personal: bool = False,
         limit: int = 100,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
@@ -623,6 +624,8 @@ class Mile201DB:
         if priority is not None:
             clauses.append("priority = ?")
             params.append(priority)
+        if personal:
+            clauses.append("assignee_kind = 'text' AND assignee = 'user'")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM tasks {where} ORDER BY id DESC LIMIT ? OFFSET ?"
         params.extend([max(1, min(int(limit), 500)), max(0, int(offset))])

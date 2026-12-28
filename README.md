@@ -363,6 +363,41 @@ transaction. Journal, WAL and SHM sidecars or a replacement during the read
 block the response. Without this SQLite feature, the device receives
 `finance_snapshot_check_unavailable`. Tax years remain independently available.
 
+## Personal task filter, agenda and aggregate health view
+
+`GET /api/tasks?assigned_to=user` returns the text assignment `user` before pagination.
+The endpoint advertises `assigned_to_filters: ["user"]`. Save an assignment with
+`assignee: "user"` and `assignee_kind: "text"` to keep it separate from an agent
+with the same display name. Workspace tasks are shared by paired devices.
+
+The two read-only views below are disabled by default. They require a workspace with
+device sign-in and the corresponding `assistant-core` readers. Each view is granted
+to one specific paired device. No import, file search, background process or
+external transmission is started.
+
+1. Choose an offline snapshot intended for this device. Use a private local workspace
+   outside sync services. Verify its contents before granting access. A renamed mount
+   cannot always be identified by its path. Keep the approved copy unchanged and
+   prevent other processes from replacing it while it is in use.
+2. Place the copy under the exact name below. Set the corresponding device ID
+   from the enrolled device, **never** its token, and the SHA-256 of the file bytes
+   in the host environment. Restart the host. A changed copy requires a new digest.
+3. Revoke a view by removing both settings and restarting the host.
+   Check the paired device's `/api/gui/capabilities` response after a change.
+
+| Local file | Two required settings | View |
+|---|---|---|
+| `state/agenda-snapshot.json` up to 2 MiB | `MILE201_AGENDA_DEVICE_ID` and `MILE201_AGENDA_SNAPSHOT_SHA256` | `GET /api/agenda` and `GET /api/agenda/export` |
+| `state/health-snapshot.db` up to 64 MiB | `MILE201_HEALTH_DEVICE_ID` and `MILE201_HEALTH_SNAPSHOT_SHA256` | `GET /api/life/overview` |
+
+The agenda accepts a selected `agent-agenda.v1` document or a compatible items list in a JSON object.
+Filter with `horizon=all|short|mid|long`. Export with `format=pdf|html|md|txt` and optional
+`language=de|en`. HTML retains Unicode if a PDF font cannot represent a character.
+Linked plans, owner fields and personal task fallbacks are excluded.
+The U4A health view returns counts, the recorded energy level and the last date only.
+An unmeasured value is null. A missing file reports `empty_configured`.
+The host does not run queries against a live health database.
+
 ## Roles, role chat and agent profiles
 
 The **Rollen** tab (`/agenten/blueprints?tab=roles`) lists the roles that installed
