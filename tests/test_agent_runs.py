@@ -650,3 +650,62 @@ def test_removing_role_after_claim_prevents_inference(workspace, monkeypatch):
         run = _finished(client, owner, agent, _start(client, owner, agent))["execution"]
         assert run["state"] == "blocked" and run["error_code"] == "agent_role_source_removed"
         assert not calls and _task_now(client, task)["status"] == "blocked"
+
+
+@pytest.mark.parametrize("exit_mode", ["finish", "stop", "restart"])
+def test_a_reassigned_running_task_stays_unavailable_for_leases_until_settled(workspace, exit_mode):
+    with model_server() as (config, calls, release):
+        with local_client(_app(workspace, config)) as client:
+            owner = device_headers(client)
+            client.headers.update(owner)
+            agent = _agent(client, owner)
+            task = _task(client, owner, "HANG", "review-documentation")
+            url = f"{TASKS}/{task}"
+            started = _start(client, owner, agent)
+            _model_busy(calls, 1)
+            generation = started.json()["execution"]["generation"]
+            run_url = f"{BLUEPRINTS}/{agent}/runs/{generation}"
+            moved = client.patch(url, json={"assignee": "Operator", "assignee_kind": "text"}).json()["task"]
+            body = {"expected_fence": 0, "expected_version": moved["version"]}
+            assert client.post(url + "/lease", json=body).status_code == 409
+            seen = client.get(TASKS).json()["tasks"][0]
+            assert moved["lease"] == seen["lease"] == _task_now(client, task)["lease"]
+            assert moved["lease"]["state"] == "ineligible"
+            if exit_mode == "stop":
+                assert client.post(run_url + "/stop").json()["execution"]["terminal"] is True
+            if exit_mode == "finish":
+                release.set()
+                assert _finished(client, owner, agent, started)["execution"]["terminal"] is True
+
+        with local_client(_app(workspace, config)) as restarted:
+            restarted.headers.update(owner)
+            state = restarted.get(run_url).json()["execution"]
+            assert state["terminal"] is True
+            if exit_mode != "finish":
+                assert state["state"] == "interrupted"
+            current = _task_now(restarted, task)
+            assert current["lease"]["state"] == "free"
+            assert current["assignee"] == "Operator"
+            body["expected_version"] = current["version"]
+            claim = restarted.post(url + "/lease", json=body).json()
+            assert claim["fence"] == 1
+            release.set()
+            assert _task_now(restarted, task)["lease"]["state"] == "active"
+
+
+def test_an_explicit_handoff_to_an_agent_finishes_the_lease(workspace):
+    with model_server() as (config, _, _), local_client(_app(workspace, config)) as client:
+        owner = device_headers(client)
+        client.headers.update(owner)
+        agent = _agent(client, owner)
+        task = _task(client, owner, "Review", "")
+        url = f"{TASKS}/{task}"
+        hold = client.post(url + "/lease", json={"expected_fence": 0, "expected_version": 1}).json()
+        proof = {"lease_id": hold["lease_id"], "fence": hold["fence"]}
+        handoff = {"assignee": f"system-blueprint-{agent}", "assignee_kind": "agent", "expected_version": 1}
+        assert client.patch(url, json=handoff).status_code == 409
+        moved = client.patch(url, json={**handoff, "lease": proof}).json()["task"]
+        assert moved["lease"]["state"] == "ineligible"
+        assert client.post(url + "/lease/renew", json=proof).status_code == 409
+        assert _finished(client, owner, agent, _start(client, owner, agent))["execution"]["terminal"] is True
+        assert _task_now(client, task)["status"] == "review"

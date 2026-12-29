@@ -13,15 +13,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from mile201 import task_leases
 from mile201.task_identity import AgentDirectory, migrate_assignments
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 _MIGRATIONS = {
     1: "initial_core_schema", 2: "isolated_gui_chat_turns", 3: "local_device_auth",
     4: "device_role_blueprints", 5: "device_agent_profiles", 6: "device_agent_runs",
     7: "device_agent_appointments", 8: "agent_auto_work", 9: "device_agent_permissions",
     10: "appointment_role_versions", 11: "stable_task_assignments", 12: "device_agent_display_names",
-    13: "run_role_receipts",
+    13: "run_role_receipts", 14: "local_task_leases",
 }
 _PENDING_TASK_CONTEXT = "device_agent_permissions_pending_task_context"
 _PROFILE_COLUMNS = {"blueprint_id", "profile_version", "blueprint_version", "backend", "model", "configured_at"}
@@ -367,6 +368,8 @@ class Mile201DB:
                 f"{self.path} was last used by a newer mile201 (schema {found}, this version knows {SCHEMA_VERSION}). "
                 "Start the newer version or restore a backup from before the update. Nothing was changed."
             )
+        if not task_leases.check_schema(conn, version):
+            raise DatabaseSchemaError("Task lease schema is inconsistent. Check the installation before restarting.")
         pending = history.get(9) == _PENDING_TASK_CONTEXT
         if pending:
             history[9] = _MIGRATIONS[9]  # Normalize this local copy only.
@@ -417,7 +420,7 @@ class Mile201DB:
         )
         if version >= 9 or any(v >= 9 for v in history):
             expected = {v: name for v, name in _MIGRATIONS.items() if v <= version}
-            if (version not in (9, 10, 11, 12, 13) or history != expected or not complete
+            if (version not in (9, 10, 11, 12, 13, 14) or history != expected or not complete
                     or (version >= 10) != (role_column is not None)):
                 raise inconsistent
             if version >= 10 and conn.execute(
@@ -494,6 +497,7 @@ class Mile201DB:
             for statement in _SCHEMA_V1_SQL.strip().rstrip(";").split(";"):
                 conn.execute(statement)
             conn.execute(_SCHEMA_V2_SQL)
+            conn.execute(task_leases.TABLE.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1))
             for statement in (*_SCHEMA_V3_SQL, *_SCHEMA_V4_SQL, *_SCHEMA_V5_SQL, *_SCHEMA_V6_SQL, *_SCHEMA_V7_SQL):
                 conn.execute(statement)
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(device_agent_profiles)")}
@@ -569,7 +573,7 @@ class Mile201DB:
         expected = {
             "schema_migrations", "tasks", "sessions", "messages", "modules", "kv_state", "gui_chat_turns",
             "device_credentials", "device_pairings", "device_blueprints", "device_blueprint_revisions",
-            "device_agent_profiles", "device_agent_runs",
+            "device_agent_profiles", "device_agent_runs", "task_leases",
         }
         missing = sorted(expected - tables)
         return {
@@ -609,6 +613,7 @@ class Mile201DB:
         status: str | None = None,
         priority: str | None = None,
         personal: bool = False,
+        lease_device: str | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
@@ -630,13 +635,23 @@ class Mile201DB:
         sql = f"SELECT * FROM tasks {where} ORDER BY id DESC LIMIT ? OFFSET ?"
         params.extend([max(1, min(int(limit), 500)), max(0, int(offset))])
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN")
             rows = conn.execute(sql, params).fetchall()
-        return [_row_to_task(row) for row in rows]
+            return self._task_views(conn, rows, lease_device)
 
-    def get_task(self, task_id: int) -> dict[str, Any] | None:
+    @staticmethod
+    def _task_views(conn, rows, lease_device: str | None) -> list[dict[str, Any]]:
+        # Tasks and their reservations must come from the same SQLite snapshot.
+        tasks = [_row_to_task(row) for row in rows]
+        if lease_device:
+            task_leases.describe_tasks(conn, tasks, lease_device)
+        return tasks
+
+    def get_task(self, task_id: int, *, lease_device: str | None = None) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN")
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
-        return _row_to_task(row) if row is not None else None
+            return self._task_views(conn, [row], lease_device)[0] if row is not None else None
 
     @staticmethod
     def _bind_assignee(conn, value: str, kind: str | None) -> tuple[str, str]:
@@ -658,6 +673,7 @@ class Mile201DB:
         assignee_kind: str | None = None,
         tags: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
+        lease_device: str | None = None,
     ) -> dict[str, Any]:
         clean_title = title.strip()
         if not clean_title:
@@ -691,8 +707,8 @@ class Mile201DB:
                 ),
             )
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (cur.lastrowid,)).fetchone()
-        assert row is not None
-        return _row_to_task(row)
+            assert row is not None
+            return self._task_views(conn, [row], lease_device)[0]
 
     def update_task(
         self,
@@ -707,6 +723,8 @@ class Mile201DB:
         tags: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
         expected_version: int | None = None,
+        lease_device: str | None = None,
+        lease_proof: tuple[str, int] | None = None,
         _connection: sqlite3.Connection | None = None,
     ) -> dict[str, Any] | None:
         # A caller with a write transaction already holds SQLite's writer lock.
@@ -746,6 +764,10 @@ class Mile201DB:
                     next_assignee = label
             next_tags = row["tags_json"] if tags is None else json.dumps(list(tags), ensure_ascii=False)
             next_meta = row["metadata_json"] if metadata is None else json.dumps(dict(metadata), ensure_ascii=False)
+            task_leases.protect_edit(
+                conn, int(task_id), lease_device, lease_proof,
+                handoff=next_kind == "agent" or next_status in ("done", "cancelled"),
+            )
             now = _utc_now()
             conn.execute(
                 """
@@ -769,8 +791,8 @@ class Mile201DB:
                 ),
             )
             updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
-        assert updated is not None
-        return _row_to_task(updated)
+            assert updated is not None
+            return self._task_views(conn, [updated], lease_device)[0]
 
     # ------------------------------------------------------------------
     # Sessions & Messages
