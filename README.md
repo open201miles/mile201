@@ -414,6 +414,19 @@ The U4A health view returns counts, the recorded energy level and the last date 
 An unmeasured value is null. A missing file reports `empty_configured`.
 The host does not run queries against a live health database.
 
+## Reserve local tasks
+
+Reservations require a paired device on `127.0.0.1`. Before showing the actions, check that `GET /api/gui/capabilities` lists all three writes with protocol `mile201.task-lease.v1`. Independent hosts on different computers have separate stores.
+
+1. Read the task with `GET /api/tasks/{id}`. Its `lease` field includes the state and generation (`fence`). Active reservations show a device alias, `mine`, issue time, expiry and server time in Unix seconds. Even on the same device, the editing session needs its own receipt.
+2. Send `POST /api/tasks/{id}/lease` with the current `expected_version`, `expected_fence` and optional `ttl_seconds` from 60 through 86400. The default is 1800 seconds. Completed, cancelled, agent-assigned and running agent tasks are ineligible. Keep the returned `lease_id` and `fence` in the claiming session only.
+3. Send this pair to `POST /api/tasks/{id}/lease/renew` or `POST /api/tasks/{id}/lease/release`. To edit a reserved task, include the same pair under `lease` in the PATCH or PUT body. The task version check still applies. Completion, cancellation or assignment to an agent releases the reservation.
+4. Renewal takes effect only after confirmation. Read the task again after expiry or HTTP 409. Make a fresh claim explicitly. If a write has an uncertain outcome, check current state before taking further action.
+
+Ticket Master can use an external ticket key such as `T-20260101-123`. The initial request then needs only the requested duration. The host creates no task and needs no title. `GET /api/tasks?limit=1&ticket_lease_after=` returns up to 25 active reservations in `ticket_leases`. Pass `next_after` as `ticket_lease_after` for the next page. Reads never expose a `lease_id`.
+
+Schema 14 retains the last generation in `task_leases` after expiry and release. Back up the stopped workspace before upgrading. An older host needs the matching previous data snapshot to roll back.
+
 ## Roles, role chat and agent profiles
 
 The **Rollen** tab (`/agenten/blueprints?tab=roles`) lists the roles that installed
