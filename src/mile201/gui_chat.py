@@ -15,11 +15,11 @@ from typing import Any, Awaitable, Callable, Literal
 from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from mile201 import role_dispatch
+from mile201 import chat_handoffs, role_dispatch
 from mile201.adapters import AdapterRegistry
 from mile201.blueprints import ROLE_SLOT, BlueprintStore
 from mile201.db import Mile201DB
@@ -471,8 +471,28 @@ def build_gui_chat_router(
         if rows is None:
             raise HTTPException(404, "gui_chat_not_found")
         # Schema v3 records sequence numbers, not timestamps.
-        turns = [{**dict(row), "created_at": None} for row in reversed(rows[:limit])]
+        turns = [
+            {"sequence": row["sequence"], "prompt": row["prompt"], "answer": row["answer"], "created_at": None,
+             **({"handoff": chat_handoffs.receipt(row)} if row["generation"] is not None else {})}
+            for row in reversed(rows[:limit])
+        ]
         return {"ok": True, "chat_id": chat_id, "turns": turns, "has_more": len(rows) > limit}
+
+    if device_auth and blueprints is not None:
+        @router.post(chat_handoffs.PATH)
+        def handoff(request: Request, body: chat_handoffs.Handoff) -> dict[str, Any]:
+            if not body.confirm_shared_task or not body.title.strip():
+                raise HTTPException(422, "gui_chat_handoff_confirmation_required")
+            slot = _chat_slot(body.chat_id)
+            role = resolve_role(request, slot)
+            active = chat_provider.active
+            if active.unavailable or blueprints.runner is None:
+                raise HTTPException(503, active.unavailable or "gui_chat_handoff_unavailable")
+            confirm_access(request, slot, role)
+            record = blueprints.runner.start_chat_task(
+                request_device_id(request), device_session_id(request, body.chat_id), binding_for(active.config), body, active,
+            )
+            return {"ok": True, "chat_id": body.chat_id, "sequence": body.sequence, "handoff": record}
 
     @router.get("/api/chat-control/readiness")
     async def readiness(
@@ -507,7 +527,7 @@ def build_gui_chat_router(
         }
 
     @router.post("/api/chat-control/chat")
-    async def chat(request: Request, body: GuiChatRequest) -> dict[str, Any]:
+    async def chat(request: Request, body: GuiChatRequest, response: Response) -> dict[str, Any]:
         slot = _chat_slot(body.chat_id, body.agent_id)
         if "agent_id" in body.model_fields_set and body.agent_id is None:
             raise HTTPException(422, "gui_chat_agent_profile_not_supported")
@@ -523,10 +543,11 @@ def build_gui_chat_router(
         stored_id = device_session_id(request, body.chat_id)
         async with conversations.setdefault(stored_id, asyncio.Lock()):
             chat_provider.confirm_selection(active)
-            return await admitted_chat(request, body, slot, role, active, stored_id)
+            return await admitted_chat(request, body, slot, role, active, stored_id, response)
 
     async def admitted_chat(request: Request, body: GuiChatRequest, slot: str,
-                            role: dict[str, Any] | None, active: ActiveChat, stored_id: str) -> dict[str, Any]:
+                            role: dict[str, Any] | None, active: ActiveChat, stored_id: str,
+                            response: Response) -> dict[str, Any]:
         binding = binding_for(active.config)
         turns = await run_in_threadpool(read_history, stored_id, binding)
         history = [
@@ -576,6 +597,8 @@ def build_gui_chat_router(
             raise HTTPException(503, "gui_chat_store_unavailable") from exc
         if not saved:
             raise HTTPException(409, "gui_chat_concurrent_turn")
+        if device_auth and blueprints is not None:
+            response.headers["X-Mile201-Chat-Sequence"] = str(sequence)
         return {"ok": True, "chat_id": body.chat_id, "answer": result.answer, **({"route": route} if route else {}),
                 **({"role_assignment": assignment.evidence} if assignment else {})}
 

@@ -120,8 +120,8 @@ def test_foreground_waits_at_a_live_provider_call_and_rechecks_device(workspace,
     joined = threading.Event()
     real = ModelTurns._join
 
-    def track(self, active, generation):
-        turn = real(self, active, generation)
+    def track(self, active, generation, category="background"):
+        turn = real(self, active, generation, category)
         if generation is None and turn.waited:
             joined.set()
         return turn
@@ -196,8 +196,8 @@ def test_waiting_cannot_use_reset_provider(workspace, monkeypatch, waiting, rest
     joined = threading.Event()
     real = ModelTurns._join
 
-    def track(self, active, generation):
-        turn = real(self, active, generation)
+    def track(self, active, generation, category="background"):
+        turn = real(self, active, generation, category)
         if turn.waited:
             joined.set()
         return turn
@@ -282,8 +282,8 @@ def test_history_compaction_yields_between_calls_and_rechecks_provider(workspace
     summarizing, other_waiting, advance = threading.Event(), threading.Event(), threading.Event()
     real_chat, real_join = gui_chat.LoopbackModel.chat, ModelTurns._join
 
-    def track(self, active, generation):
-        turn = real_join(self, active, generation)
+    def track(self, active, generation, category="background"):
+        turn = real_join(self, active, generation, category)
         if turn.waited:
             other_waiting.set()
         return turn

@@ -210,9 +210,38 @@ die abgeschlossenen Beiträge eines Gesprächs. Beide Ansichten unterstützen `l
 
 Das zuletzt verwendete Gespräch steht oben. Innerhalb einer Seite stehen die Beiträge
 in zeitlicher Reihenfolge. Die Datenbank speichert nur die Reihenfolge, deshalb bleiben
-Zeitangaben leer. Beim Lesen wird kein Modell aufgerufen. Gerätekennung, Anbieteradresse
-und Modell müssen mit dem gespeicherten Gespräch übereinstimmen. Die Verfügbarkeit
-steht in `/api/gui/capabilities`.
+Zeitangaben leer. Beim Lesen wird kein Modell aufgerufen. Die Zuordnung gilt für
+das ursprüngliche Gerät und Gespräch. Beim älteren Tokenzugang gehören auch
+Anbieteradresse, Modell und Platz zur Bindung.
+
+Aus einer gespeicherten Chatantwort kann ein gekoppeltes Gerät eine gemeinsame
+Aufgabe erstellen. Prüfe in `/api/gui/capabilities`, ob der Dienst
+`POST /api/chat-control/handoffs` anbietet. Die Antwort des gekoppelten Chats
+enthält `X-Mile201-Chat-Sequence`. Bei älteren Beiträgen steht die Nummer im
+Verlauf. Wähle einen startbereiten Agenten anhand seiner Kennung. Seine
+Version und den Stand der Konfiguration liefert `GET /api/system/core-agents`.
+
+Übermittle `chat_id`, `sequence`, `blueprint_id`, `blueprint_version`,
+`configuration_version`, den selbst eingegebenen `title`, bei Bedarf
+`description` und `confirm_shared_task: true`. Chat und Agent arbeiten in
+getrennten Sitzungen. Aus dem Dialog gelangen nur Titel und Details in die
+gemeinsame Aufgabe. Dort kann auch ein ungeschütztes Ergebnis stehen. Bei
+mehreren Fachrollen setzt Du `@` und die gewählte Rollenkennung vor den Titel.
+
+Der Dienst legt die Aufgabe mit hoher Priorität an, weist sie dem ausgewählten
+Agenten zu und verknüpft den Lauf mit dem Beitrag. Ist der Laufplatz belegt,
+nimmt der Dienst die gesamte Änderung zurück. Dieselbe Bestätigung liefert
+denselben Beleg. Eine abweichende Bestätigung zum selben Beitrag führt zu
+HTTP 409. Prüfe bei unklarer Rückmeldung zuerst `handoff` im Verlauf. Die
+Felder `agent_id`, `task_id` und `run` benennen den Lauf. Das zugehörige
+Gerät kann das Ergebnis mit `GET /api/agent-studio/blueprints/{id}/runs/{run}`
+lesen. Auch nach Abschluss des Laufs kann die Aufgabe noch auf Deine Abnahme warten.
+
+Schema 15 verknüpft in `gui_chat_handoffs` jeden übergebenen Beitrag des Geräts
+mit einem Lauf. Zur Erkennung wiederholter Anfragen speichert die Tabelle einen
+Prüfwert. Der Gesprächsinhalt bleibt im Verlauf. Sichere den Arbeitsbereich
+vor dem Update bei gestopptem Dienst. Für die Rückkehr brauchst Du die vorige
+Dienstversion und die zugehörige Sicherung.
 
 Bestehende API-Clients können `mile201 serve --legacy-local-auth` mit einem
 gemeinsamen Bearer-Token in `MILE201_AUTH_TOKEN` verwenden. Dieser Modus verlangt

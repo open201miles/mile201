@@ -11,7 +11,10 @@ import threading
 from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
+
+WorkClass = Literal["request", "scheduled", "background"]
+_ORDER = {"request": 0, "scheduled": 1, "background": 2}
 
 
 @dataclass
@@ -19,6 +22,7 @@ class _Turn:
     sequence: int
     generation: str | None
     target: str
+    category: WorkClass
     ready: Future[bool] = field(default_factory=Future)
     waited: bool = False
     confirmed: bool = False
@@ -39,10 +43,10 @@ class ModelTurns:
         self._sequence = 0
         self._streak = 0
 
-    def _join(self, active: Any, generation: str | None) -> _Turn:
+    def _join(self, active: Any, generation: str | None, category: WorkClass = "background") -> _Turn:
         with self._lock:
             self._sequence += 1
-            turn = _Turn(self._sequence, generation, str(id(active)))
+            turn = _Turn(self._sequence, generation, str(id(active)), category)
             turn.waited = self._active is not None
             self._pending[turn.sequence] = turn
             self._select(active.module)
@@ -66,10 +70,16 @@ class ModelTurns:
             self._streak = 0
             return
         if callable(getattr(module, "select_next_ticket", None)) and callable(getattr(module, "QueueTicket", None)):
+            # Keep chat priority and its fairness bound in the installed policy.
+            # Only the most urgent worker class competes at this boundary. The
+            # class belongs to this admission, never to a future retry of the task.
+            pending = self._pending.values()
+            rank = min((_ORDER[t.category] for t in pending if t.generation), default=None)
+            eligible = [t for t in pending if not t.generation or _ORDER[t.category] == rank]
             chosen = module.select_next_ticket(
                 [module.QueueTicket(str(t.sequence), "background" if t.generation else "foreground",
-                                    t.sequence, t.target) for t in self._pending.values()],
-                trusted_target_keys={t.target for t in self._pending.values()},
+                                    t.sequence, t.target) for t in eligible],
+                trusted_target_keys={t.target for t in eligible},
                 foreground_streak=self._streak,
             )
             key, self._streak = chosen.ticket.sequence, chosen.next_foreground_streak
@@ -98,8 +108,8 @@ class ModelTurns:
             self._leave(turn, active.module)
 
     @contextmanager
-    def worker(self, active: Any, generation: str, timeout: float):
-        turn = self._join(active, generation)
+    def worker(self, active: Any, generation: str, timeout: float, *, category: WorkClass = "background"):
+        turn = self._join(active, generation, category)
         try:
             yield turn.ready.result(timeout=timeout)
         finally:
