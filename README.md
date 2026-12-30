@@ -837,6 +837,13 @@ Restart the foreground command after a new assignment. A new choice starts a sep
 you pick the same agent. If a change interrupts delivery, inspect the pending receipt before continuing.
 Do not pass account numbers, credentials or the private path to the browser.
 
+Keep the host clock synchronized. A queued private message can go to the selected agent only if Telegram's
+send time is strictly later than the second when you confirmed the assignment. Older messages, messages from
+that same second and future timestamps stop delivery. Check `mile201 telegram status --directory DIR` locally.
+The action `assignment_time` means the bridge withheld the message before typing, answering or calling the model.
+Check the original chat before using `resolve`. Resolving skips this message on the next poll. It never forwards
+it. If it is still needed, send it again after checking which agent is assigned.
+
 ### Request one private Telegram notice for the next appointment
 
 This optional feature is off by default. It uses the existing schedule runner.

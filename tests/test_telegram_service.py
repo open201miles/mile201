@@ -361,6 +361,7 @@ def managed(env, monkeypatch):
     env.view = {
         "schema": "mile201.telegram-assignment.v1", "state": "assigned", "generation": "f" * 32,
         "choices": [chosen], "selected": chosen["fingerprint"], "target_verified": True,
+        "assigned_at": 1699999999,
     }
     env.echo = True
 
@@ -452,3 +453,47 @@ def test_managed_change_in_flight_never_relays_to_a_different_profile(managed, s
     assert invoke(managed, "status") == 0
     assert json.loads(capsys.readouterr().out)["state"] == "pending"
     assert invoke(managed) != 0 and len(managed.connected) == 1
+
+
+@pytest.mark.parametrize("stamp", [1699999997, 1699999999, None, False, 2**45])
+def test_managed_delivery_with_uncertain_time_needs_local_review(managed, stamp, capsys):
+    managed.inbox.items.append(Update(71, "Waiting before the switch", sent_at=stamp))
+    assert invoke(managed) != 0
+    assert not managed.requests and not managed.inbox.answers and not managed.inbox.visits
+    assert not managed.inbox.acked
+    capsys.readouterr()
+    assert invoke(managed, "status") == 0
+    pending = json.loads(capsys.readouterr().out)
+    assert pending["state"] == "pending" and pending["action"] == "assignment_time"
+    assert invoke(managed) != 0 and len(managed.connected) == 1
+    assert invoke(managed, "resolve", "--receipt", pending["receipt"]) == 0
+    assert not managed.requests and not managed.inbox.answers and not managed.inbox.acked
+    managed.inbox.items.append(Update(71, "Waiting before the switch", sent_at=stamp))
+    assert deliver(managed, 72, "New") == 0
+    assert managed.inbox.acked == [71, 72] and managed.inbox.visits == [72]
+    assert [r["prompt"] for r in managed.requests] == ["New"]
+
+
+@pytest.mark.parametrize("stamp", [0, None, True, "1699999999", 2**45])
+def test_managed_host_without_a_valid_assignment_time_must_stay_local(managed, stamp):
+    managed.view["assigned_at"] = stamp
+    assert invoke(managed) != 0
+    assert not managed.connected and not managed.requests
+
+
+def test_managed_ignored_update_needs_no_message_timestamp(managed):
+    managed.inbox.items.append(Update(73, None, sent_at=None))
+    assert invoke(managed) == 0
+    assert managed.inbox.acked == [73] and not managed.requests and not managed.inbox.answers
+
+
+def test_reassigned_inbox_holds_back_a_message_for_the_previous_role(managed, capsys):
+    assert deliver(managed, 74, "Accepted by first role") == 0
+    managed.view.update(generation="b" * 32, assigned_at=1700000010)
+    managed.inbox.items.append(Update(75, "Earlier", sent_at=1700000009))
+    assert invoke(managed) != 0
+    assert managed.inbox.acked == [74] and managed.inbox.visits == [74]
+    assert len(managed.requests) == len(managed.inbox.answers) == 1
+    capsys.readouterr()
+    assert invoke(managed, "status") == 0
+    assert json.loads(capsys.readouterr().out)["action"] == "assignment_time"

@@ -119,7 +119,7 @@ def journal(settings: Settings, *, create=False):
             raise ValueError("different_binding")
         if not (
             type(row["last_update"]) is int and 0 <= row["last_update"] < 2**52
-            and row["action"] in (*ACTIONS, "new_chat", "help", "disabled", "skip", "")
+            and row["action"] in (*ACTIONS, "new_chat", "help", "disabled", "skip", "assignment_time", "")
             and (row["pending"] == "" or _HEX.fullmatch(row["pending"]))
         ):
             raise ValueError("invalid_receipt")

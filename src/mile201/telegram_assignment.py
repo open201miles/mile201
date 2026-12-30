@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import re
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -64,17 +65,27 @@ def _key(device):
     return "telegram.assignment." + hashlib.sha256(device.encode()).hexdigest()
 
 
+def _seconds(value):
+    try:
+        stamp = datetime.fromisoformat(value)
+        if stamp.tzinfo is not None and stamp.timestamp() >= 1:
+            return int(stamp.timestamp())
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
 def _saved(conn, key):
-    row = conn.execute("SELECT value_json FROM kv_state WHERE key=?", (key,)).fetchone()
+    row = conn.execute("SELECT value_json,updated_at FROM kv_state WHERE key=?", (key,)).fetchone()
     if row is None:
-        return _EMPTY, None
+        return _EMPTY, None, None
     try:
         data = json.loads(row[0], object_pairs_hook=unique_fields)
         generation, selected = data["generation"], data["selected"]
         if re.fullmatch("[0-9a-f]{32}", generation) and (
             selected is None or re.fullmatch("[0-9a-f]{64}", selected)
         ):
-            return generation, selected
+            return generation, selected, _seconds(row[1])
     except (KeyError, ValueError, TypeError, RecursionError):
         pass
     raise HTTPException(503, "telegram_assignment_unavailable")
@@ -82,6 +93,7 @@ def _saved(conn, key):
 
 def _candidates(store, conn, settings, source, choice_type, active):
     from mile201.gui_chat import model_reason
+    from mile201.role_composition import source_reason
 
     # Exclude an old materialized role as soon as its blueprint changes.
     rows = conn.execute(
@@ -89,12 +101,18 @@ def _candidates(store, conn, settings, source, choice_type, active):
            WHERE b.device_id=? AND b.deleted=0 AND p.blueprint_version=b.version ORDER BY p.blueprint_id""",
         (settings.device_id,),
     ).fetchall()
+    # Share a fresh verification only inside this decision. Each delivery check starts over.
+    checked = None
     for profile in rows:
         number, version = profile["blueprint_id"], profile["blueprint_version"]
         try:
             revision = store.revision(conn, number, version)
             snapshot = store.execution_snapshot(conn, settings.device_id, number, version)
-            if not snapshot.get("verified_module_role_source") or store.source_reason(snapshot, verify=True):
+            if not snapshot.get("verified_module_role_source"):
+                continue
+            if checked is None:
+                checked = store.library.current(verify=True)
+            if source_reason(checked, snapshot):
                 continue
             execution = snapshot["contractus"].get("execution", {})
             if model_reason(execution, snapshot["persona_prompt"], active.config, active.module):
@@ -147,7 +165,7 @@ def assignment(request: Request, updates: dict | None = None) -> dict | None:
         except ImportError:
             source = None
     with store.transaction(write=writing) as conn:
-        generation, selected = _saved(conn, key)
+        generation, selected, assigned_at = _saved(conn, key)
         if settings is None and selected is None:
             if writing:
                 raise HTTPException(403, "telegram_device_required")
@@ -166,7 +184,7 @@ def assignment(request: Request, updates: dict | None = None) -> dict | None:
         elif action == "clear":
             selected = None
         confirmed = None
-        if source and selected:
+        if source and selected and (writing or assigned_at is not None):
             try:
                 confirmed = resolve_interface_choice((item for item, _ in candidates), selected, confirmed=True)
             except AssignmentDenied:
@@ -175,10 +193,12 @@ def assignment(request: Request, updates: dict | None = None) -> dict | None:
             raise HTTPException(409, _CHANGED)
         if writing:
             generation = uuid4().hex
+            saved_at = _utc_now()
+            assigned_at = _seconds(saved_at)
             conn.execute(
                 """INSERT INTO kv_state (key,value_json,updated_at) VALUES (?,?,?)
                    ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at""",
-                (key, json.dumps({"generation": generation, "selected": selected}), _utc_now()),
+                (key, json.dumps({"generation": generation, "selected": selected}), saved_at),
             )
         state = "assigned" if confirmed else "paused" if selected else "unassigned" if source else "unavailable"
         reason = None
@@ -200,6 +220,8 @@ def assignment(request: Request, updates: dict | None = None) -> dict | None:
             result["target_verified"] = bool(
                 settings and supplied.isascii() and hmac.compare_digest(supplied, settings.binding)
             )
+            if result["target_verified"] and confirmed:
+                result["assigned_at"] = assigned_at
         return result
 
 
@@ -220,7 +242,7 @@ def confirm_chat(request: Request, slot: str, generation: str) -> None:
         raise HTTPException(409, _CHANGED)
     store = request.app.state.blueprints
     with store.transaction() as conn:
-        if _saved(conn, _key(device)) != (generation, current["selected"]):
+        if _saved(conn, _key(device)) != (generation, current["selected"], current["assigned_at"]):
             raise HTTPException(409, _CHANGED)
         profile = conn.execute(
             """SELECT 1 FROM device_agent_profiles p JOIN device_blueprints b ON b.id=p.blueprint_id

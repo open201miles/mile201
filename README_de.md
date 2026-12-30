@@ -871,6 +871,14 @@ nach einer neuen Zuordnung erneut. Auch die erneute Wahl desselben Agenten begin
 Prüfe bei einer unterbrochenen Zustellung zuerst die offene Quittung. Kontonummern, Zugangsdaten und der
 private Pfad gehören nicht in die Eingabefelder der Oberfläche.
 
+Achte auf eine synchronisierte Uhr am Host. Eine wartende private Nachricht erreicht den gewählten Agenten
+nur, wenn sie nach der Sekunde der Bestätigung gesendet wurde. Bei älteren Nachrichten, derselben Sekunde
+oder einem Zeitpunkt in der Zukunft hält der Eingang an. Prüfe vor Ort mit
+`mile201 telegram status --directory ORT` die Quittung. Bei `assignment_time` hat der Eingang die Nachricht
+zurückgehalten. Es gab weder eine Tippanzeige noch eine Antwort oder einen Modellaufruf. Prüfe zunächst
+den ursprünglichen Chat. Mit `resolve` überspringst du diese Nachricht beim nächsten Abruf. Wenn sie noch
+wichtig ist, prüfe die Zuordnung und sende sie danach erneut.
+
 ### Eine private Telegram-Meldung zum nächsten Termin anfordern
 
 Die Funktion ist standardmäßig aus. Sie nutzt den vorhandenen Zeitplan.

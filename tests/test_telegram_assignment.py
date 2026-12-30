@@ -342,3 +342,48 @@ def test_unrelated_settings_do_not_remove_or_activate_legacy_inbox_values(tmp_pa
         assert result.status_code == 200 and INBOX not in result.json()["slots"]
         assert INBOX not in client.get(SLOTS, headers=auth).json()["slots"]
         assert client.app.state.db.get_kv("runtime.slots", {}).get(INBOX) == old
+
+
+def test_only_the_verified_bridge_receives_the_durable_assignment_time(ready, monkeypatch):
+    s = ready
+    from mile201 import telegram_assignment
+
+    auth = {**s.owner, HEADER: Settings.load(s.cfg.parent).binding}
+    assert "assigned_at" not in _view(s, auth=auth)
+    monkeypatch.setattr(telegram_assignment, "_utc_now", lambda: "2026-01-01T00:00:00.820000+00:00")
+    first, _ = _assign(s)
+    assert "assigned_at" not in first
+    assert "assigned_at" not in _view(s, auth={**s.owner, HEADER: "a" * 64})
+    assert _view(s, auth=auth)["assigned_at"] == 1767225600
+    monkeypatch.setattr(telegram_assignment, "_utc_now", lambda: "2026-01-01T00:00:10.050000+00:00")
+    assert _view(s, auth=auth)["assigned_at"] == 1767225600
+    assert _edit(s, first).status_code == 200
+    assert "assigned_at" not in _view(s, auth=auth)
+    again, __ = _assign(s)
+    assert first["selected"] == again["selected"] and first["generation"] != again["generation"]
+    assert _view(s, auth=auth)["assigned_at"] == 1767225610
+
+
+def test_each_read_rechecks_the_role_library_once_for_all_profiles(ready, monkeypatch):
+    s = ready
+    from mile201.roles import RoleLibrary
+
+    original = RoleLibrary.current
+    checks = []
+
+    def count(library, *, verify=False):
+        if verify:
+            checks.append(True)
+        return original(library, verify=verify)
+
+    monkeypatch.setattr(RoleLibrary, "current", count)
+    first = _view(s)
+    assert len(first["choices"]) == 2 and len(checks) == 1
+    assert _view(s) == first and len(checks) == 2
+    selected = first["choices"][1]["fingerprint"]
+    assert _edit(s, first, selected).status_code == 200 and len(checks) == 3
+    # Change the role repository between requests, leaving the connector unchanged.
+    _git(s.root / "modules" / MODULE, "remote", "set-url", "origin", "https://example.invalid/elsewhere")
+    current = _view(s)
+    assert current["state"] == "paused" and current["choices"] == []
+    assert len(checks) == 4 and not s.calls

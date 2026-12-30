@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- A dedicated Telegram inbox can be assigned to one verified agent revision from the same paired device. The host checks the selection again before each model call. A changed assignment cannot reuse the previous conversation. This optional mode supports chat only.
+- A dedicated Telegram inbox can be assigned to one verified agent revision from the same paired device. The host checks the selection again before each model call. A changed assignment cannot reuse the previous conversation. This optional mode supports chat only. It holds older and same-second messages for manual review before any model call or reply.
 
 - Add an optional foreground Telegram bridge for a dedicated paired device, with explicit chat and task permissions, a pinned role revision and a local receipt for uncertain delivery.
 

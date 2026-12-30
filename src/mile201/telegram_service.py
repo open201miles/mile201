@@ -92,7 +92,10 @@ class Host:
         if (not match or card["agent_id"] != f"system-blueprint-{match[1]}"
                 or type(card["role_version"]) is not int or int(match[2]) != card["role_version"]):
             raise RuntimeError("unverified_role")
-        current = (generation, slot, selected)
+        assigned_at = view.get("assigned_at")
+        if type(assigned_at) is not int or not 0 < assigned_at <= time.time():
+            raise RuntimeError("unverified_assignment_time")
+        current = (generation, slot, selected, assigned_at)
         if self.assigned is not None and current != self.assigned:
             raise RuntimeError("interface_changed")
         self.assigned = current
@@ -139,7 +142,7 @@ class Host:
         if self.target:
             if not self.assigned:
                 raise RuntimeError("inactive_interface")
-            generation, slot, _ = self.assigned
+            generation, slot, _, _ = self.assigned
             # The journal owns the nonce. Reassigning even the same role opens a separate history.
             nonce = hashlib.sha256(f"{generation}:{chat}".encode()).hexdigest()[:32]
             body = {**body, "chat_id": f"slot:{slot}:{nonce}", "interface_assignment": generation}
@@ -203,6 +206,13 @@ def _consume(host, inbox, receipt, *, allow_previous=True):
         # With --once the second poll still has to transmit the confirmed offset.
         return _consume(host, inbox, receipt, allow_previous=False)
     action, detail = _select(item.text, host.settings.permissions)
+    if host.target and action != "skip":
+        # Telegram timestamps have second precision. Backlog, even from the same
+        # second as a new choice, cannot safely be attributed to the new agent.
+        stamp = item.sent_at
+        if type(stamp) is not int or not host.assigned[3] < stamp <= time.time():
+            receipt.begin(item.update_id, "assignment_time")
+            raise RuntimeError("uncertain_assignment_time")
     chat, pending = receipt.begin(item.update_id, action)
     if host.target:
         # A change during receive leaves a durable pending item before any action or delivery.
