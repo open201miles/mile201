@@ -12,6 +12,7 @@ from mile201.agent_runs import AgentRuns
 from mile201.blueprints import BlueprintStore
 from mile201.db import Mile201DB
 from mile201.gui_chat import ActiveChat
+from mile201.model_turns import ModelTurns
 
 
 @pytest.fixture
@@ -19,7 +20,7 @@ def claimed_run(tmp_path):
     db = Mile201DB(tmp_path / "mile201.db")
     db.init()
     store = BlueprintStore(db)
-    runs = AgentRuns(db, store, None, None)
+    runs = AgentRuns(db, store, SimpleNamespace(turns=ModelTurns()), None)
     task = db.create_task(title="Work")
     with db._connect() as conn:
         conn.execute("INSERT INTO device_credentials VALUES ('peer', 'Peer', 'digest', '', NULL)")
@@ -28,6 +29,7 @@ def claimed_run(tmp_path):
         conn.execute("""INSERT INTO device_agent_profiles
                         (blueprint_id, profile_version, blueprint_version, backend, model, configured_at,
                          memory_mode, allow_task_context) VALUES (1, 1, 1, 'ollama', 'model', '', 'private', 0)""")
+        conn.execute("UPDATE tasks SET assignee_kind='agent', assignee='system-blueprint-1' WHERE id=?", (task["id"],))
         run = runs._claim_run(conn, 1, "request-id", task)
     runs.open()
     try:
@@ -54,7 +56,7 @@ def test_stop_during_prompt_preparation_skips_the_model(claimed_run, monkeypatch
     runs.memory = SimpleNamespace(prompt=prompt)
     monkeypatch.setattr(agent_runs, "ask_model", model)
     active = ActiveChat(None, None, SimpleNamespace(ChatRuntime=SimpleNamespace(MAX_CONTEXT_CHARS=4000)))
-    runs._execute(generation, active, 1)
+    runs._execute(generation, active, 1, agent_runs._Claim(2))
     assert calls == []
     assert runs.read("peer", 1, generation)["execution"]["state"] == "interrupted"
 

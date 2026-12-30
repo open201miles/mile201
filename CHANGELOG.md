@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Share local model access between chat and agent tasks. Recheck waiting workers before dispatch and expose the waiting and resumed phases on the same run.
+
 - Return calendar export warnings from assistant-core in an optional response header alongside the original download.
 
 - Add local task and ticket reservations for paired IPv4 loopback devices. Schema 14 preserves the generation across release and expiry.

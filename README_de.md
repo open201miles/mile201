@@ -572,6 +572,22 @@ Aufgaben. Den laufenden Durchgang kannst du über die vorhandene Stoppfunktion b
 Geplante Aufgaben bleiben bei ihren Routinen. Offene Aufgaben mit Laufbeleg kannst du jederzeit manuell starten.
 Von jedem gekoppelten Gerät aus kannst du gemeinsame Aufgaben einem eingeschalteten Agenten zuweisen und unterbrochene, weiterhin offene Aufgaben von Hand neu starten.
 
+**Wenn Chat und Agent dasselbe lokale Modell brauchen**
+
+Der Host vergibt jeweils einen Modellzugriff. Eine bereits gestartete Anfrage läuft zu Ende.
+An der nächsten Übergabe hat der Chat Vorrang. Mit dem mitgelieferten Chat-Modul kommen
+höchstens drei weitere Chatanfragen vor einem wartenden Agenten zum Zug. Ältere Module ohne
+Auswahlfunktion behalten die Reihenfolge des Eingangs.
+
+Während der Wartezeit behält die Aufgabe ihre Laufkennung, ihren Bearbeitungsstand und ihr
+Zeitbudget von insgesamt fünf Minuten. Zum laufenden Zustand kann `model_phase` hinzukommen.
+`waiting` bezeichnet die Wartezeit und `resumed` den Zugriff nach erneuter Prüfung.
+Der Host prüft Auftrag, Version, Zuordnung, Reservierung, Rolle und Gerätefreigaben.
+Bei automatisch gestarteten Aufgaben prüft er zusätzlich den zugehörigen Zeitplan oder die
+Freigabe für automatische Arbeit. Wenn sich der Auftrag geändert hat oder die Wartezeit
+abläuft, zeigt der Laufbeleg den Grund. Prüfe den Auftrag, bevor du ihn wieder startest.
+Eine an eine andere Person übergebene Aufgabe bleibt beim neuen Besitzer.
+
 **Automatische Wiederholung:** Hat das Modell nicht oder nicht rechtzeitig geantwortet oder wurde der Host während des
 Laufs beendet, versucht der Host dieselbe Aufgabe nach 1, 5 und 30 Minuten, 2 Stunden und 6 Stunden erneut. Das gilt
 für Agenten mit automatischer Bearbeitung und für den letzten Termin eines eingeschalteten Zeitplans.

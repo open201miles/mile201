@@ -23,6 +23,7 @@ from mile201.adapters import AdapterRegistry
 from mile201.blueprints import ROLE_SLOT, BlueprintStore
 from mile201.db import Mile201DB
 from mile201.device_auth import LOOPBACK_HOSTS, authenticate_device, device_session_id, request_device_id
+from mile201.model_turns import ModelTurns
 from mile201.role_composition import DYNAMIC_SLOT, compose, dynamic_chat
 
 SLOT = "buddha_chat"  # Default slot in the shared GUI's chat page.
@@ -178,6 +179,7 @@ class ChatProvider:
     ) -> None:
         self.db, self.adapters, self.fixed = db, adapters, command_line is not None
         self._local_auth = device_auth or len((auth_token or "").strip()) >= 32
+        self.turns = ModelTurns()
         self.use(command_line or self._saved())
 
     def _saved(self) -> GuiChatConfig | None:
@@ -482,6 +484,16 @@ def build_gui_chat_router(
         if reason := await run_in_threadpool(role_model_reason, role, active):
             raise HTTPException(409, reason)
 
+        async with chat_provider.turns.foreground(active) as waited:
+            if waited:
+                if await request.is_disconnected():
+                    raise HTTPException(409, "gui_chat_disconnected")
+                await run_in_threadpool(confirm_access, request, slot, role)
+            return await admitted_chat(request, body, slot, role, active)
+
+    async def admitted_chat(request: Request, body: GuiChatRequest, slot: str,
+                            role: dict[str, Any] | None, active: ActiveChat) -> dict[str, Any]:
+        # Read history after admission so a queued turn sees the last completed reply.
         stored_id = device_session_id(request, body.chat_id)
         binding = binding_for(active.config)
         turns = await run_in_threadpool(read_history, stored_id, binding)
