@@ -230,10 +230,17 @@ device can read the result at
 `GET /api/agent-studio/blueprints/{id}/runs/{run}`. A completed run can
 still need task review.
 
-Schema 15 adds `gui_chat_handoffs` to relate each device's saved turn to one
-run. It stores a digest of the request and no additional copy of the chat.
-Back up the stopped workspace before upgrading. Rollback requires the older
-host and its matching backup.
+If the agent is set to work automatically and a retry is planned, the
+original receipt includes `retry_pending: true`. When the worker claims the
+unchanged task with the same profile, `follow_up` identifies the latest retry.
+Read that run separately and check that `handoff_origin` matches the original
+run. Manual starts, reassignments and changes to the task or agent profile
+break this link for future attempts.
+
+Schema 15 adds `gui_chat_handoffs` to relate a device's saved turn to its
+first run and the latest verified automatic retry. It stores a digest of the
+request and no additional copy of the chat. Back up the stopped workspace
+before upgrading. Rollback requires the older host and its matching backup.
 
 Existing API-only clients can use an explicitly enabled
 `mile201 serve --legacy-local-auth` instance with `MILE201_AUTH_TOKEN`.

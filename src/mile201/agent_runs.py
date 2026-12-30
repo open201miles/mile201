@@ -233,8 +233,11 @@ class AgentRuns:
             run = self._claim_run(conn, blueprint_id, uuid.uuid4().hex, task)
             run["claim"] = _Claim(task["version"] + 1)
             conn.execute(
-                """INSERT INTO gui_chat_handoffs(chat_id, sequence, generation, request_digest)
-                   VALUES (?, ?, ?, ?)""", (stored_id, body.sequence, run["generation"], body.digest()),
+                """INSERT INTO gui_chat_handoffs(chat_id, sequence, generation, request_digest,
+                                                  current_generation, profile_version, task_version)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (stored_id, body.sequence, run["generation"], body.digest(), run["generation"],
+                 agent["profile_version"], task["version"] + 1),
             )
             if not self._commit_if_owner(conn):
                 raise HTTPException(409, WORKSPACE_BUSY)
@@ -361,6 +364,7 @@ class AgentRuns:
                 try:
                     run = self._claim_run(conn, blueprint_id, uuid.uuid4().hex, task)
                     run["claim"] = _Claim(task["version"] + 1, automatic=True)
+                    chat_handoffs.claim_retry(conn, run, task["version"])
                     if not self._commit_if_owner(conn, closing):
                         return
                 except sqlite3.OperationalError as exc:
@@ -773,7 +777,9 @@ class AgentRuns:
                     text = f"{text} {run['attempts']} Versuche."
                 self._close(conn, generation, state, code, text)
                 retry, _ = self._next_attempt(conn, run["task_id"])
-                self._revise(conn, run["task_id"], run["blueprint_id"], settle)
+                updated = self._revise(conn, run["task_id"], run["blueprint_id"], settle)
+                if retry:
+                    chat_handoffs.plan_retry(conn, generation, updated)
             if self._closed.is_set():
                 conn.rollback()
 
@@ -781,7 +787,7 @@ class AgentRuns:
         conn.execute("UPDATE device_agent_runs SET state=?, error_code=?, result=?, finished_at=? "
                      "WHERE generation=? AND state='running'", (state, code, result, _utc_now(), generation))
 
-    def _revise(self, conn, task_id: int, blueprint_id: int, change) -> None:
+    def _revise(self, conn, task_id: int, blueprint_id: int, change) -> dict | None:
         # A run keeps its own receipt. A change of owner, even without a status
         # change, ends its right to edit the task on stop, recovery or settlement.
         row = conn.execute(
@@ -792,7 +798,7 @@ class AgentRuns:
             return
         changes = change(_row_to_task(row))
         if changes is not None:
-            self.db.update_task(task_id, _connection=conn, **changes)
+            return self.db.update_task(task_id, _connection=conn, **changes)
 
     def _recover(self) -> None:
         """A run still marked running belongs to a host that died: mark it and give its task back."""
@@ -827,7 +833,9 @@ class AgentRuns:
                             (run["generation"],)).fetchone():
                 self._close(conn, run["generation"], "interrupted", code, text)
                 retry, in_vain = self._next_attempt(conn, run["task_id"])
-                self._revise(conn, run["task_id"], run["blueprint_id"], reopen)
+                updated = self._revise(conn, run["task_id"], run["blueprint_id"], reopen)
+                if retry:
+                    chat_handoffs.plan_retry(conn, run["generation"], updated)
 
     def stop(self, device: str, blueprint_id: int, generation: str) -> dict:
         """End a run now and do not repeat it. The model may go on for a while, but its late answer is dropped."""
@@ -953,9 +961,10 @@ class AgentRuns:
             self.store.find(conn, device, blueprint_id=blueprint_id, include_deleted=True)
             run = conn.execute("SELECT * FROM device_agent_runs WHERE generation=? AND blueprint_id=?",
                                (generation, blueprint_id)).fetchone()
+            context = chat_handoffs.run_context(conn, generation) if run is not None else {}
         if run is None:
             raise HTTPException(404, "agent_run_not_found")
-        return {**self._response(run), "result": run["result"], "started_at": run["started_at"],
+        return {**context, **self._response(run), "result": run["result"], "started_at": run["started_at"],
                 "finished_at": run["finished_at"], **role_dispatch.receipt(run["assignment_json"])}
 
 

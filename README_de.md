@@ -237,11 +237,19 @@ Felder `agent_id`, `task_id` und `run` benennen den Lauf. Das zugehörige
 Gerät kann das Ergebnis mit `GET /api/agent-studio/blueprints/{id}/runs/{run}`
 lesen. Auch nach Abschluss des Laufs kann die Aufgabe noch auf Deine Abnahme warten.
 
+Bei einem geplanten automatischen Folgeversuch enthält die ursprüngliche
+Bestätigung `retry_pending: true`. Übernimmt derselbe Agent mit unverändertem
+Profil die unveränderte Aufgabe erneut, verweist `follow_up` auf den jüngsten
+Versuch. Rufe diesen Lauf gesondert ab und vergleiche `handoff_origin` mit der
+Kennung des ersten Laufs. Ein manueller Start, eine neue Zuweisung oder eine
+Änderung an Aufgabe oder Profil trennt die Verbindung für spätere Versuche.
+
 Schema 15 verknüpft in `gui_chat_handoffs` jeden übergebenen Beitrag des Geräts
-mit einem Lauf. Zur Erkennung wiederholter Anfragen speichert die Tabelle einen
-Prüfwert. Der Gesprächsinhalt bleibt im Verlauf. Sichere den Arbeitsbereich
-vor dem Update bei gestopptem Dienst. Für die Rückkehr brauchst Du die vorige
-Dienstversion und die zugehörige Sicherung.
+mit dem ersten Lauf und dem jüngsten bestätigten automatischen Folgeversuch.
+Zur Erkennung wiederholter Anfragen speichert die Tabelle einen Prüfwert.
+Der Gesprächsinhalt bleibt im Verlauf. Sichere den Arbeitsbereich vor dem Update
+bei gestopptem Dienst. Für die Rückkehr brauchst Du die vorige Dienstversion
+und die zugehörige Sicherung.
 
 Bestehende API-Clients können `mile201 serve --legacy-local-auth` mit einem
 gemeinsamen Bearer-Token in `MILE201_AUTH_TOKEN` verwenden. Dieser Modus verlangt

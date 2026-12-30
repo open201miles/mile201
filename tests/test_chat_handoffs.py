@@ -5,6 +5,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from test_agent_retries import _attempt, _later
 from test_agent_runs import (
     AGENTS,
     BLUEPRINTS,
@@ -21,7 +22,10 @@ from test_agent_runs import (
 )
 from test_agent_runs import workspace as workspace
 from test_gui_chat import CHAT, CHAT_ID, OTHER_ID
+from test_task_worker import _agent as _worker_agent
+from test_task_worker import _wait_for, worker_host  # noqa: F401
 
+from mile201.agent_runs import RETRY_DELAYS
 from mile201.db import SCHEMA_VERSION, DatabaseSchemaError, Mile201DB
 
 HANDOFF = "/api/chat-control/handoffs"
@@ -271,3 +275,92 @@ def test_an_unpaired_host_has_neither_handoff_nor_receipt_header(tmp_path):
         response = client.post(CHAT, headers=auth, json={"chat_id": CHAT_ID, "prompt": "Just a question"})
         assert response.status_code == 200 and "X-Mile201-Chat-Sequence" not in response.headers
         assert len(calls) == 1
+
+def test_chat_receipt_follows_a_recovered_attempt_without_replacing_the_first(worker_host):  # noqa: F811
+    app, calls, release = worker_host
+    with local_client(app()) as c:
+        owner = device_headers(c)
+        c.headers.update(owner)
+        key = _worker_agent(c, auto_work=True)
+        body = {**_turn(c, owner, key), "title": "Wait", "description": ""}
+        original = c.post(HANDOFF, json=body).json()["handoff"]
+        _wait_for(lambda: len(calls) == 2)
+        assert original["state"] == "running"
+    with local_client(app()) as c:
+        c.headers.update(owner)
+        task = original["task_id"]
+        url = f"{BLUEPRINTS}/{key}/runs/"
+        first = original["run"]
+        failed = _history(c, owner).json()["turns"][0]["handoff"]
+        assert failed["run"] == first and failed["reason_code"] == "agent_run_interrupted"
+        assert failed["retry_pending"] and "follow_up" not in failed
+        assert c.get(url + first).json()["retry_pending"]
+        release.set()
+        _later(c, RETRY_DELAYS[0] + 1)
+        assert _attempt(c, task, count=2)["status"] == "review"
+        linked = _history(c, owner).json()["turns"][0]["handoff"]
+        assert linked["run"] == first and linked["state"] == "interrupted" and not linked.get("retry_pending")
+        final = linked["follow_up"]
+        assert final["state"] == "completed" and final["task_id"] == task and final["agent_id"] == original["agent_id"]
+        assert final["run"] != first and c.get(url + first).json()["follow_up"] == final
+        answer = c.get(url + final["run"]).json()
+        assert answer["handoff_origin"] == first and answer["result"] == "Result for Wait"
+        assert c.post(HANDOFF, json=body).json()["handoff"] == linked
+        assert len(calls) == 3
+    with local_client(app()) as c:
+        assert _history(c, owner).json()["turns"][0]["handoff"] == linked
+        assert c.get(url + final["run"], headers=device_headers(c)).status_code == 404
+
+
+@pytest.mark.parametrize("change", ["none", "task", "profile", "manual"])
+def test_only_unchanged_automatic_retries_belong_to_the_chat(worker_host, monkeypatch, change):  # noqa: F811
+    from types import SimpleNamespace
+
+    from mile201 import agent_runs
+
+    app, _, _ = worker_host
+    outcomes = ["backend_error", "backend_error", "ok"]
+
+    async def ask(_module, _provider, _persona, prompt, _generation):
+        status = outcomes.pop(0)
+        return SimpleNamespace(ok=status == "ok", status=status, answer=f"Result for {prompt}")
+
+    monkeypatch.setattr(agent_runs, "ask_model", ask)
+    with local_client(app()) as c:
+        owner = device_headers(c)
+        c.headers.update(owner)
+        key = _worker_agent(c, auto_work=True)
+        body = _turn(c, owner, key)
+        first = c.post(HANDOFF, json=body).json()["handoff"]
+        task = first["task_id"]
+        failed = _done(c, owner, first)
+        assert failed["retry_pending"] and failed["reason_code"] == "agent_run_model_failed"
+        if change == "task":
+            current = c.get(f"{TASKS}/{task}").json()["task"]
+            patch = {"title": "A later task", "expected_version": current["version"]}
+            assert c.patch(f"{TASKS}/{task}", json=patch).status_code == 200
+        elif change == "profile":
+            from test_agent_profiles import _setup
+
+            assert _setup(c, owner, key, auto_work=True).status_code == 200
+        if change == "manual":
+            payload = {"expected_version": 1, "configuration_version": body["configuration_version"],
+                       "start_request_id": "c" * 32}
+            assert c.post(f"{BLUEPRINTS}/{key}/start", json=payload).status_code == 200
+            _wait_for(lambda: not c.get(AGENTS).json()["agents"][0]["running"])
+        else:
+            _later(c, RETRY_DELAYS[0] + 1)
+            assert _attempt(c, task, count=2)["status"] == "open"
+        retry = _history(c, owner).json()["turns"][0]["handoff"]
+        if change == "none":
+            assert retry["retry_pending"] and retry["follow_up"]["state"] == "blocked"
+        else:
+            assert "follow_up" not in retry and not retry.get("retry_pending")
+        _later(c, RETRY_DELAYS[1] + 1)
+        assert _attempt(c, task, count=3)["status"] == "review"
+        end = _history(c, owner).json()["turns"][0]["handoff"]
+        assert end["run"] == first["run"] and not end.get("retry_pending")
+        if change == "none":
+            assert end["follow_up"]["state"] == "completed" and end["follow_up"]["run"] != retry["follow_up"]["run"]
+        else:
+            assert "follow_up" not in end

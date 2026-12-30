@@ -1025,10 +1025,10 @@ class Mile201DB:
             if conn.execute("SELECT 1 FROM gui_chat_turns WHERE chat_id = ?", (chat_id,)).fetchone() is None:
                 return None
             return conn.execute(
-                """SELECT t.sequence, t.prompt, t.answer, h.generation, r.blueprint_id, r.task_id, r.state, r.error_code
-                   FROM gui_chat_turns t LEFT JOIN gui_chat_handoffs h USING(chat_id, sequence)
-                   LEFT JOIN device_agent_runs r ON r.generation=h.generation
-                   WHERE t.chat_id = ? ORDER BY t.sequence DESC LIMIT ? OFFSET ?""",
+                f"""SELECT t.sequence, t.prompt, t.answer, {chat_handoffs.COLUMNS}
+                    FROM gui_chat_turns t LEFT JOIN gui_chat_handoffs h USING(chat_id, sequence)
+                    {chat_handoffs.JOINS}
+                    WHERE t.chat_id = ? ORDER BY t.sequence DESC LIMIT ? OFFSET ?""",
                 (chat_id, limit, offset),
             ).fetchall()
 
