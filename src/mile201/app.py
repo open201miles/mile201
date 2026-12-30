@@ -15,10 +15,13 @@ from typing import Any
 from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
+from mile201 import lease_api, task_leases
 from mile201.account_access import AccountAccess
 from mile201.adapters import AdapterRegistry
 from mile201.agent_history import ROUTES as HISTORY_ROUTES
@@ -103,6 +106,7 @@ class TaskCreateRequest(BaseModel):
 
 
 class TaskUpdateRequest(BaseModel):
+    lease: lease_api.LeaseProof | None = None
     title: str | None = Field(default=None, min_length=1, max_length=500)
     description: str | None = Field(default=None, max_length=TASK_DESCRIPTION_LIMIT)
     status: str | None = Field(default=None)
@@ -679,6 +683,19 @@ def create_app(
         app, device_db=store if device_auth else None,
         legacy_gate=None if device_auth else require_auth,
     )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError) -> Response:
+        # FastAPI includes the failing input by default. A malformed receipt is
+        # still private, even if the request contained a bad field or extra key.
+        path = request.scope["path"]
+        if path.startswith("/api/tasks/") and (
+            "/lease" in path or (request.method in {"PATCH", "PUT"}
+                                 and (not isinstance(exc.body, dict) or "lease" in exc.body))
+        ):
+            return JSONResponse({"detail": "task_lease_input_invalid"}, status_code=422)
+        return await request_validation_exception_handler(request, exc)
+
     app.state.db = store
     app.state.adapters = registry
     app.state.gui_dist_dir = dist_path
@@ -700,6 +717,7 @@ def create_app(
     if device_auth:
         app.include_router(build_device_auth_router(store))
         app.include_router(build_device_dashboard_router())
+        app.include_router(lease_api.build_lease_router(store))
 
         if installed is not None and (workspace is None or installed == Path(workspace).expanduser().resolve()):
             counts_device = os.environ.get("MILE201_COUNTS_DEVICE_ID")
@@ -772,6 +790,7 @@ def create_app(
         task_status: str | None = Query(default=None, alias="status"),
         priority: str | None = Query(default=None),
         assigned_to: str | None = Query(default=None),
+        ticket_lease_after: str | None = Query(default=None, max_length=31),
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
@@ -779,12 +798,13 @@ def create_app(
             if assigned_to is not None and request.query_params.getlist("assigned_to") != ["user"]:
                 raise ValidationError("Unsupported personal task filter")
             items = store.list_tasks(status=task_status, priority=priority, limit=limit, offset=offset,
-                                     personal=assigned_to == "user")
+                                     personal=assigned_to == "user", lease_device=lease_api.local_device(request))
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if runs:
             runs.mark_runs(request_device_id(request), items)
-        return {"ok": True, "tasks": items, "total": len(items)}
+        extra = lease_api.ticket_list(store, request, ticket_lease_after)
+        return {"ok": True, "tasks": items, "total": len(items), **extra}
 
     @app.post("/api/tasks", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_auth)])
     def create_task(body: TaskCreateRequest, request: Request) -> dict[str, Any]:
@@ -802,6 +822,7 @@ def create_app(
                 assignee_kind=body.assignee_kind,
                 tags=body.tags,
                 metadata=body.metadata,
+                lease_device=lease_api.local_device(request),
             )
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -811,7 +832,7 @@ def create_app(
 
     @app.get("/api/tasks/{task_id}")
     def get_task(task_id: int, request: Request) -> dict[str, Any]:
-        task = store.get_task(task_id)
+        task = store.get_task(task_id, lease_device=lease_api.local_device(request))
         if task is None:
             raise HTTPException(status_code=404, detail="task_not_found")
         if runs:
@@ -833,8 +854,10 @@ def create_app(
                 tags=body.tags,
                 metadata=body.metadata,
                 expected_version=body.expected_version,
+                lease_device=lease_api.local_device(request),
+                lease_proof=body.lease.pair() if body.lease else None,
             )
-        except TaskConflictError as exc:
+        except (TaskConflictError, task_leases.LeaseConflict) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1077,6 +1100,8 @@ def create_app(
             {"id": "settings", "path": "/settings", "status": "configured", "missing": []},
         ]
         if device_auth:
+            if lease_api.local_device(request):
+                endpoints.extend(lease_api.capabilities())
             endpoints.extend(accounts.capabilities(request_device_id(request)))
             endpoints.extend(routines.notices.capabilities(request_device_id(request)))
             endpoints.append({"method": "GET", "path": CONNECTION_CHECK, "kind": "read",

@@ -224,6 +224,12 @@ das Token bei Lese- und Schreibzugriffen und startet ausschließlich ohne GUI-Di
 Schütze die heruntergeladenen Dateien wie den Kalender selbst. Der Austausch erfolgt
 manuell und ohne Hintergrundabgleich.
 
+Beim PDF-Export meldet der Kalender Zeichen, die seine Schrift nicht darstellen kann.
+Öffne in diesem Fall den HTML-Bericht und drucke ihn im Browser als PDF.
+Der Download bleibt eine Datei. Wenn die Kalenderbibliothek Hinweise liefert,
+enthält der Antwortkopf `X-Mile201-Report-Warnings` eine JSON-Liste mit diesen Texten.
+Ältere Bibliotheken liefern weiterhin die Datei ohne diesen Antwortkopf.
+
 - Speichere für UpToday `/api/calendar/export?format=ics&view=month&date=2027-03-01`
   mit dem gewünschten Datum als ICS-Datei und nutze den Kalenderimport. Termine behalten
   ihre lokale Uhrzeit. Eine fällige Routine ist ein ganztägiger Eintrag mit fester Kennung
@@ -417,6 +423,19 @@ ausgeblendet. Es werden keine persönlichen Aufgaben als Ersatz geladen.
 Die Gesundheitsübersicht nach U4A nennt nur Zählwerte, Energieangabe und letztes Datum.
 Fehlende Messwerte bleiben leer. Eine fehlende Datei meldet `empty_configured`. Der Host
 greift auf keine laufende Gesundheitsdatenbank zu.
+
+## Lokale Aufgaben reservieren
+
+Der Host bietet Reservierungen nur für gekoppelte Geräte an `127.0.0.1` an. Prüfe vor dem Anzeigen der Aktionen in `GET /api/gui/capabilities` alle drei Schreibwege mit dem Protokoll `mile201.task-lease.v1`. Ein unabhängiger Host auf einem anderen Rechner hat einen eigenen Datenbestand.
+
+1. Lies die Aufgabe aus `GET /api/tasks/{id}`. Das Feld `lease` liefert den Zustand und die Generation `fence`. Bei einem aktiven Anspruch siehst du ein Gerätekürzel, `mine`, Start, Ablauf und Serverzeit in Unix-Sekunden. Auch am selben Gerät braucht die bearbeitende Sitzung den eigenen Nachweis.
+2. Sende `POST /api/tasks/{id}/lease` mit der aktuellen `expected_version`, `expected_fence` und auf Wunsch `ttl_seconds` von 60 bis 86400. Die Voreinstellung beträgt 1800 Sekunden. Abgeschlossene, abgebrochene und von Agenten bearbeitete Aufgaben sind gesperrt. Bewahre die zurückgegebene `lease_id` mit `fence` nur in der übernehmenden Sitzung auf.
+3. Sende beide Werte an `POST /api/tasks/{id}/lease/renew` oder `POST /api/tasks/{id}/lease/release`. Für eine reservierte Aufgabe gehört dasselbe Wertepaar in das Feld `lease` der Änderung per PATCH oder PUT. Die Versionsprüfung gilt weiter. Abschluss, Abbruch oder Übergabe an einen Agenten gibt die Reservierung frei.
+4. Eine Verlängerung gilt erst nach Bestätigung. Nach Fristende oder HTTP 409 die Aufgabe neu lesen. Die neue Übernahme ist eine eigene Entscheidung. Bei unsicherem Ausgang eines Schreibversuchs zuerst den aktuellen Zustand prüfen.
+
+Für Ticket-Master kann die Kennung ein externes Ticket wie `T-20260101-123` sein. Dann enthält der erste Aufruf allein die gewünschte Laufzeit. Der Host legt keine Aufgabe an und braucht keinen Titel. `GET /api/tasks?limit=1&ticket_lease_after=` liefert unter `ticket_leases` bis zu 25 aktive Reservierungen. Für die nächste Seite dient `next_after` als Wert von `ticket_lease_after`. Lesen gibt keine `lease_id` aus.
+
+Schema 14 hält die letzte Generation in `task_leases` auch nach Ablauf und Freigabe fest. Sichere den geschlossenen Arbeitsbereich vor dem Upgrade. Ein älterer Host braucht für einen Rückweg den passenden vorherigen Datenstand.
 
 ## Rollen, Rollenchat und Agentenprofile
 
