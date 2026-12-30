@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from contextlib import closing
 from datetime import date
@@ -95,6 +96,76 @@ def test_the_page_says_when_the_library_is_missing(tmp_path, monkeypatch):
         assert _page(client, headers) == (
             {"id": "life", "path": "/life", "status": "unavailable", "missing": ["calendar_module_unavailable"]}, {False})
         assert not (tmp_path / "state" / "termine-routinen.db").exists()
+
+
+WARNING_HEADER = "X-Mile201-Report-Warnings"
+
+
+@pytest.mark.parametrize("kind", ["pdf", "html", "md", "txt", "ics"])
+def test_calendar_export_passes_hints_with_the_original_bytes(tmp_path, monkeypatch, kind):
+    notes = ["Ж 会 议 🪴", 'A "line"\r\nOther: value'] if kind == "pdf" else []
+    calls = []
+
+    class Reports(_FakeLife):
+        def report_with_warnings(self, *args):
+            calls.append(args)
+            return b"one snapshot", notes
+
+        def report(self, *args):
+            pytest.fail("The export must not render a second time")
+
+    module = SimpleNamespace(Life=Reports)
+    monkeypatch.setattr(AdapterRegistry, "get_loaded_module", lambda _, name: module if name == "assistant-core" else None)
+    with local_client(create_app(workspace=tmp_path)) as client:
+        url = "/api/calendar/export"
+        params = {"format": kind, "date": "2027-03-10", "view": "day", "calendars": "gesundheit"}
+        unauthorized = client.get(url, params=params)
+        assert unauthorized.status_code == 401 and WARNING_HEADER not in unauthorized.headers
+        assert calls == []
+        report = client.get(url, params=params, headers=device_headers(client))
+        assert report.status_code == 200 and report.content == b"one snapshot"
+        assert calls == [("day", date(2027, 3, 10), kind, "gesundheit")]
+        assert report.headers["cache-control"] == "no-store"
+        assert "Other" not in report.headers
+        if notes:
+            assert report.headers[WARNING_HEADER].isascii() and json.loads(report.headers[WARNING_HEADER]) == notes
+            assert report.headers["content-type"] == "application/pdf"
+        else:
+            assert WARNING_HEADER not in report.headers
+
+
+def test_calendar_export_still_works_with_older_library(tmp_path, monkeypatch):
+    class Legacy(_FakeLife):
+        def report(self, view, day, kind, calendars):
+            assert (view, day, kind, calendars) == ("week", date(2027, 3, 10), "pdf", "all")
+            return b"%PDF-legacy"
+
+    module = SimpleNamespace(Life=Legacy)
+    monkeypatch.setattr(AdapterRegistry, "get_loaded_module", lambda _, name: module if name == "assistant-core" else None)
+    with local_client(create_app(workspace=tmp_path)) as client:
+        response = client.get("/api/calendar/export?format=pdf&view=week&date=2027-03-10", headers=device_headers(client))
+        assert response.status_code == 200 and response.content == b"%PDF-legacy"
+        assert WARNING_HEADER not in response.headers
+
+
+def test_pdf_export_reports_missing_characters_only_for_selected_calendar(tmp_path):
+    if not hasattr(getattr(pytest.importorskip("assistant_core"), "Life", None), "report_with_warnings"):
+        pytest.skip("assistant-core without report warnings")
+    with local_client(create_app(workspace=tmp_path)) as client:
+        client.headers.update(device_headers(client))
+        title = "Büro Ж 会议 Ж"
+        assert client.post("/api/calendar/events", json={**EVENT, "title": title}).status_code == 201
+        url = "/api/calendar/export"
+        params = {"format": "pdf", "date": "2027-03-10", "view": "day"}
+        report = client.get(url, params=params)
+        assert report.content.startswith(b"%PDF")
+        (note,) = json.loads(report.headers[WARNING_HEADER])
+        assert all(note.count(char) == 1 for char in "Ж会议") and "html" in note.lower()
+        assert "Büro" not in note
+        other = client.get(url, params={**params, "calendars": "user"})
+        assert other.content.startswith(b"%PDF") and WARNING_HEADER not in other.headers
+        html = client.get(url, params={**params, "format": "html"})
+        assert title in html.text and WARNING_HEADER not in html.headers
 
 
 def test_calendar_and_routines(tmp_path):
