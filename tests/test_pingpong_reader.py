@@ -9,7 +9,7 @@ import pytest
 from test_agent_profiles import CONFIG, _setup
 from test_app import device_headers, local_client
 from test_blueprints import BLUEPRINTS
-from test_installed_skill_roles import COMMIT, _prepare, _write
+from test_installed_skill_roles import COMMIT, _write
 from test_role_composition import choices, payload
 from test_skill_actions import READ_ID, send
 
@@ -21,10 +21,10 @@ SOURCE = "skill:pingpong:pingpong"
 
 
 @pytest.fixture()
-def ping(tmp_path, monkeypatch):
+def ping(tmp_path, skill_receipt, monkeypatch):
     tmp_path = tmp_path.resolve()
     monkeypatch.delenv(ENV, raising=False)
-    tx = json.loads(json.dumps(_prepare(tmp_path)).replace(COMMIT, REV).replace("general", "infrastructure")
+    tx = json.loads(json.dumps(skill_receipt).replace(COMMIT, REV).replace("general", "infrastructure")
                     .replace("sample", "pingpong").replace("reviewer", "pingpong"))
     tx["components"] = tx["components"][:1]
     (tmp_path / "skills/sample").rename(tmp_path / "skills/pingpong")

@@ -7,7 +7,7 @@ from test_agent_runs import _finished, _start, _task, model_server
 from test_app import device_headers, local_client
 from test_blueprints import BLUEPRINTS, _payload
 from test_installed_skill_roles import PROMPT as SKILL_TEXT
-from test_installed_skill_roles import _prepare, _write
+from test_installed_skill_roles import _write
 from test_role_chat import HISTORY, READY, _chat, _turn
 from test_roles import LIBRARY, PROMPT
 
@@ -27,8 +27,8 @@ def payload(bindings, **changes):
     return _payload(**{**values, **changes})
 
 
-def test_role_preview_distinguishes_an_installed_skill_from_a_module_and_never_grants_execution(tmp_path):
-    _write(tmp_path, _prepare(tmp_path))
+def test_role_preview_distinguishes_an_installed_skill_from_a_module_and_never_grants_execution(tmp_path, skill_receipt):
+    _write(tmp_path, skill_receipt)
     with model_server() as (config, calls, _), local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as c:
         auth = device_headers(c)
         both = choices(c, auth)
@@ -48,8 +48,8 @@ def test_role_preview_distinguishes_an_installed_skill_from_a_module_and_never_g
         assert c.get(AGENTS, headers=auth).json()["agents"] == [] and calls == []
 
 
-def test_composed_agent_retains_server_proofs_and_requires_exact_rebinding(tmp_path):
-    tx = _prepare(tmp_path)
+def test_composed_agent_retains_server_proofs_and_requires_exact_rebinding(tmp_path, skill_receipt):
+    tx = skill_receipt
     _write(tmp_path, tx)
     with model_server() as (config, calls, _), local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as c:
         owner, peer = device_headers(c), device_headers(c)
@@ -82,9 +82,9 @@ def test_composed_agent_retains_server_proofs_and_requires_exact_rebinding(tmp_p
         assert calls == []
 
 
-def test_role_choice_is_used_for_chat_and_worker_and_does_not_cross_devices(tmp_path):
+def test_role_choice_is_used_for_chat_and_worker_and_does_not_cross_devices(tmp_path, skill_receipt):
     pytest.importorskip("miles201_chat")
-    tx = _prepare(tmp_path)
+    tx = skill_receipt
     _write(tmp_path, tx)
     with model_server() as (config, calls, _), local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as c:
         owner, peer = device_headers(c), device_headers(c)
@@ -112,9 +112,9 @@ def test_role_choice_is_used_for_chat_and_worker_and_does_not_cross_devices(tmp_
         assert len(calls) == 2
 
 
-def test_dynamic_role_chat_does_not_create_agents_or_rebind_after_removal(tmp_path):
+def test_dynamic_role_chat_does_not_create_agents_or_rebind_after_removal(tmp_path, skill_receipt):
     pytest.importorskip("miles201_chat")
-    tx = _prepare(tmp_path)
+    tx = skill_receipt
     _write(tmp_path, tx)
     with model_server() as (config, calls, _), local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as c:
         owner, peer = device_headers(c), device_headers(c)
@@ -134,8 +134,8 @@ def test_dynamic_role_chat_does_not_create_agents_or_rebind_after_removal(tmp_pa
         assert c.get(HISTORY, headers=owner, params={"chat_id": dynamic}).status_code == 200
         assert len(calls) == 1
 
-def test_explicit_skill_route_survives_case_but_never_falls_back_to_the_only_role(tmp_path):
-    _write(tmp_path, _prepare(tmp_path))
+def test_explicit_skill_route_survives_case_but_never_falls_back_to_the_only_role(tmp_path, skill_receipt):
+    _write(tmp_path, skill_receipt)
     with model_server() as (config, calls, _), local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as c:
         auth = device_headers(c)
         both = choices(c, auth)
@@ -152,9 +152,9 @@ def test_explicit_skill_route_survives_case_but_never_falls_back_to_the_only_rol
     " and then ", " und danach ", " anschließend ", "; ", "\n", ". ", ", ", " and explain" * 8 + " and ",
 ])
 @pytest.mark.parametrize("single", [False, True])
-def test_directed_followups_cannot_reach_the_model_unreviewed(tmp_path, separator, single):
+def test_directed_followups_cannot_reach_the_model_unreviewed(tmp_path, skill_receipt, separator, single):
     pytest.importorskip("miles201_chat")
-    _write(tmp_path, _prepare(tmp_path))
+    _write(tmp_path, skill_receipt)
     with model_server() as (config, calls, _), local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as c:
         auth = device_headers(c)
         both = choices(c, auth)
@@ -182,9 +182,9 @@ def test_directed_followups_cannot_reach_the_model_unreviewed(tmp_path, separato
         assert not calls
 
 
-def test_leading_connective_blocks_an_unknown_target_in_chat_and_worker(tmp_path):
+def test_leading_connective_blocks_an_unknown_target_in_chat_and_worker(tmp_path, skill_receipt):
     pytest.importorskip("miles201_chat")
-    _write(tmp_path, _prepare(tmp_path))
+    _write(tmp_path, skill_receipt)
     with model_server() as (config, calls, _), local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as c:
         auth = device_headers(c)
         both = choices(c, auth)
