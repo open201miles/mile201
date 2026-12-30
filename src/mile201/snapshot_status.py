@@ -59,8 +59,8 @@ def _timestamp(root: Path, source: Path, now: datetime) -> datetime:
     return finished
 
 
-def snapshot_status(database: Path | None) -> tuple[dict | None, str | None]:
-    """Never scan a directory or open a database. Show complete, fresh sets only."""
+def backup_configuration(database: Path | None) -> tuple[tuple[Path, list[str]] | None, str | None]:
+    """Check configuration without accessing the directory or any data."""
     location = os.environ.get("MILE201_BACKUP_DIR")
     if not location:
         return None, BACKUP_MISSING
@@ -73,6 +73,15 @@ def snapshot_status(database: Path | None) -> tuple[dict | None, str | None]:
             or database.name not in names
             or not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}\.db", n) for n in names)):
         return None, "backup_configuration_invalid"
+    return (root, names), None
+
+
+def snapshot_status(database: Path | None) -> tuple[dict | None, str | None]:
+    """Never scan a directory or open a database. Show complete, fresh sets only."""
+    configured, reason = backup_configuration(database)
+    if configured is None:
+        return None, reason
+    root, names = configured
     try:
         if root.resolve(strict=True) != root or not root.is_dir():
             raise ValueError

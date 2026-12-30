@@ -295,6 +295,18 @@ nur mit `include_tasks` am Zeitplan und `allow_task_context` am Agenten. Der Hos
 beide Freigaben beim Start und übergibt die Liste direkt an das Modell. Die gemeinsame Aufgabe enthält sie nicht.
 Einträge mit `noop` werden nur gespeichert. `GET /api/scheduler/status` zeigt den aktuellen Stand.
 
+**Sicherungsbelege prüfen** erscheint unter **Zeitpläne**, wenn die Installation in `ocean.install.json`
+das ausgecheckte Hostmodul `mile201` bestätigt. Die lokale Funktion `snapshot.status` liest Belege des
+eingerichteten Sicherungsdienstes (`MILE201_BACKUP_DIR`), vergleicht Dateigrößen und warnt nach 48 Stunden.
+Sie erstellt keine Sicherungen oder Agentenaufgaben, öffnet keine Datenbank und startet kein Modell.
+
+Die Liste `maintenance` im Zeitplanstatus zeigt das Angebot. Erst wenn ein gekoppeltes Gerät Modul, Version
+und Stand ausdrücklich bestätigt, kann die Prüfung laufen. Direkt vor der Ausführung prüft der Host das
+aktive Manifest, die Git-Herkunft, den Commit und die Zuordnung zum Termin erneut. Entfällt die Herkunft
+oder die Konfiguration, pausiert der Zeitplan. Deine Einstellungen bleiben erhalten. Prüfe nach einem
+Modulwechsel die neue Herkunft vor dem Fortsetzen. Für diese Aufgabe steht nur die registrierte Lesefunktion
+bereit. Ereignisauslöser, beliebige Befehle und zusätzliche Berechtigungen sind ausgeschlossen.
+
 Fehlt eine Bibliothek oder ist eine andere Version installiert, startet der Host
 trotzdem. `/api/gui/capabilities` führt die Seite dann mit Grund als nicht verfügbar auf.
 

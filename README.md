@@ -297,8 +297,19 @@ both at execution time. It keeps the list out of the shared task description.
   the schedules.
 
 `GET /api/scheduler/status` reports per schedule the next appointment and what came of the
-last one. Definitions with the executor `noop` are stored and never run. Event triggers,
-other executors and authorities are rejected.
+last one. Definitions with the executor `noop` are stored and never run.
+
+**Check backup receipts** is an optional local job under **Schedules**. The host offers it only for a verified
+`mile201` checkout declared in `ocean.install.json`. The built-in `snapshot.status` check reads the receipts of
+the configured backup service (`MILE201_BACKUP_DIR`), verifies file sizes and reports a warning after 48 hours.
+It does not create backups, open databases, start a model or create agent tasks.
+
+The `maintenance` list in the scheduler status is informational. A paired device must explicitly confirm the
+offered module, version and revision in a new schedule. The host checks the active manifest, Git origin, commit
+and scheduler assignment again before dispatch. If the source or configuration is unavailable, the schedule
+pauses without losing its settings. After loading a new revision, review the new source before resuming.
+Only the registered read operation is available. Event triggers, unregistered executors, user commands and
+additional authorities are rejected.
 
 Without a library, or with another version of it, the host still starts and
 `/api/gui/capabilities` lists the page as unavailable with a reason.
