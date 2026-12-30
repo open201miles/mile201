@@ -234,6 +234,8 @@ def test_upgrade_preserves_tasks_and_missing_ledger_cannot_reset_fence(tmp_path)
     before = db.create_task(title="Prior work")
     with db._connect() as conn:
         # Construct a schema 13 fixture before any claim exists.
+        conn.execute("ALTER TABLE device_agent_appointments DROP COLUMN start_cause_json")
+        conn.execute("ALTER TABLE device_agent_runs DROP COLUMN start_cause_json")
         conn.execute("DROP TABLE task_leases")
         conn.execute("DROP TABLE gui_chat_handoffs")
         conn.execute("DELETE FROM schema_migrations WHERE version>=14")

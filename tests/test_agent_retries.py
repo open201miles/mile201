@@ -110,7 +110,7 @@ def test_the_last_failure_blocks_the_task_and_every_reason_stays_readable(host):
             "run": rows[0]["run"], "agent_id": f"system-blueprint-{agent}", "agent_name": "Review documentation", "own": True,
             "task_id": task, "task_title": "Work", "task_status": "open", "state": "blocked",
             "reason_code": "agent_run_model_failed", "started_at": rows[0]["started_at"], "ended_at": rows[0]["ended_at"],
-            "attempt": attempts, "next_attempt_at": None,
+            "attempt": attempts, "next_attempt_at": None, "start_cause": {"kind": "automatic"},
         }
         receipt = client.get(f"{BLUEPRINTS}/{agent}/runs/{rows[0]['run']}").json()
         assert receipt["result"] == f"Das lokale Modell hat nicht geantwortet. {attempts} Versuche."
@@ -401,7 +401,9 @@ def test_the_first_start_after_a_long_break_does_not_start_old_work(worker_host,
     with client.app.state.db._connect() as conn:
         conn.execute("UPDATE device_agent_runs SET state='running', error_code=NULL, result=NULL, finished_at=NULL")
         conn.execute("UPDATE tasks SET status='in_progress', metadata_json='{}' WHERE id=?", (task,))
-        conn.execute("INSERT INTO device_agent_runs VALUES (?,?,?,?,?,?,?,?,?,?,NULL)", (
+        conn.execute("""INSERT INTO device_agent_runs
+                        (generation, service_instance, blueprint_id, start_request_id, task_id, state, error_code,
+                         result, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?)""", (
             "e" * 32, "x", agent, "old-request", kept, "interrupted", "agent_run_interrupted", "x", "2026-01-01T00:00:00+00:00",
             "2026-01-01T00:00:00+00:00"))
     _age(client, task, hours=hours)

@@ -27,7 +27,7 @@ from typing import Annotated, Callable
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from starlette.concurrency import run_in_threadpool
 
-from mile201 import chat_handoffs, role_dispatch, task_leases
+from mile201 import chat_handoffs, role_dispatch, run_causes, task_leases
 from mile201.agent_memory import AgentMemory
 from mile201.agent_profiles import _configuration_version
 from mile201.blueprints import MAX_ID, BlueprintStore, DeviceID, PathID, _body, _expected
@@ -230,7 +230,7 @@ class AgentRuns:
             # nor the transcript belongs in the task list or the worker prompt.
             task = self.db.insert_task(conn, title=body.title, description=body.description, priority="high",
                                        assignee=agent["id"], assignee_kind="agent")
-            run = self._claim_run(conn, blueprint_id, uuid.uuid4().hex, task)
+            run = self._claim_run(conn, blueprint_id, uuid.uuid4().hex, task, cause=run_causes.plain("chat_handoff"))
             run["claim"] = _Claim(task["version"] + 1)
             conn.execute(
                 """INSERT INTO gui_chat_handoffs(chat_id, sequence, generation, request_digest,
@@ -276,7 +276,7 @@ class AgentRuns:
             if agent["runtime_reason_code"]:
                 raise HTTPException(409, agent["runtime_reason_code"])
             task = self.next_tasks(conn, agents).get(blueprint_id) if task_id is None else conn.execute(
-                """SELECT t.id, t.version, a.trigger_id, a.occurrence,
+                """SELECT t.id, t.version, a.trigger_id, a.occurrence, a.start_cause_json,
                           (SELECT count(*) FROM device_agent_runs r WHERE r.task_id=a.task_id) AS attempts
                    FROM tasks t JOIN device_agent_appointments a ON a.task_id=t.id
                    WHERE t.id=? AND t.status='open' AND a.blueprint_id=?
@@ -299,7 +299,9 @@ class AgentRuns:
                 if not item:
                     raise HTTPException(409, "agent_schedule_inactive")
                 schedule = (task["trigger_id"], item["revision"])
-            run = self._claim_run(conn, blueprint_id, request_id, task)
+            cause = (run_causes.scheduled(task["start_cause_json"], task["trigger_id"])
+                     if schedule else run_causes.plain("manual"))
+            run = self._claim_run(conn, blueprint_id, request_id, task, cause=cause)
             run["claim"] = _Claim(task["version"] + 1, schedule=schedule)
             if not self._commit_if_owner(conn):
                 raise HTTPException(409, WORKSPACE_BUSY)
@@ -362,7 +364,8 @@ class AgentRuns:
                 if closing.is_set() or not self.holds_workspace:
                     return
                 try:
-                    run = self._claim_run(conn, blueprint_id, uuid.uuid4().hex, task)
+                    run = self._claim_run(conn, blueprint_id, uuid.uuid4().hex, task,
+                                          cause=run_causes.plain("automatic"))
                     run["claim"] = _Claim(task["version"] + 1, automatic=True)
                     chat_handoffs.claim_retry(conn, run, task["version"])
                     if not self._commit_if_owner(conn, closing):
@@ -407,12 +410,14 @@ class AgentRuns:
             conn.commit()
             return True
 
-    def _claim_run(self, conn, blueprint_id: int, request_id: str, task) -> dict:
+    def _claim_run(self, conn, blueprint_id: int, request_id: str, task, *, cause: str | None = None) -> dict:
         run = {"generation": uuid.uuid4().hex, "service_instance": self.instance, "blueprint_id": blueprint_id,
                "start_request_id": request_id, "task_id": task["id"], "state": "running", "error_code": None,
-               "result": None, "started_at": _utc_now(), "finished_at": None, "assignment_json": None}
+               "result": None, "started_at": _utc_now(), "finished_at": None, "assignment_json": None,
+               "start_cause_json": cause}
         try:
-            conn.execute(f"INSERT INTO device_agent_runs VALUES ({','.join('?' * len(run))})", tuple(run.values()))
+            conn.execute(f"INSERT INTO device_agent_runs ({','.join(run)}) VALUES ({','.join('?' * len(run))})",
+                         tuple(run.values()))
         except sqlite3.IntegrityError as exc:
             raise HTTPException(409, "agent_run_already_active: Auf diesem Host läuft schon ein Agent.") from exc
         claimed = conn.execute(
@@ -910,7 +915,7 @@ class AgentRuns:
                     WHERE b.deleted=0 AND d.revoked_at IS NULL ORDER BY b.id""", (device,)).fetchall()
             rows = conn.execute(
                 f"""SELECT r.generation, r.blueprint_id, r.task_id, r.state, r.error_code, r.started_at, r.finished_at,
-                           r.assignment_json,
+                           r.assignment_json, r.start_cause_json,
                            {AGENT_NAME} AS agent_name, b.device_id=? AS own, t.title AS task_title, t.status AS task_status,
                            (SELECT count(*) FROM device_agent_runs e WHERE e.task_id=r.task_id AND e.rowid<=r.rowid) AS attempt
                     FROM device_agent_runs r JOIN device_blueprints b ON b.id=r.blueprint_id
@@ -934,6 +939,7 @@ class AgentRuns:
             "attempt": row["attempt"], "next_attempt_at": next_attempt(row),
             **(self.chat.turns.phase(row["generation"]) if row["state"] == "running" else {}),
             **(role_dispatch.receipt(row["assignment_json"]) if row["own"] else {}),
+            **(run_causes.receipt(row["start_cause_json"]) if row["own"] else {}),
         } for row in rows[:limit]], "has_more": len(rows) > limit}
 
     def _agent_entry(self, conn, row, active: ActiveChat) -> dict:

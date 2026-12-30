@@ -652,6 +652,15 @@ bleiben aber sichtbar. Die `agent_id` eines Laufs kann dort also fehlen. Nimm de
 Laufs. Wird die Kopplung eines Geräts während eines Laufs widerrufen, kann diesen niemand mehr anhalten. Er endet nach
 höchstens fünf Minuten von selbst.
 
+Das Gerät des Agenten sieht bei neuen Läufen in `start_cause`, wie der jeweilige Versuch
+begonnen hat. Ein direkter Start bleibt `manual`, auch wenn ein Zeitplan die Aufgabe angelegt
+hat. `chat_handoff` steht für eine bestätigte Übergabe aus dem Chat, `automatic` für
+selbstständige Bearbeitung. Startet der Zeitplan den Lauf, steht in `kind` bei einem einmaligen
+Termin `appointment` und bei Wiederholungen `routine`. In beiden Fällen bleiben `trigger_id`,
+`trigger_revision` und `scheduled_for` in UTC auch nach einer Änderung des Plans erhalten.
+Schema 16 ergänzt optionale Felder für Läufe und Termine. Bei alten Daten bleibt der Anlass offen.
+Fehlt das Feld, lässt sich die Startart weder am Aufgabentitel noch am aktuellen Zeitplan ablesen.
+
 **Agentenberechtigungen** verwaltest du mit dem gekoppelten Gerät, das den Agenten eingerichtet hat.
 Bei `/materialize` stehen `memory_mode` und `allow_task_context` neben `execution`. Bei der Anlage
 und beim Wechsel der Rollenversion gelten ohne ausdrückliche Freigabe `none` und `false`.
