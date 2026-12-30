@@ -112,6 +112,7 @@ class GuiChatRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=MAX_PROMPT_CHARS)
     chat_id: str = Field(min_length=1, max_length=120, strict=True)
     agent_id: int | None = Field(default=None, gt=0, strict=True)
+    interface_assignment: str | None = Field(default=None, strict=True, pattern="^[0-9a-f]{32}$")
 
 
 def _chat_slot(chat_id: str, agent_id: int | None = None) -> str:
@@ -509,6 +510,11 @@ def build_gui_chat_router(
     @router.post("/api/chat-control/chat")
     async def chat(request: Request, body: GuiChatRequest) -> dict[str, Any]:
         slot = _chat_slot(body.chat_id, body.agent_id)
+        if "interface_assignment" in body.model_fields_set and body.interface_assignment is None:
+            raise HTTPException(422, "telegram_confirmation_required")
+        if body.interface_assignment or "X-Mile201-Telegram-Binding" in request.headers:
+            from mile201.telegram_assignment import confirm_chat
+            await run_in_threadpool(confirm_chat, request, slot, body.interface_assignment or "")
         if "agent_id" in body.model_fields_set and body.agent_id is None:
             raise HTTPException(422, "gui_chat_agent_profile_not_supported")
         if not body.prompt.strip():
@@ -549,6 +555,9 @@ def build_gui_chat_router(
             if await request.is_disconnected():
                 raise HTTPException(409, "gui_chat_disconnected")
             await run_in_threadpool(confirm_access, request, slot, role)
+            if body.interface_assignment:
+                from mile201.telegram_assignment import confirm_chat
+                await run_in_threadpool(confirm_chat, request, slot, body.interface_assignment)
             chat_provider.confirm_selection(active)
 
         ending = "interrupted"
@@ -557,6 +566,8 @@ def build_gui_chat_router(
             result = await ask_model(active.module, provider, persona, body.prompt, body.chat_id, history)
             if provider.denied is not None:
                 raise provider.denied
+            if body.interface_assignment:
+                await confirm_call()
             ending = "completed" if result.ok else "error"
         except asyncio.CancelledError:
             ending = "interrupted"
@@ -577,6 +588,7 @@ def build_gui_chat_router(
         if not saved:
             raise HTTPException(409, "gui_chat_concurrent_turn")
         return {"ok": True, "chat_id": body.chat_id, "answer": result.answer, **({"route": route} if route else {}),
+                **({"interface_assignment": body.interface_assignment} if body.interface_assignment else {}),
                 **({"role_assignment": assignment.evidence} if assignment else {})}
 
     return router

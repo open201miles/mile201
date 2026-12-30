@@ -811,7 +811,7 @@ A dedicated bot can forward private text to a paired local host. The feature sta
 | `owner` | Positive private chat ID as decimal text. It must match the sender ID. |
 | `bot_id` | Independently verified positive integer bot ID |
 | `device_id` | Paired device ID of 32 lowercase hexadecimal characters |
-| `slot` | `buddha_chat` for general chat or `module-role-<number>-v<version>` for your saved role revision |
+| `slot` | `buddha_chat` for general chat, `module-role-<number>-v<version>` for your saved role revision, or `telegram_inbox` for a device-confirmed assignment |
 | `permissions` | Explicit list such as `["chat"]`. Grant `create_task` and `list_tasks` independently as needed. |
 
 3. Provide `MILE201_BRIDGE_DEVICE_TOKEN` and `MILE201_BRIDGE_BOT_TOKEN` only in the process environment. Keep them out of settings, arguments and logs. Run `mile201 telegram check --directory DIR` to validate the local setup and device. This does not contact Telegram or verify the bot, model or selected role.
@@ -820,6 +820,22 @@ A dedicated bot can forward private text to a paired local host. The feature sta
 Text continues your private chat. `/neu` starts a new one. `/aufgabe Title` creates a shared task visible to other devices. The first line supplies the title. `/aufgaben` lists up to 15 titles in progress, in review or open. `/hilfe` explains the commands. Use bare commands without a bot username. Unknown slash commands never start a chat. Replies to commands are in German.
 
 **If a receipt is missing**, the bridge stops. `mile201 telegram status --directory DIR` shows the pending action and a local receipt. Inspect mile201 and the private chat to see if the task or message already arrived. Only after inspection, use `mile201 telegram resolve --directory DIR --receipt RECEIPT` to mark the delivery handled. On restart, the bridge skips that event. If needed, request the missing action explicitly. Preserve the private directory with the delivery receipt and chat ID. The receipt contains no message text. Chat history stays with the paired device in mile201.
+
+#### Assign a private inbox on the agents page
+
+For a chat-only inbox, set `slot` to `telegram_inbox` and `permissions` to `["chat"]`. Point the host's
+`MILE201_TELEGRAM_DIRECTORY` at the absolute path of this same private settings directory. The host checks
+the paired device, its local port and the installed Git revision and receipt for the public `connectors`
+declaration. It also needs the private inbox adapter, the interface choice support in `agents-heart` and
+a configured local chat model. Older hosts and installations without the verified source cannot enable this mode.
+
+On the same paired device, open **Agents → System slots → Private Telegram inbox**. Choose an agent by ID,
+role revision and profile version. Confirm and save. This changes neither permissions nor the running service.
+Use **Remove assignment** to make the inbox idle. Only previously set up agents with a verified module role
+are offered. Setup never sends a message and an idle foreground invocation exits without contacting Telegram.
+Restart the foreground command after a new assignment. A new choice starts a separate chat history even when
+you pick the same agent. If a change interrupts delivery, inspect the pending receipt before continuing.
+Do not pass account numbers, credentials or the private path to the browser.
 
 ### Request one private Telegram notice for the next appointment
 

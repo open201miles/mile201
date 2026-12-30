@@ -317,6 +317,8 @@ def build_control_router(
 
     With `chat`, the model routes show and change the host's real chat model.
     """
+    from mile201 import telegram_assignment
+
     router = APIRouter(tags=["control"])
 
     def stored_slots() -> dict[str, Any]:
@@ -422,14 +424,21 @@ def build_control_router(
     @router.get("/api/slots")
     def api_get_slots(request: Request) -> dict[str, Any]:
         slots = stored_slots()
+        slots.pop(telegram_assignment.MANAGED_SLOT, None)
         device = request_device_id(request)
         if device:
             # The store of the main app knows whether an agent can run; the separate control app does not.
             slots.update((getattr(request.app.state, "blueprints", None) or BlueprintStore(db)).slots(device))
-        return {"ok": True, "slots": slots}
+        inbox = telegram_assignment.assignment(request) if device else None
+        return {"ok": True, "slots": slots, **({"telegram": inbox} if inbox else {})}
 
     @router.post("/api/slots", dependencies=[Depends(require_auth)])
-    async def api_update_slot(body: SlotUpdateRequest) -> dict[str, Any]:
+    async def api_update_slot(request: Request, body: SlotUpdateRequest) -> dict[str, Any]:
+        if body.slot_id == telegram_assignment.MANAGED_SLOT:
+            if set(await request.json()) != {"slot_id", "updates"}:
+                raise HTTPException(422, "telegram_confirmation_required")
+            current = await run_in_threadpool(telegram_assignment.assignment, request, body.updates)
+            return {"ok": True, "slot_id": body.slot_id, "telegram": current}
         if body.slot_id.startswith("system-blueprint-"):
             raise HTTPException(status_code=422, detail="agent_profile_slot_read_only")  # Agents change on their role.
         updates = dict(body.updates)
@@ -444,6 +453,7 @@ def build_control_router(
         current.update(updates)
         slots[body.slot_id] = current
         db.set_kv("runtime.slots", slots)
+        slots.pop(telegram_assignment.MANAGED_SLOT, None)
         return {"ok": True, "slot_id": body.slot_id, "slot": current, "slots": slots}
 
     @router.post("/api/chat", dependencies=[Depends(require_auth)])
@@ -757,6 +767,7 @@ def create_app(
         roles = RoleLibrary(workspace or installed, role_module_pins, exported_roles)
         app.include_router(build_role_router(roles))
         app.state.blueprints = blueprints = BlueprintStore(store, roles)
+        app.state.interface_chat = chat
         app.include_router(build_blueprint_router(blueprints))
         app.include_router(build_agent_profile_router(blueprints, chat))
         app.state.skill_actions = SkillActions(blueprints)
