@@ -420,6 +420,10 @@ The U4A health view returns counts, the recorded energy level and the last date 
 An unmeasured value is null. A missing file reports `empty_configured`.
 The host does not run queries against a live health database.
 
+## Report drafts
+
+Paired devices can create report drafts through `/api/reports/`: `capabilities`, `sources`, `status`, `prepare`, `finish` and `cleanup`. This needs the optional [report-forge](https://github.com/open201miles/report-forge) package (`pip install "git+https://github.com/open201miles/report-forge"`) and an installed report provider. It is off until the host sets `MILE201_REPORTS_ENABLED=1` and `MILE201_REPORT_PROVIDER=<entry point name>`; without that the answer is `not_configured` with a reason. Only the local mode is accepted, `cloud` and `hybrid` are refused. Each call waits `MILE201_REPORT_TIMEOUT` seconds (30). A `finish` that takes longer answers `running` with HTTP 202 and keeps working: read `status`, and asking to finish again does not start a second report.
+
 ## Reserve local tasks
 
 Reservations require a paired device on `127.0.0.1`. Before showing the actions, check that `GET /api/gui/capabilities` lists all three writes with protocol `mile201.task-lease.v1`. Independent hosts on different computers have separate stores.
