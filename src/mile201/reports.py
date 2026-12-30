@@ -13,7 +13,6 @@ from fastapi.responses import JSONResponse
 
 from mile201.device_auth import request_device_id
 
-SCHEMA = "ellmos.report-provider.v1"
 ENABLED_ENV = "MILE201_REPORTS_ENABLED"
 # The provider name is trusted host configuration, never request data.
 PROVIDER_ENV = "MILE201_REPORT_PROVIDER"
@@ -108,9 +107,15 @@ def _may_try_again(future: Future) -> bool:
     return result.get("effect") == "none" and result.get("status") != "draft"
 
 
+def _running(run_id: str, **fields: Any) -> dict:
+    from report_forge.host import SCHEMA  # A run only exists when the package is there.
+
+    return {"schema": SCHEMA, "run_id": run_id, "status": "running", "review_required": True, **fields}
+
+
 def _not_set_up(reason: str, status_code: int = 409) -> JSONResponse:
     return JSONResponse(
-        {"schema": SCHEMA, "available": False, "status": "not_configured", "reason_code": reason},
+        {"available": False, "status": "not_configured", "reason_code": reason},
         status_code=status_code,
     )
 
@@ -157,7 +162,7 @@ def build_report_router(runs: ReportRuns | None = None) -> APIRouter:
     async def report_status(request: Request, run_id: str = Query(max_length=191)) -> Any:
         access(request)
         if runs.running(run_id):
-            return {"schema": SCHEMA, "run_id": run_id, "status": "running", "review_required": True}
+            return _running(run_id)
         return await answer("status", {"run_id": run_id})
 
     @router.post("/prepare")
@@ -176,10 +181,9 @@ def build_report_router(runs: ReportRuns | None = None) -> APIRouter:
             return _not_set_up(str(exc))
         if result is None:
             # Not a failure: the report can still be written. The state comes from /status.
-            return JSONResponse({
-                "schema": SCHEMA, "run_id": payload["run_id"], "status": "running", "effect": "unknown",
-                "reason_code": "finish_still_running", "artifact_refs": [], "review_required": True,
-            }, status_code=202)
+            return JSONResponse(_running(
+                payload["run_id"], effect="unknown", reason_code="finish_still_running", artifact_refs=[],
+            ), status_code=202)
         return result
 
     @router.post("/cleanup")

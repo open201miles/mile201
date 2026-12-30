@@ -101,10 +101,10 @@ def test_not_set_up_is_an_answer_not_an_error(client, env, reason):
 
 
 def _request(sample):
-    from report_forge.host import ReportRequest
+    from report_forge.host import SCHEMA, ReportRequest
 
     request = {
-        "schema": "ellmos.report-provider.v1", "request_id": "req_1", "subject_ref": SUBJECT,
+        "schema": SCHEMA, "request_id": "req_1", "subject_ref": SUBJECT,
         "source_refs": [sample.SOURCE_REF], "period_start": "2026-01-01", "period_end": "2026-03-31",
         "mode": "local", "template_id": sample.TEMPLATE_ID,
     }

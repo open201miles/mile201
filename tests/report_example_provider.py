@@ -5,12 +5,7 @@ operator's mode consent, ``finish`` checks the confirmation and renders a Word
 file through the host's template port, ``status`` and ``cleanup`` follow the run.
 It keeps runs in memory and is not meant for real reports.
 
-A real package registers two entry points under the same name::
-
-    [project.entry-points."ellmos.report_providers"]
-    example = "my_package:create_provider"
-    [project.entry-points."ellmos.report_host_dependencies"]
-    example = "my_package:create_host_dependencies"
+A real package registers two entry points under one name, see the original.
 """
 from __future__ import annotations
 
