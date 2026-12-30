@@ -27,12 +27,13 @@ from typing import Annotated, Callable
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from starlette.concurrency import run_in_threadpool
 
-from mile201 import role_dispatch, task_leases
+from mile201 import chat_handoffs, role_dispatch, task_leases
 from mile201.agent_memory import AgentMemory
 from mile201.agent_profiles import _configuration_version
 from mile201.blueprints import MAX_ID, BlueprintStore, DeviceID, PathID, _body, _expected
 from mile201.db import TASK_DESCRIPTION_LIMIT, Mile201DB, _row_to_task, _utc_now
 from mile201.gui_chat import ActiveChat, ChatProvider, LoopbackModel, ask_model, model_reason
+from mile201.model_turns import WorkClass
 from mile201.role_composition import compose
 
 RUN_SCHEMA = "bach.worker-execution.v1"
@@ -90,6 +91,12 @@ class _Claim:
     version: int
     automatic: bool = False
     schedule: tuple[str, int] | None = None
+
+    @property
+    def model_priority(self) -> WorkClass:
+        if self.schedule is not None:
+            return "scheduled"
+        return "background" if self.automatic else "request"
 
 
 class AgentRuns:
@@ -197,6 +204,51 @@ class AgentRuns:
                 raise HTTPException(422, "invalid_expected_task")
         return self._start(device, blueprint_id, request_id, expected=(expected, payload.get("configuration_version")),
                            preview=preview)
+
+    def start_chat_task(self, device: str, stored_id: str, binding: str, body: chat_handoffs.Handoff,
+                        active: ActiveChat) -> dict:
+        """Reserve the new task and record the per-turn receipt before launching its worker."""
+        blueprint_id = body.blueprint_id
+        with self.store.transaction(write=True) as conn:
+            self.store.active_profile(conn, blueprint_id, device=device)
+            saved = chat_handoffs.prior(conn, stored_id, body, binding)
+            if saved is not None:
+                return saved
+            if self._closing.is_set() or not self.holds_workspace:
+                raise HTTPException(409, WORKSPACE_BUSY)
+            agents = self.store.agents(conn, device)
+            agent = next((item for item in agents if item["blueprint_id"] == blueprint_id), None)
+            if agent is None:
+                raise HTTPException(404, "agent_not_set_up")
+            if (body.configuration_version != _configuration_version(device, agents)
+                    or body.blueprint_version != agent["blueprint_version"]):
+                raise HTTPException(409, "agent_profile_configuration_conflict")
+            if agent["runtime_reason_code"]:
+                raise HTTPException(409, agent["runtime_reason_code"])
+            self.chat.confirm_selection(active)
+            # Only the two confirmed fields are shared. Neither the conversation ID
+            # nor the transcript belongs in the task list or the worker prompt.
+            task = self.db.insert_task(conn, title=body.title, description=body.description, priority="high",
+                                       assignee=agent["id"], assignee_kind="agent")
+            run = self._claim_run(conn, blueprint_id, uuid.uuid4().hex, task)
+            run["claim"] = _Claim(task["version"] + 1)
+            conn.execute(
+                """INSERT INTO gui_chat_handoffs(chat_id, sequence, generation, request_digest,
+                                                  current_generation, profile_version, task_version)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (stored_id, body.sequence, run["generation"], body.digest(), run["generation"],
+                 agent["profile_version"], task["version"] + 1),
+            )
+            if not self._commit_if_owner(conn):
+                raise HTTPException(409, WORKSPACE_BUSY)
+        self._launch(run, active, body.blueprint_version)
+        # Thread startup itself can fail. Report what actually reached the ledger.
+        with self.store.transaction() as conn:
+            self.store.active_profile(conn, blueprint_id, device=device)
+            saved = chat_handoffs.prior(conn, stored_id, body, binding)
+            if saved is None:
+                raise HTTPException(503, "gui_chat_handoff_unavailable")
+            return saved
 
     def start_task(self, device: str, blueprint_id: int, request_id: str, task_id: int) -> dict:
         """Start the agent on the open task of one appointment."""
@@ -312,6 +364,7 @@ class AgentRuns:
                 try:
                     run = self._claim_run(conn, blueprint_id, uuid.uuid4().hex, task)
                     run["claim"] = _Claim(task["version"] + 1, automatic=True)
+                    chat_handoffs.claim_retry(conn, run, task["version"])
                     if not self._commit_if_owner(conn, closing):
                         return
                 except sqlite3.OperationalError as exc:
@@ -528,7 +581,7 @@ class AgentRuns:
             return
         deadline = monotonic() + RUN_TIMEOUT_SECONDS
         try:
-            with self.chat.turns.worker(active, generation, RUN_TIMEOUT_SECONDS) as granted:
+            with self.chat.turns.worker(active, generation, RUN_TIMEOUT_SECONDS, category=claim.model_priority) as granted:
                 if not granted or self._closing.is_set():
                     return
                 result = self._run_turn(generation, active, version, claim, deadline)
@@ -724,7 +777,9 @@ class AgentRuns:
                     text = f"{text} {run['attempts']} Versuche."
                 self._close(conn, generation, state, code, text)
                 retry, _ = self._next_attempt(conn, run["task_id"])
-                self._revise(conn, run["task_id"], run["blueprint_id"], settle)
+                updated = self._revise(conn, run["task_id"], run["blueprint_id"], settle)
+                if retry:
+                    chat_handoffs.plan_retry(conn, generation, updated)
             if self._closed.is_set():
                 conn.rollback()
 
@@ -732,7 +787,7 @@ class AgentRuns:
         conn.execute("UPDATE device_agent_runs SET state=?, error_code=?, result=?, finished_at=? "
                      "WHERE generation=? AND state='running'", (state, code, result, _utc_now(), generation))
 
-    def _revise(self, conn, task_id: int, blueprint_id: int, change) -> None:
+    def _revise(self, conn, task_id: int, blueprint_id: int, change) -> dict | None:
         # A run keeps its own receipt. A change of owner, even without a status
         # change, ends its right to edit the task on stop, recovery or settlement.
         row = conn.execute(
@@ -743,7 +798,7 @@ class AgentRuns:
             return
         changes = change(_row_to_task(row))
         if changes is not None:
-            self.db.update_task(task_id, _connection=conn, **changes)
+            return self.db.update_task(task_id, _connection=conn, **changes)
 
     def _recover(self) -> None:
         """A run still marked running belongs to a host that died: mark it and give its task back."""
@@ -778,7 +833,9 @@ class AgentRuns:
                             (run["generation"],)).fetchone():
                 self._close(conn, run["generation"], "interrupted", code, text)
                 retry, in_vain = self._next_attempt(conn, run["task_id"])
-                self._revise(conn, run["task_id"], run["blueprint_id"], reopen)
+                updated = self._revise(conn, run["task_id"], run["blueprint_id"], reopen)
+                if retry:
+                    chat_handoffs.plan_retry(conn, run["generation"], updated)
 
     def stop(self, device: str, blueprint_id: int, generation: str) -> dict:
         """End a run now and do not repeat it. The model may go on for a while, but its late answer is dropped."""
@@ -904,9 +961,10 @@ class AgentRuns:
             self.store.find(conn, device, blueprint_id=blueprint_id, include_deleted=True)
             run = conn.execute("SELECT * FROM device_agent_runs WHERE generation=? AND blueprint_id=?",
                                (generation, blueprint_id)).fetchone()
+            context = chat_handoffs.run_context(conn, generation) if run is not None else {}
         if run is None:
             raise HTTPException(404, "agent_run_not_found")
-        return {**self._response(run), "result": run["result"], "started_at": run["started_at"],
+        return {**context, **self._response(run), "result": run["result"], "started_at": run["started_at"],
                 "finished_at": run["finished_at"], **role_dispatch.receipt(run["assignment_json"])}
 
 

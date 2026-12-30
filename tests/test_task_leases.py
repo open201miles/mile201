@@ -9,7 +9,7 @@ from test_app import device_headers, local_client
 
 from mile201 import task_leases
 from mile201.app import create_app
-from mile201.db import DatabaseSchemaError, Mile201DB
+from mile201.db import SCHEMA_VERSION, DatabaseSchemaError, Mile201DB
 
 TASKS = "/api/tasks"
 TICKET = "T-20310405-100000121"
@@ -235,10 +235,11 @@ def test_upgrade_preserves_tasks_and_missing_ledger_cannot_reset_fence(tmp_path)
     with db._connect() as conn:
         # Construct a schema 13 fixture before any claim exists.
         conn.execute("DROP TABLE task_leases")
-        conn.execute("DELETE FROM schema_migrations WHERE version=14")
+        conn.execute("DROP TABLE gui_chat_handoffs")
+        conn.execute("DELETE FROM schema_migrations WHERE version>=14")
         conn.execute("PRAGMA user_version=13")
     for _ in range(2):
-        assert db.init()["schema_version"] == 14
+        assert db.init()["schema_version"] == SCHEMA_VERSION >= 14
         assert db.get_task(before["id"]) == before
         assert "task_leases" in db.health_check()["tables"]
     with db._connect() as conn:

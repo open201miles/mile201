@@ -136,3 +136,42 @@ def test_unavailable_policy_releases_waiters_and_does_not_replace_a_completed_re
             assert not waited
 
     asyncio.run(asyncio.wait_for(probe(), 3))
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_user_orders_precede_schedules_then_background_at_a_safe_boundary(legacy):
+    chat = SimpleNamespace() if legacy else pytest.importorskip("miles201_chat")
+    target = SimpleNamespace(module=chat)
+    gate, events = ModelTurns(), []
+
+    async def interactive():
+        async with gate.foreground(target):
+            events.append("chat")
+
+    def work(name, category):
+        with gate.worker(target, name, 5, category=category) as ready:
+            assert ready
+            gate.confirm(name)
+            events.append(name)
+
+    async def schedule():
+        with ThreadPoolExecutor(4) as pool:
+            jobs = []
+            async with gate.foreground(target):
+                for name, category in [("background", "background"), ("schedule", "scheduled"),
+                                       ("one", "request"), ("two", "request")]:
+                    jobs.append(pool.submit(work, name, category))
+                    await asyncio.sleep(0)
+                    if jobs[-1].done():
+                        jobs[-1].result()
+                    await wait_queued(gate, name)
+                incoming = asyncio.create_task(interactive())
+                await asyncio.sleep(0)
+                assert not events
+            await incoming
+            await asyncio.gather(*(asyncio.wrap_future(job) for job in jobs))
+
+    asyncio.run(asyncio.wait_for(schedule(), 10))
+    if legacy:
+        assert events == ["background", "schedule", "one", "two", "chat"]
+    else:
+        assert events == ["chat", "one", "two", "schedule", "background"]

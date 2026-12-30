@@ -204,8 +204,43 @@ Pass `chat_id` for the completed turns in a single conversation. Both views acce
 `limit` (1–50, default 30) and `offset` and return `has_more`. The newest conversations
 appear first. Within each turn page the oldest turn comes first. The current schema
 stores sequence numbers only, so time fields are null. Reading history does not call
-the model. The device, provider address and model must match the saved conversation.
-Clients can check availability in `/api/gui/capabilities`.
+the model. Paired history belongs to the original device and conversation.
+A legacy token also binds the provider address, model and slot.
+
+A paired device can turn one saved chat reply into one shared task. Check
+`/api/gui/capabilities` for `POST /api/chat-control/handoffs`. A successful
+paired chat response includes `X-Mile201-Chat-Sequence`. Older turns expose
+their sequence through history. Choose a ready agent by ID and get its version
+and the current configuration version from `GET /api/system/core-agents`.
+
+Send `chat_id`, `sequence`, `blueprint_id`, `blueprint_version`,
+`configuration_version`, an explicitly entered `title`, optional
+`description` and `confirm_shared_task: true`. The chat and the worker keep
+separate sessions. Only the entered title and details are copied to the
+shared task, which may also show an unprotected result. If the agent has
+several roles, prefix the title with `@` and the chosen role ID.
+
+The host creates the high-priority task, reserves it for the selected agent
+and links that run to the turn in one transaction. A busy slot rolls back
+the request. An identical retry returns the saved receipt. A conflicting
+request for the same turn returns HTTP 409. After an uncertain response,
+read the turn's `handoff` in history before taking another action. Its
+`agent_id`, `task_id` and `run` identify the recorded execution. Its owning
+device can read the result at
+`GET /api/agent-studio/blueprints/{id}/runs/{run}`. A completed run can
+still need task review.
+
+If the agent is set to work automatically and a retry is planned, the
+original receipt includes `retry_pending: true`. When the worker claims the
+unchanged task with the same profile, `follow_up` identifies the latest retry.
+Read that run separately and check that `handoff_origin` matches the original
+run. Manual starts, reassignments and changes to the task or agent profile
+break this link for future attempts.
+
+Schema 15 adds `gui_chat_handoffs` to relate a device's saved turn to its
+first run and the latest verified automatic retry. It stores a digest of the
+request and no additional copy of the chat. Back up the stopped workspace
+before upgrading. Rollback requires the older host and its matching backup.
 
 Existing API-only clients can use an explicitly enabled
 `mile201 serve --legacy-local-auth` instance with `MILE201_AUTH_TOKEN`.

@@ -21,7 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from mile201 import lease_api, task_leases
+from mile201 import chat_handoffs, lease_api, task_leases
 from mile201.account_access import AccountAccess
 from mile201.adapters import AdapterRegistry
 from mile201.agent_history import ROUTES as HISTORY_ROUTES
@@ -1102,6 +1102,8 @@ def create_app(
         if device_auth:
             if lease_api.local_device(request):
                 endpoints.extend(lease_api.capabilities())
+            endpoints.append({"method": "POST", "path": chat_handoffs.PATH, "kind": "action",
+                              "available": chat_unavailable is None, "auth": auth_mode, "reason_code": chat_unavailable})
             endpoints.extend(accounts.capabilities(request_device_id(request)))
             endpoints.extend(routines.notices.capabilities(request_device_id(request)))
             endpoints.append({"method": "GET", "path": CONNECTION_CHECK, "kind": "read",

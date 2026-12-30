@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Let a paired chat create a confirmed task for a selected agent, prioritize that request and follow its original run across restarts. Schema 15 links each saved turn to at most one handoff.
+- Show a planned automatic retry and its verified outcome on the original turn while the assigned task and agent profile are unchanged.
+
 - Share local model access between chat and agent tasks. Recheck access and provider selection between calls, including after history summarization. Keep waiting and resumed phases on the same run. Stop, recovery and late results leave a reassigned task intact.
 
 - Return calendar export warnings from assistant-core in an optional response header alongside the original download.

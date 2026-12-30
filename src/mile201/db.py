@@ -13,16 +13,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from mile201 import task_leases
+from mile201 import chat_handoffs, task_leases
 from mile201.task_identity import AgentDirectory, migrate_assignments
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 _MIGRATIONS = {
     1: "initial_core_schema", 2: "isolated_gui_chat_turns", 3: "local_device_auth",
     4: "device_role_blueprints", 5: "device_agent_profiles", 6: "device_agent_runs",
     7: "device_agent_appointments", 8: "agent_auto_work", 9: "device_agent_permissions",
     10: "appointment_role_versions", 11: "stable_task_assignments", 12: "device_agent_display_names",
-    13: "run_role_receipts", 14: "local_task_leases",
+    13: "run_role_receipts", 14: "local_task_leases", 15: "chat_task_handoffs",
 }
 _PENDING_TASK_CONTEXT = "device_agent_permissions_pending_task_context"
 _PROFILE_COLUMNS = {"blueprint_id", "profile_version", "blueprint_version", "backend", "model", "configured_at"}
@@ -370,6 +370,8 @@ class Mile201DB:
             )
         if not task_leases.check_schema(conn, version):
             raise DatabaseSchemaError("Task lease schema is inconsistent. Check the installation before restarting.")
+        if not chat_handoffs.check_schema(conn, version):
+            raise DatabaseSchemaError("Chat handoff schema is inconsistent. Check the installation before restarting.")
         pending = history.get(9) == _PENDING_TASK_CONTEXT
         if pending:
             history[9] = _MIGRATIONS[9]  # Normalize this local copy only.
@@ -420,7 +422,7 @@ class Mile201DB:
         )
         if version >= 9 or any(v >= 9 for v in history):
             expected = {v: name for v, name in _MIGRATIONS.items() if v <= version}
-            if (version not in (9, 10, 11, 12, 13, 14) or history != expected or not complete
+            if (version not in (9, 10, 11, 12, 13, 14, 15) or history != expected or not complete
                     or (version >= 10) != (role_column is not None)):
                 raise inconsistent
             if version >= 10 and conn.execute(
@@ -500,6 +502,7 @@ class Mile201DB:
             conn.execute(task_leases.TABLE.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1))
             for statement in (*_SCHEMA_V3_SQL, *_SCHEMA_V4_SQL, *_SCHEMA_V5_SQL, *_SCHEMA_V6_SQL, *_SCHEMA_V7_SQL):
                 conn.execute(statement)
+            conn.execute(chat_handoffs.TABLE.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1))
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(device_agent_profiles)")}
             if "auto_work" not in columns:
                 conn.execute("ALTER TABLE device_agent_profiles ADD COLUMN auto_work INTEGER NOT NULL DEFAULT 0")
@@ -573,7 +576,7 @@ class Mile201DB:
         expected = {
             "schema_migrations", "tasks", "sessions", "messages", "modules", "kv_state", "gui_chat_turns",
             "device_credentials", "device_pairings", "device_blueprints", "device_blueprint_revisions",
-            "device_agent_profiles", "device_agent_runs", "task_leases",
+            "device_agent_profiles", "device_agent_runs", "task_leases", "gui_chat_handoffs",
         }
         missing = sorted(expected - tables)
         return {
@@ -675,6 +678,26 @@ class Mile201DB:
         metadata: dict[str, Any] | None = None,
         lease_device: str | None = None,
     ) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = self.insert_task(conn, title=title, description=description, status=status, priority=priority,
+                                   assignee=assignee, assignee_kind=assignee_kind, tags=tags, metadata=metadata)
+            return self._task_views(conn, [row], lease_device)[0]
+
+    def insert_task(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        title: str,
+        description: str = "",
+        status: str = "open",
+        priority: str = "normal",
+        assignee: str = "",
+        assignee_kind: str | None = None,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> sqlite3.Row:
+        """Insert a task inside the caller's write transaction."""
         clean_title = title.strip()
         if not clean_title:
             raise ValidationError("Task title must not be empty.")
@@ -683,32 +706,30 @@ class Mile201DB:
         if priority not in VALID_TASK_PRIORITIES:
             raise ValidationError(f"Unsupported task priority: {priority}")
         now = _utc_now()
-        with self._lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            bound, kind = self._bind_assignee(conn, assignee.strip(), assignee_kind)
-            cur = conn.execute(
-                """
-                INSERT INTO tasks (
-                    title, description, status, priority, assignee, assignee_kind,
-                    tags_json, metadata_json, version, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-                """,
-                (
-                    clean_title,
-                    description,
-                    status,
-                    priority,
-                    bound,
-                    kind,
-                    json.dumps(list(tags or []), ensure_ascii=False),
-                    json.dumps(dict(metadata or {}), ensure_ascii=False),
-                    now,
-                    now,
-                ),
-            )
-            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (cur.lastrowid,)).fetchone()
-            assert row is not None
-            return self._task_views(conn, [row], lease_device)[0]
+        bound, kind = self._bind_assignee(conn, assignee.strip(), assignee_kind)
+        cur = conn.execute(
+            """
+            INSERT INTO tasks (
+                title, description, status, priority, assignee, assignee_kind,
+                tags_json, metadata_json, version, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                clean_title,
+                description,
+                status,
+                priority,
+                bound,
+                kind,
+                json.dumps(list(tags or []), ensure_ascii=False),
+                json.dumps(dict(metadata or {}), ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (cur.lastrowid,)).fetchone()
+        assert row is not None
+        return row
 
     def update_task(
         self,
@@ -1004,8 +1025,10 @@ class Mile201DB:
             if conn.execute("SELECT 1 FROM gui_chat_turns WHERE chat_id = ?", (chat_id,)).fetchone() is None:
                 return None
             return conn.execute(
-                """SELECT sequence, prompt, answer FROM gui_chat_turns
-                   WHERE chat_id = ? ORDER BY sequence DESC LIMIT ? OFFSET ?""",
+                f"""SELECT t.sequence, t.prompt, t.answer, {chat_handoffs.COLUMNS}
+                    FROM gui_chat_turns t LEFT JOIN gui_chat_handoffs h USING(chat_id, sequence)
+                    {chat_handoffs.JOINS}
+                    WHERE t.chat_id = ? ORDER BY t.sequence DESC LIMIT ? OFFSET ?""",
                 (chat_id, limit, offset),
             ).fetchall()
 
