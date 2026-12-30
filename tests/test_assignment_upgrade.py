@@ -29,8 +29,8 @@ def test_current_and_legacy_runs_upgrade_without_fabricated_receipts(tmp_path):
     db.init()
     db.init()
     with sqlite3.connect(path) as conn:
-        assert conn.execute("SELECT * FROM device_agent_runs").fetchall() == [(*original, None)]
-        assert conn.execute("PRAGMA user_version").fetchone()[0] >= 13
+        assert conn.execute("SELECT * FROM device_agent_runs").fetchall() == [(*original, None, None)]
+        assert conn.execute("PRAGMA user_version").fetchone()[0] >= 16
 
 
 @pytest.mark.parametrize("change", ["assignment_json TEXT", "assignment_json BLOB"])

@@ -635,6 +635,14 @@ pairing was revoked, but their runs remain. A run's `agent_id` can therefore be 
 from the run's own `agent_name`. Nobody can stop a run whose device is revoked while it is going. It ends by itself
 after at most five minutes.
 
+For the owning device, a run may include `start_cause`. Its `kind` describes this attempt.
+A direct start is `manual` even if a schedule created the task. Confirmed chat transfers use
+`chat_handoff` and automatic work uses `automatic`. A scheduler start is `appointment` for
+a single date or `routine` for a recurring schedule. These two include the original
+`trigger_id`, `trigger_revision` and `scheduled_for` in UTC, even after a schedule edit.
+Schema 16 adds nullable fields on runs and appointments. Older records stay unclassified.
+If the field is absent, leave the cause unknown. Task titles and current schedules do not establish it.
+
 **Agent permissions** belong to the paired device that configured the agent. On `/materialize`,
 set `memory_mode` and `allow_task_context` alongside `execution`. New agents and changed role
 bindings start with `none` and `false` unless the owner explicitly grants access. Templates, tasks and the

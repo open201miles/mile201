@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
+from mile201 import run_causes
 from mile201.agent_runs import PRIORITY_RANK, AgentRuns, AmbiguousLegacyTaskList
 from mile201.db import _utc_now
 from mile201.scheduler import AGENT_EXECUTOR, SchedulerConfiguration, SchedulerUnavailable
@@ -299,11 +300,13 @@ class Routines:
                                       created_at, updated_at) VALUES (?, ?, 'open', 'normal', ?, 'agent', ?, ?, 1, ?, ?)""",
                 (f"{payload['title'].strip()} · {local:%d.%m.%Y}", text, payload["agent_id"],
                  json.dumps(["Zeitplan"]), json.dumps({"schedule": trigger}), _utc_now(), _utc_now())).lastrowid
+            cause = run_causes.appointment(schedule, payload["_agent_trigger"], _moment(context.scheduled_for))
             conn.execute("""INSERT INTO device_agent_appointments
-                            (occurrence, trigger_id, blueprint_id, task_id, created_at, include_tasks, blueprint_version)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                            (occurrence, trigger_id, blueprint_id, task_id, created_at, include_tasks, blueprint_version,
+                             start_cause_json)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                          (context.occurrence_id, trigger, blueprint_id, task_id, _utc_now(),
-                          payload.get("include_tasks") is True, version))
+                          payload.get("include_tasks") is True, version, cause))
         if self.notices:
             self.notices.appointed(trigger, payload["_agent_trigger"]["revision"], _moment(context.scheduled_for),
                                    context.occurrence_id, task_id, blueprint_id, version)

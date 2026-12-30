@@ -16,13 +16,13 @@ from typing import Any, Callable, Iterator
 from mile201 import chat_handoffs, task_leases
 from mile201.task_identity import AgentDirectory, migrate_assignments
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 _MIGRATIONS = {
     1: "initial_core_schema", 2: "isolated_gui_chat_turns", 3: "local_device_auth",
     4: "device_role_blueprints", 5: "device_agent_profiles", 6: "device_agent_runs",
     7: "device_agent_appointments", 8: "agent_auto_work", 9: "device_agent_permissions",
     10: "appointment_role_versions", 11: "stable_task_assignments", 12: "device_agent_display_names",
-    13: "run_role_receipts", 14: "local_task_leases", 15: "chat_task_handoffs",
+    13: "run_role_receipts", 14: "local_task_leases", 15: "chat_task_handoffs", 16: "run_start_causes",
 }
 _PENDING_TASK_CONTEXT = "device_agent_permissions_pending_task_context"
 _PROFILE_COLUMNS = {"blueprint_id", "profile_version", "blueprint_version", "backend", "model", "configured_at"}
@@ -410,6 +410,16 @@ class Mile201DB:
                 # A pre-profile workspace can retain an empty table, never an unrecorded alias.
                 raise inconsistent
         appointments = columns("device_agent_appointments")
+        start_columns = (appointments.pop("start_cause_json", None),
+                         columns("device_agent_runs").get("start_cause_json"))
+        if version >= 16 or any(column is not None for column in start_columns):
+            if any(column != ("TEXT", 0, None, 0) for column in start_columns):
+                raise inconsistent
+            # A pre-profile workspace can retain both empty tables, never unrecorded receipts.
+            if version < 16 and (version >= 5 or assignment is None
+                                 or conn.execute("SELECT 1 FROM device_agent_runs LIMIT 1").fetchone()
+                                 or conn.execute("SELECT 1 FROM device_agent_appointments LIMIT 1").fetchone()):
+                raise inconsistent
         role_column = appointments.pop("blueprint_version", None)
         if role_column is not None and role_column != ("INTEGER", 0, None, 0):
             raise inconsistent
@@ -422,7 +432,7 @@ class Mile201DB:
         )
         if version >= 9 or any(v >= 9 for v in history):
             expected = {v: name for v, name in _MIGRATIONS.items() if v <= version}
-            if (version not in (9, 10, 11, 12, 13, 14, 15) or history != expected or not complete
+            if (version not in (9, 10, 11, 12, 13, 14, 15, 16) or history != expected or not complete
                     or (version >= 10) != (role_column is not None)):
                 raise inconsistent
             if version >= 10 and conn.execute(
@@ -534,6 +544,10 @@ class Mile201DB:
                 migrate_assignments(conn, _utc_now())
             if "assignment_json" not in {row["name"] for row in conn.execute("PRAGMA table_info(device_agent_runs)")}:
                 conn.execute("ALTER TABLE device_agent_runs ADD COLUMN assignment_json TEXT")
+            # NULL keeps pre-upgrade runs and pending appointments unclassified.
+            if "start_cause_json" not in appointments:
+                conn.execute("ALTER TABLE device_agent_appointments ADD COLUMN start_cause_json TEXT")
+                conn.execute("ALTER TABLE device_agent_runs ADD COLUMN start_cause_json TEXT")
             migrations = _MIGRATIONS.copy()
             if state == "legacy" and conn.execute("SELECT 1 FROM device_agent_profiles LIMIT 1").fetchone():
                 conn.execute("UPDATE device_agent_profiles SET memory_mode='private'")

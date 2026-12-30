@@ -15,8 +15,10 @@ RUN_FIELDS = {"run", "agent_id", "agent_name", "own", "task_id", "task_title", "
               "started_at", "ended_at", "attempt", "next_attempt_at"}
 
 
-def _without_own(body):
-    return {**body, **{key: [{k: v for k, v in row.items() if k != "own"} for row in body[key]] for key in ("agents", "runs")}}
+def _shared_fields(body):
+    def public(row):
+        return {k: v for k, v in row.items() if k not in {"own", "start_cause"}}
+    return {**body, **{key: [public(row) for row in body[key]] for key in ("agents", "runs")}}
 
 
 def test_a_second_device_sees_the_same_runs_but_cannot_control_them(worker_host):  # noqa: F811
@@ -39,7 +41,10 @@ def test_a_second_device_sees_the_same_runs_but_cannot_control_them(worker_host)
             listed, = seen[name]["agents"]
             assert listed == {"agent_id": f"system-blueprint-{agent}", "agent_name": "Review documentation", "status": "running",
                               "reason_code": None, "auto_work": True, "own": name == "owner"}
-        assert seen["owner"]["schema"] == "mile201.agent-runs.v1" and _without_own(seen["owner"]) == _without_own(seen["peer"])
+        assert seen["owner"]["schema"] == "mile201.agent-runs.v1"
+        assert seen["owner"]["runs"][0]["start_cause"] == {"kind": "automatic"}
+        assert "start_cause" not in seen["peer"]["runs"][0]
+        assert _shared_fields(seen["owner"]) == _shared_fields(seen["peer"])
 
         # The peer knows both IDs now. Neither its own nor the owner's configuration version lets it change anything.
         run = row["run"]
@@ -104,7 +109,11 @@ def test_the_overview_has_no_result_and_no_private_field(host):  # noqa: F811
             response = client.get(RUNS, headers=headers)
             body = response.json()
             assert set(body) == {"schema", "agents", "runs", "has_more"}
-            assert all(set(row) == AGENT_FIELDS for row in body["agents"]) and all(set(row) == RUN_FIELDS for row in body["runs"])
+            assert all(set(row) == AGENT_FIELDS for row in body["agents"])
+            expected = RUN_FIELDS | {"start_cause"} if headers is owner else RUN_FIELDS
+            assert all(set(row) == expected for row in body["runs"])
+            if headers is owner:
+                assert all(row["start_cause"] == {"kind": "automatic"} for row in body["runs"])
             for private in (*results, "Result for", "Private instruction", "Summarize the assigned task.", "Secret draft"):
                 assert private not in response.text
             assert [(row["state"], row["reason_code"]) for row in body["runs"]] == [

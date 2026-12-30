@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 import threading
 import time
@@ -257,8 +258,10 @@ def test_claim_rollback_before_commit(worker_host, monkeypatch, outcome):
         runs = client.app.state.routines.runs
         claim = runs._claim_run
 
-        def interrupt(conn, *args):
-            run = claim(conn, *args)
+        def interrupt(conn, *args, cause):
+            expected = "manual" if outcome.startswith("manual_") else "automatic"
+            assert json.loads(cause) == {"kind": expected}
+            run = claim(conn, *args, cause=cause)
             if outcome == "worker_busy":
                 raise sqlite3.OperationalError("database is locked")
             if outcome == "manual_release":

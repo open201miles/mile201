@@ -168,6 +168,8 @@ def test_upgrade_keeps_existing_turns_and_never_resets_a_missing_handoff_ledger(
     assert db.save_gui_chat_turn(CHAT_ID, 1, "binding", "original", "answer")
     before = db.create_task(title="Prior work")
     with db._connect() as conn:
+        conn.execute("ALTER TABLE device_agent_appointments DROP COLUMN start_cause_json")
+        conn.execute("ALTER TABLE device_agent_runs DROP COLUMN start_cause_json")
         conn.execute("DROP TABLE IF EXISTS gui_chat_handoffs")
         conn.execute("DELETE FROM schema_migrations WHERE version > 14")
         conn.execute("PRAGMA user_version=14")

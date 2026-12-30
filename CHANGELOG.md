@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Record how each agent attempt started. Show its cause and original schedule details only on the owning device. Leave older runs unclassified when upgrading to schema 16.
+
 - Let a paired chat create a confirmed task for a selected agent, prioritize that request and follow its original run across restarts. Schema 15 links each saved turn to at most one handoff.
 - Show a planned automatic retry and its verified outcome on the original turn while the assigned task and agent profile are unchanged.
 
