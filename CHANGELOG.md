@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add an optional foreground Telegram bridge for a dedicated paired device, with explicit chat and task permissions, a pinned role revision and a local receipt for uncertain delivery.
+
 - Share local model access between chat and agent tasks. Recheck access and provider selection between calls, including after history summarization. Keep waiting and resumed phases on the same run. Stop, recovery and late results leave a reassigned task intact.
 
 - Return calendar export warnings from assistant-core in an optional response header alongside the original download.

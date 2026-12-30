@@ -798,6 +798,29 @@ checks and discards results after revocation or a configuration change. To turn
 the feature off, unset the corresponding device setting and restart the host.
 Revoke the separate app password at the provider when it is no longer needed.
 
+### Run a dedicated private Telegram inbox in the foreground
+
+A dedicated bot can forward private text to a paired local host. The feature starts disabled and operates independently of a one-time appointment notice. It creates no device grants or autostart entries. Use one consumer per bot. A second poller or webhook can take its messages.
+
+1. Install a reviewed `connectors` build with `TelegramConnector.private_inbox` and provide an already paired, dedicated device. Replies and task titles that you authorize will leave the machine via Telegram.
+2. Create `settings.json` in a private local directory. On macOS and Linux, only the running user may own and access that directory. Use an equivalently restricted location on Windows. Set exactly these fields with your local values.
+
+| Field | Meaning |
+|---|---|
+| `port` | Integer port of mile201 on `127.0.0.1` |
+| `owner` | Positive private chat ID as decimal text. It must match the sender ID. |
+| `bot_id` | Independently verified positive integer bot ID |
+| `device_id` | Paired device ID of 32 lowercase hexadecimal characters |
+| `slot` | `buddha_chat` for general chat or `module-role-<number>-v<version>` for your saved role revision |
+| `permissions` | Explicit list such as `["chat"]`. Grant `create_task` and `list_tasks` independently as needed. |
+
+3. Provide `MILE201_BRIDGE_DEVICE_TOKEN` and `MILE201_BRIDGE_BOT_TOKEN` only in the process environment. Keep them out of settings, arguments and logs. Run `mile201 telegram check --directory DIR` to validate the local setup and device. This does not contact Telegram or verify the bot, model or selected role.
+4. Only `mile201 telegram run --directory DIR` connects the bot. This includes any unconfirmed messages still in its queue. Add `--once` to handle at most one new event. A previously completed delivery may require another poll to confirm it.
+
+Text continues your private chat. `/neu` starts a new one. `/aufgabe Title` creates a shared task visible to other devices. The first line supplies the title. `/aufgaben` lists up to 15 titles in progress, in review or open. `/hilfe` explains the commands. Use bare commands without a bot username. Unknown slash commands never start a chat. Replies to commands are in German.
+
+**If a receipt is missing**, the bridge stops. `mile201 telegram status --directory DIR` shows the pending action and a local receipt. Inspect mile201 and the private chat to see if the task or message already arrived. Only after inspection, use `mile201 telegram resolve --directory DIR --receipt RECEIPT` to mark the delivery handled. On restart, the bridge skips that event. If needed, request the missing action explicitly. Preserve the private directory with the delivery receipt and chat ID. The receipt contains no message text. Chat history stays with the paired device in mile201.
+
 ### Request one private Telegram notice for the next appointment
 
 This optional feature is off by default. It uses the existing schedule runner.

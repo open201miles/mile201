@@ -381,6 +381,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--output", required=True, metavar="FILE", help="File to write")
     p_export.set_defaults(func=_cmd_export_roles)
 
+    from mile201.telegram_service import add_commands
+
+    add_commands(sub)
+
     p_devices = sub.add_parser("devices", help="Authorize and revoke devices in the local workspace")
     device_commands = p_devices.add_subparsers(dest="device_command", required=True)
     for action, help_text in (
