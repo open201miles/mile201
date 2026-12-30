@@ -9,7 +9,7 @@ import pytest
 from test_agent_profiles import AGENTS, _setup
 from test_app import device_headers, local_client
 from test_blueprints import BLUEPRINTS, _payload
-from test_roles import MODULE, _git, _module
+from test_roles import MODULE, _git
 
 import mile201.agent_runs as agent_runs
 from mile201 import gui_chat
@@ -79,9 +79,8 @@ def _app(workspace, config):
 
 
 @pytest.fixture
-def workspace(tmp_path):
-    _module(tmp_path)
-    return tmp_path
+def workspace(role_workspace):
+    return role_workspace
 
 
 def _agent(client, headers, *, name="review-documentation", title="Review documentation", role="task_worker"):
