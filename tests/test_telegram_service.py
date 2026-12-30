@@ -347,3 +347,153 @@ def test_normalized_first_line_matches_the_created_task(env, detail, expected):
     assert "95" in env.inbox.answers[-1][1]
     assert deliver(env, 52, "/aufgabe Weiter") == 0
     assert len(env.sent) == 2 and env.inbox.acked == [51, 52]
+
+
+@pytest.fixture
+def managed(env, monkeypatch):
+    cfg = dict(CONFIG, slot="telegram_inbox", permissions=["chat"])
+    env.cfg.write_text(json.dumps(cfg), encoding="utf-8")
+    binding = service.Settings.load(env.directory).binding
+    chosen = {
+        "fingerprint": "a" * 64, "agent_id": "system-blueprint-2", "chat_slot_id": "module-role-2-v3",
+        "role_version": 3, "profile_version": 1, "name": "Robin",
+    }
+    env.view = {
+        "schema": "mile201.telegram-assignment.v1", "state": "assigned", "generation": "f" * 32,
+        "choices": [chosen], "selected": chosen["fingerprint"], "target_verified": True,
+        "assigned_at": 1699999999,
+    }
+    env.echo = True
+
+    def host(request):
+        path = request.url.path
+        if path == "/api/device-auth/me":
+            return httpx.Response(200, json={"id": DEVICE})
+        assert request.headers["X-Mile201-Telegram-Binding"] == binding
+        if path == "/api/slots":
+            return httpx.Response(200, json={"ok": True, "telegram": env.view})
+        assert path == "/api/chat-control/chat"
+        body = json.loads(request.content)
+        env.requests.append(body)
+        result = {"ok": True, "chat_id": body["chat_id"], "answer": env.answer}
+        if env.echo:
+            result["interface_assignment"] = env.view["generation"]
+        if env.before_reply:
+            env.before_reply()
+        return httpx.Response(200, json=result)
+
+    monkeypatch.setattr(service, "_transport", lambda: httpx.MockTransport(host))
+    return env
+
+
+@pytest.mark.parametrize("state", ["unassigned", "paused", "unavailable"])
+def test_managed_idle_never_contacts_telegram(managed, state, capsys, monkeypatch):
+    managed.view.update(state=state, selected=None)
+    monkeypatch.delenv("MILE201_BRIDGE_BOT_TOKEN")
+    for action in ("check", "run"):
+        assert invoke(managed, action) == 0
+        assert json.loads(capsys.readouterr().out) == {"state": state, "telegram_contacted": False}
+    assert not managed.connected and not managed.requests
+    assert not (managed.directory / "telegram-receipt.sqlite3").exists()
+
+
+@pytest.mark.parametrize("fault", ["wrong_device_target", "duplicate", "default", "missing", "legacy", "unknown"])
+def test_managed_assignment_must_match_local_configuration(managed, fault):
+    if fault == "wrong_device_target":
+        managed.view["target_verified"] = False
+    elif fault == "duplicate":
+        managed.view["choices"] *= 2
+    elif fault == "default":
+        managed.view["choices"][0]["chat_slot_id"] = "buddha_chat"
+    elif fault == "missing":
+        managed.view["selected"] = None
+    elif fault == "legacy":
+        managed.view = None
+    else:
+        managed.view["schema"] = "other"
+    assert invoke(managed) != 0
+    assert not managed.connected and not managed.requests
+
+
+def test_managed_role_isolation_across_restart_new_conversation_and_reselection(managed):
+    for i, text in enumerate(["First", "Second", "/neu", "Third"], 1):
+        assert deliver(managed, i, text) == 0
+    managed.view["generation"] = "b" * 32
+    assert deliver(managed, 5, "Fourth") == 0
+    assert deliver(managed, 6, "/aufgabe hidden") == 0
+    assert len(managed.requests) == 4 and len(managed.inbox.answers) == 6
+    first, second, third, fourth = managed.requests
+    assert first["chat_id"] == second["chat_id"]
+    assert len({first["chat_id"], third["chat_id"], fourth["chat_id"]}) == 3
+    assert all(x["chat_id"].startswith("slot:module-role-2-v3:") for x in managed.requests)
+    assert first["interface_assignment"] == "f" * 32 and fourth["interface_assignment"] == "b" * 32
+    assert not managed.sent
+
+
+@pytest.mark.parametrize("stage", ["receive", "answer", "missing_confirmation"])
+def test_managed_change_in_flight_never_relays_to_a_different_profile(managed, stage, capsys):
+    def reassign():
+        managed.view["generation"] = "b" * 32
+
+    if stage == "receive":
+        take = managed.inbox.receive
+        def changed():
+            reassign()
+            return take()
+        managed.inbox.receive = changed
+    elif stage == "answer":
+        managed.before_reply = reassign
+    else:
+        managed.echo = False
+    assert deliver(managed, 1, "Private") != 0
+    assert not managed.inbox.answers and not managed.inbox.acked
+    if stage == "receive":
+        assert not managed.inbox.visits and not managed.requests
+    capsys.readouterr()
+    assert invoke(managed, "status") == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "pending"
+    assert invoke(managed) != 0 and len(managed.connected) == 1
+
+
+@pytest.mark.parametrize("stamp", [1699999997, 1699999999, None, False, 2**45])
+def test_managed_delivery_with_uncertain_time_needs_local_review(managed, stamp, capsys):
+    managed.inbox.items.append(Update(71, "Waiting before the switch", sent_at=stamp))
+    assert invoke(managed) != 0
+    assert not managed.requests and not managed.inbox.answers and not managed.inbox.visits
+    assert not managed.inbox.acked
+    capsys.readouterr()
+    assert invoke(managed, "status") == 0
+    pending = json.loads(capsys.readouterr().out)
+    assert pending["state"] == "pending" and pending["action"] == "assignment_time"
+    assert invoke(managed) != 0 and len(managed.connected) == 1
+    assert invoke(managed, "resolve", "--receipt", pending["receipt"]) == 0
+    assert not managed.requests and not managed.inbox.answers and not managed.inbox.acked
+    managed.inbox.items.append(Update(71, "Waiting before the switch", sent_at=stamp))
+    assert deliver(managed, 72, "New") == 0
+    assert managed.inbox.acked == [71, 72] and managed.inbox.visits == [72]
+    assert [r["prompt"] for r in managed.requests] == ["New"]
+
+
+@pytest.mark.parametrize("stamp", [0, None, True, "1699999999", 2**45])
+def test_managed_host_without_a_valid_assignment_time_must_stay_local(managed, stamp):
+    managed.view["assigned_at"] = stamp
+    assert invoke(managed) != 0
+    assert not managed.connected and not managed.requests
+
+
+def test_managed_ignored_update_needs_no_message_timestamp(managed):
+    managed.inbox.items.append(Update(73, None, sent_at=None))
+    assert invoke(managed) == 0
+    assert managed.inbox.acked == [73] and not managed.requests and not managed.inbox.answers
+
+
+def test_reassigned_inbox_holds_back_a_message_for_the_previous_role(managed, capsys):
+    assert deliver(managed, 74, "Accepted by first role") == 0
+    managed.view.update(generation="b" * 32, assigned_at=1700000010)
+    managed.inbox.items.append(Update(75, "Earlier", sent_at=1700000009))
+    assert invoke(managed) != 0
+    assert managed.inbox.acked == [74] and managed.inbox.visits == [74]
+    assert len(managed.requests) == len(managed.inbox.answers) == 1
+    capsys.readouterr()
+    assert invoke(managed, "status") == 0
+    assert json.loads(capsys.readouterr().out)["action"] == "assignment_time"

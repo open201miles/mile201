@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
 
 import httpx
 
+from mile201.blueprints import ROLE_SLOT
 from mile201.device_auth import TOKEN_PATTERN
-from mile201.telegram_receipt import Settings, journal, local_status, unique_fields
+from mile201.telegram_assignment import HEADER
+from mile201.telegram_receipt import MANAGED_SLOT, Settings, journal, local_status, unique_fields
 from mile201.telegram_receipt import exclusive as _exclusive
 
 _HELP = (
@@ -51,6 +55,8 @@ class Host:
     def __init__(self, client: httpx.Client, settings: Settings):
         self.client = client
         self.settings = settings
+        self.assigned = None
+        self.target = {HEADER: settings.binding} if settings.slot == MANAGED_SLOT else {}
 
     def request(self, method, path, *, status=200, **options):
         response = self.client.request(method, path, **options)
@@ -66,6 +72,34 @@ class Host:
             raise RuntimeError("settings_changed")
         if self.request("GET", "/api/device-auth/me").get("id") != self.settings.device_id:
             raise RuntimeError("different_device")
+        if not self.target:
+            return None
+        view = self.request("GET", "/api/slots", headers=self.target).get("telegram")
+        if (not isinstance(view, dict) or view.get("schema") != "mile201.telegram-assignment.v1"
+                or view.get("target_verified") is not True):
+            raise RuntimeError("unverified_interface")
+        state = view.get("state")
+        if state in ("paused", "unassigned", "unavailable") and self.assigned is None:
+            return state
+        selected = view.get("selected")
+        generation = view.get("generation")
+        if (state != "assigned" or not isinstance(selected, str) or not re.fullmatch("[0-9a-f]{64}", selected)
+                or not isinstance(generation, str) or not re.fullmatch("[0-9a-f]{32}", generation)):
+            raise RuntimeError("inactive_interface")
+        card, = [item for item in view["choices"] if item["fingerprint"] == selected]
+        slot = card["chat_slot_id"]
+        match = ROLE_SLOT.fullmatch(slot)
+        if (not match or card["agent_id"] != f"system-blueprint-{match[1]}"
+                or type(card["role_version"]) is not int or int(match[2]) != card["role_version"]):
+            raise RuntimeError("unverified_role")
+        assigned_at = view.get("assigned_at")
+        if type(assigned_at) is not int or not 0 < assigned_at <= time.time():
+            raise RuntimeError("unverified_assignment_time")
+        current = (generation, slot, selected, assigned_at)
+        if self.assigned is not None and current != self.assigned:
+            raise RuntimeError("interface_changed")
+        self.assigned = current
+        return None
 
     def create(self, detail):
         title = detail.splitlines()[0][:160].strip()
@@ -95,7 +129,7 @@ class Host:
         if action == "disabled":
             return "Diese Aktion ist für Telegram nicht freigegeben."
         if action == "help":
-            return _HELP
+            return _HELP.split("\n")[0] if self.target else _HELP
         if action == "new_chat":
             return "Neues Gespräch begonnen."
         if action == "create_task":
@@ -104,9 +138,19 @@ class Host:
             return self.tasks()
         if action != "chat":
             raise ValueError("unsupported_action")
-        data = self.request("POST", "/api/chat-control/chat", json={"prompt": detail, "chat_id": chat}, timeout=330)
+        body = {"prompt": detail, "chat_id": chat}
+        if self.target:
+            if not self.assigned:
+                raise RuntimeError("inactive_interface")
+            generation, slot, _, _ = self.assigned
+            # The journal owns the nonce. Reassigning even the same role opens a separate history.
+            nonce = hashlib.sha256(f"{generation}:{chat}".encode()).hexdigest()[:32]
+            body = {**body, "chat_id": f"slot:{slot}:{nonce}", "interface_assignment": generation}
+        data = self.request("POST", "/api/chat-control/chat", headers=self.target, json=body, timeout=330)
+        if self.target and data.get("interface_assignment") != generation:
+            raise RuntimeError("assignment_unconfirmed")
         result = data["answer"]
-        if not isinstance(result, str) or not result.strip() or data.get("chat_id") != chat:
+        if not isinstance(result, str) or not result.strip() or data.get("chat_id") != body["chat_id"]:
             raise RuntimeError("unverified_chat")
         return result
 
@@ -148,10 +192,13 @@ def _consume(host, inbox, receipt, *, allow_previous=True):
     item = inbox.receive()
     if item is None:
         return False
-    host.confirm()
+    if not host.target:
+        host.confirm()
     if not inbox.active:
         raise RuntimeError("connection_changed")
     if item.update_id == receipt.current()["last_update"]:
+        if host.target:
+            host.confirm()
         # The previous consumer stopped between the durable result and the next poll.
         if not allow_previous:
             raise RuntimeError("update_did_not_advance")
@@ -159,7 +206,17 @@ def _consume(host, inbox, receipt, *, allow_previous=True):
         # With --once the second poll still has to transmit the confirmed offset.
         return _consume(host, inbox, receipt, allow_previous=False)
     action, detail = _select(item.text, host.settings.permissions)
+    if host.target and action != "skip":
+        # Telegram timestamps have second precision. Backlog, even from the same
+        # second as a new choice, cannot safely be attributed to the new agent.
+        stamp = item.sent_at
+        if type(stamp) is not int or not host.assigned[3] < stamp <= time.time():
+            receipt.begin(item.update_id, "assignment_time")
+            raise RuntimeError("uncertain_assignment_time")
     chat, pending = receipt.begin(item.update_id, action)
+    if host.target:
+        # A change during receive leaves a durable pending item before any action or delivery.
+        host.confirm()
     if action != "skip":
         if action == "chat":
             inbox.typing(item)
@@ -179,23 +236,30 @@ def _consume(host, inbox, receipt, *, allow_previous=True):
 
 
 def _run(settings, args):
-    _provider()
     token = os.environ.get("MILE201_BRIDGE_DEVICE_TOKEN", "")
     bot_token = os.environ.get("MILE201_BRIDGE_BOT_TOKEN", "")
-    if not TOKEN_PATTERN.fullmatch(token) or not bot_token.strip():
+    if not TOKEN_PATTERN.fullmatch(token):
         raise ValueError("missing_configuration")
     with httpx.Client(
         base_url=f"http://127.0.0.1:{settings.port}", headers={"Authorization": "Bearer " + token},
         timeout=15, transport=_transport(), trust_env=False, follow_redirects=False,
     ) as client:
         host = Host(client, settings)
-        host.confirm()
+        idle = host.confirm()
+        if idle:
+            print(json.dumps({"state": idle, "telegram_contacted": False}))
+            return 0
+        _provider()
+        if not bot_token.strip():
+            raise ValueError("missing_configuration")
         if args.action == "check":
             print('{"state":"local_device_confirmed","telegram_contacted":false}')
             return 0
         with _exclusive(settings.directory), journal(settings, create=True) as receipt:
             if receipt.status()["state"] != "clear":
                 raise RuntimeError("unresolved_update")
+            if host.target:
+                host.confirm()
             inbox = _connect(settings)
             while True:
                 had_item = _consume(host, inbox, receipt)

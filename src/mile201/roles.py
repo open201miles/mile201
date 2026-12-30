@@ -195,7 +195,9 @@ class _PinnedGit:
         self._watchdog: threading.Timer | None = None
         self._trees: dict[str, dict[bytes, tuple[bytes, str]]] = {}
 
-    def read_root(self) -> None:
+    def read_root(self, *, require_head: bool = False) -> None:
+        if require_head and self._run("rev-parse", "--verify", "HEAD").decode("ascii").strip() != self._pin:
+            raise RoleUnavailable("role_binding_invalid")
         raw = self._read_object(self._pin, "commit", 256 * 1024)
         root = raw.split(b"\n", 1)[0].removeprefix(b"tree ").decode("ascii")
         if not SHA.fullmatch(root):
@@ -344,8 +346,36 @@ def _module_roles(workspace: Path, module_id: str, commit: str) -> list[dict]:
         return _bound_module_roles(source, module_id, commit)
 
 
-def _bound_module_roles(source: _PinnedGit, module_id: str, commit: str) -> list[dict]:
-    manifest = _read_document(source.text(MODULE_MANIFEST, limit=256 * 1024))
+def installed_public_manifest(workspace: Path, module_id: str) -> tuple[str, dict]:
+    """Bind the install receipt to the active checkout and to the exact committed public manifest."""
+    if not MODULE_ID.fullmatch(module_id) or workspace.resolve(strict=True) != workspace:
+        raise RoleUnavailable("role_binding_invalid")
+    transaction = _installed_transaction(workspace)
+    if _object_mapping(transaction.get("verify")).get("all_ok") is not True:
+        raise RoleUnavailable("role_binding_invalid")
+    revision = _installed_pins(workspace, transaction=transaction).get(module_id)
+    if revision is None:
+        raise RoleUnavailable("role_binding_missing")
+    folder = workspace / "modules" / module_id
+    _plain(folder.parent, directory=True)
+    _plain(folder, directory=True)
+    manifest = folder / MODULE_MANIFEST
+    _plain(manifest, directory=False)
+    limit = 256 * 1024
+    with manifest.open("rb") as stream:
+        active = stream.read(limit + 1)
+    if len(active) > limit:
+        raise RoleUnavailable("role_binding_invalid")
+    with closing(_PinnedGit(folder, module_id, revision)) as source:
+        source.read_root(require_head=True)
+        text = source.text(MODULE_MANIFEST, limit=limit)
+        if active.decode("utf-8").replace("\r\n", "\n") != text:
+            raise RoleUnavailable("role_binding_invalid")
+        return revision, _public_manifest(text, module_id)
+
+
+def _public_manifest(text: str, module_id: str) -> dict:
+    manifest = _read_document(text)
     authority = _object_mapping(manifest.get("source_of_truth"))
     if (
         manifest.get("schema") != MODULE_SCHEMA or manifest.get("id") != module_id
@@ -353,6 +383,11 @@ def _bound_module_roles(source: _PinnedGit, module_id: str, commit: str) -> list
         or authority.get("path") != "." or not _same_repository(authority.get("repository"), module_id)
     ):
         raise RoleUnavailable("role_manifest_not_public_bound")
+    return manifest
+
+
+def _bound_module_roles(source: _PinnedGit, module_id: str, commit: str) -> list[dict]:
+    manifest = _public_manifest(source.text(MODULE_MANIFEST, limit=256 * 1024), module_id)
     roles = manifest.get("roles", [])
     if not isinstance(roles, list) or len(roles) > 64:
         raise RoleUnavailable("role_manifest_invalid")

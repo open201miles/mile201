@@ -843,7 +843,7 @@ Ein eigener Bot kann Text an einen gekoppelten lokalen Host weitergeben. Diese F
 | `owner` | Positive Nummer des privaten Empfängerchats als Zeichenfolge. Sie muss der Absendernummer entsprechen. |
 | `bot_id` | Unabhängig geprüfte Botnummer als positive Ganzzahl |
 | `device_id` | Kennung des gekoppelten Geräts mit 32 kleinen Hexadezimalzeichen |
-| `slot` | `buddha_chat` für den allgemeinen Chat oder `module-role-<Nummer>-v<Version>` für eine eigene gespeicherte Rolle |
+| `slot` | `buddha_chat` für den allgemeinen Chat, `module-role-<Nummer>-v<Version>` für eine eigene gespeicherte Rolle oder `telegram_inbox` für die bestätigte Zuordnung am Gerät |
 | `permissions` | Liste der erlaubten Aktionen, zum Beispiel `["chat"]`. Erlaube `create_task` und `list_tasks` jeweils einzeln nach Bedarf. |
 
 3. Stelle die Zugangsdaten ausschließlich dem Prozess als `MILE201_BRIDGE_DEVICE_TOKEN` und `MILE201_BRIDGE_BOT_TOKEN` bereit. Halte sie aus Einstellungen, Argumenten und Protokollen heraus. Prüfe mit `mile201 telegram check --directory ORT` die lokale Einrichtung und das Gerät. Dabei entsteht kein Kontakt zu Telegram. Bot, Modell und Rollenwahl sind damit noch nicht bestätigt.
@@ -852,6 +852,32 @@ Ein eigener Bot kann Text an einen gekoppelten lokalen Host weitergeben. Diese F
 Text führt das private Gespräch fort. `/neu` beginnt ein neues. `/aufgabe Titel` erstellt eine gemeinsame Aufgabe, die auch andere Geräte sehen. Bei mehreren Zeilen bildet die erste Zeile den Titel. `/aufgaben` zeigt bis zu 15 Titel in Arbeit, in Prüfung oder offen. `/hilfe` erklärt die Befehle. Verwende die Befehle ohne Botnamen. Andere Schrägstrichbefehle starten keinen Chat.
 
 **Wenn die Bestätigung ausbleibt**, hält der Eingang an. `mile201 telegram status --directory ORT` zeigt bei `pending` die Aktion und einen lokalen Beleg. Prüfe in mile201 und im Privatchat, ob die Aufgabe oder Antwort bereits angekommen ist. Erst nach dieser Prüfung markiert `mile201 telegram resolve --directory ORT --receipt BELEG` die Zustellung als behandelt. Der nächste Start überspringt dieses Ereignis. Eine fehlende Aktion kannst du anschließend bewusst neu anfordern. Bewahre den privaten Ordner mit dem Beleg und der Gesprächskennung auf. Der Beleg enthält keine Nachrichtentexte. Das Gespräch selbst liegt im gerätegebundenen Chatverlauf von mile201.
+
+#### Privaten Eingang auf der Agentenseite zuordnen
+
+Setze für einen reinen Chat-Eingang `slot` auf `telegram_inbox` und `permissions` auf `["chat"]`.
+Gib dem Host mit `MILE201_TELEGRAM_DIRECTORY` den absoluten Pfad zu demselben privaten Ordner.
+Der Host prüft das gekoppelte Gerät, seinen lokalen Port, den Installationsbeleg und den installierten
+Git-Stand der öffentlichen Deklaration von `connectors`. Er benötigt außerdem den privaten Eingangsadapter,
+die Auswahlprüfung aus `agents-heart` und ein eingerichtetes lokales Chatmodell. Auf älteren Hosts und
+ohne bestätigte Modulquelle lässt sich diese Betriebsart nicht aktivieren.
+
+Öffne am selben gekoppelten Gerät **Agenten → Systemplätze → Privater Telegram-Eingang**.
+Wähle anhand der Kennung, der Rollenversion und des Profils einen Agenten. Bestätige und speichere die Wahl.
+Das ändert weder Rechte noch den laufenden Dienst. Mit **Zuordnung lösen** ruht der Eingang.
+Nur eingerichtete Agenten mit bestätigter Modulrolle stehen zur Wahl. Beim Einrichten wird keine Nachricht
+versendet. Ein Aufruf ohne aktive Zuordnung endet vor dem Kontakt mit Telegram. Starte den Vordergrundbefehl
+nach einer neuen Zuordnung erneut. Auch die erneute Wahl desselben Agenten beginnt einen getrennten Verlauf.
+Prüfe bei einer unterbrochenen Zustellung zuerst die offene Quittung. Kontonummern, Zugangsdaten und der
+private Pfad gehören nicht in die Eingabefelder der Oberfläche.
+
+Achte auf eine synchronisierte Uhr am Host. Eine wartende private Nachricht erreicht den gewählten Agenten
+nur, wenn sie nach der Sekunde der Bestätigung gesendet wurde. Bei älteren Nachrichten, derselben Sekunde
+oder einem Zeitpunkt in der Zukunft hält der Eingang an. Prüfe vor Ort mit
+`mile201 telegram status --directory ORT` die Quittung. Bei `assignment_time` hat der Eingang die Nachricht
+zurückgehalten. Es gab weder eine Tippanzeige noch eine Antwort oder einen Modellaufruf. Prüfe zunächst
+den ursprünglichen Chat. Mit `resolve` überspringst du diese Nachricht beim nächsten Abruf. Wenn sie noch
+wichtig ist, prüfe die Zuordnung und sende sie danach erneut.
 
 ### Eine private Telegram-Meldung zum nächsten Termin anfordern
 

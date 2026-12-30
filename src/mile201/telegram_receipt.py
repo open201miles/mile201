@@ -15,6 +15,7 @@ from pathlib import Path
 from mile201.blueprints import ROLE_SLOT
 from mile201.gui_chat import SLOT
 
+MANAGED_SLOT = "telegram_inbox"
 ACTIONS = ("chat", "create_task", "list_tasks")
 _HEX = re.compile("[0-9a-f]{32}")
 
@@ -62,7 +63,8 @@ class Settings:
             and type(settings.bot_id) is int and 0 < settings.bot_id < 2**52
             and isinstance(settings.owner, str) and re.fullmatch("[1-9][0-9]{0,15}", settings.owner)
             and int(settings.owner) < 2**52 and _HEX.fullmatch(settings.device_id)
-            and (settings.slot == SLOT or ROLE_SLOT.fullmatch(settings.slot))
+            and (settings.slot == SLOT or ROLE_SLOT.fullmatch(settings.slot)
+                 or (settings.slot == MANAGED_SLOT and rights == ("chat",)))
             and isinstance(data["permissions"], list) and rights and len(set(rights)) == len(rights)
             and set(rights) <= set(ACTIONS)
         ):
@@ -117,7 +119,7 @@ def journal(settings: Settings, *, create=False):
             raise ValueError("different_binding")
         if not (
             type(row["last_update"]) is int and 0 <= row["last_update"] < 2**52
-            and row["action"] in (*ACTIONS, "new_chat", "help", "disabled", "skip", "")
+            and row["action"] in (*ACTIONS, "new_chat", "help", "disabled", "skip", "assignment_time", "")
             and (row["pending"] == "" or _HEX.fullmatch(row["pending"]))
         ):
             raise ValueError("invalid_receipt")
