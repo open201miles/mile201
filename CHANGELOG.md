@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Return calendar export warnings from assistant-core in an optional response header alongside the original download.
+
 - Add local task and ticket reservations for paired IPv4 loopback devices. Schema 14 preserves the generation across release and expiry.
 - Filter text assignments for personal tasks before pagination. Keep a same-name agent separate.
 - Offer two independently granted, read-only views for local aggregate health data and a selected agenda with exports.

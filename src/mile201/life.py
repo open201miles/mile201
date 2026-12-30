@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timezone
@@ -196,8 +197,18 @@ def build_life_router(store: LifeStore) -> APIRouter:
         view: View = "month", day: Day = None, calendars: Calendars = "all",
         kind: Annotated[Literal["html", "pdf", "md", "txt", "ics"], Query(alias="format")] = "html",
     ) -> Response:
+        selected = day or date.today()
+        headers = {}
         with store.use() as life:
-            return Response(life.report(view, day or date.today(), kind, calendars), media_type=MEDIA[kind])
+            report = getattr(life, "report_with_warnings", None)
+            if callable(report):
+                data, warnings = report(view, selected, kind, calendars)
+                if warnings:
+                    # Keep the download unchanged. ASCII JSON preserves Unicode and escapes control characters.
+                    headers["X-Mile201-Report-Warnings"] = json.dumps(warnings, ensure_ascii=True, separators=(",", ":"))
+            else:
+                data = life.report(view, selected, kind, calendars)
+        return Response(data, media_type=MEDIA[kind], headers=headers)
 
     @router.post("/calendar/events", status_code=201)
     def create_event(body: EventBody) -> dict:

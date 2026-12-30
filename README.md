@@ -217,6 +217,12 @@ without a GUI distribution.
 On a paired device, use the signed-in workspace origin. Save the downloads locally and
 protect them like the calendar itself. These are manual transfers, without background sync.
 
+PDF exports can flag characters the built-in font cannot display. In that case,
+open the HTML report and print it to PDF from the browser. The response body
+remains the file. When the calendar library provides warnings, the
+`X-Mile201-Report-Warnings` response header carries them as a JSON array of strings.
+Older libraries still serve the file without this header.
+
 - For UpToday, save `/api/calendar/export?format=ics&view=month&date=2027-03-01`
   as an ICS file and use its calendar import. Choose your own date. Appointments
   keep their local wall time. A due routine is an all-day entry with a stable UID per

@@ -224,6 +224,12 @@ das Token bei Lese- und Schreibzugriffen und startet ausschließlich ohne GUI-Di
 Schütze die heruntergeladenen Dateien wie den Kalender selbst. Der Austausch erfolgt
 manuell und ohne Hintergrundabgleich.
 
+Beim PDF-Export meldet der Kalender Zeichen, die seine Schrift nicht darstellen kann.
+Öffne in diesem Fall den HTML-Bericht und drucke ihn im Browser als PDF.
+Der Download bleibt eine Datei. Wenn die Kalenderbibliothek Hinweise liefert,
+enthält der Antwortkopf `X-Mile201-Report-Warnings` eine JSON-Liste mit diesen Texten.
+Ältere Bibliotheken liefern weiterhin die Datei ohne diesen Antwortkopf.
+
 - Speichere für UpToday `/api/calendar/export?format=ics&view=month&date=2027-03-01`
   mit dem gewünschten Datum als ICS-Datei und nutze den Kalenderimport. Termine behalten
   ihre lokale Uhrzeit. Eine fällige Routine ist ein ganztägiger Eintrag mit fester Kennung
