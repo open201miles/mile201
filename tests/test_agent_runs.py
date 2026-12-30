@@ -404,8 +404,17 @@ def test_the_agent_list_names_the_current_the_last_and_the_next_task_and_a_run_c
             assert listed()["running"] is False and listed()["next_task"]["id"] == hung  # The task is open again.
 
             client.patch(f"{TASKS}/{hung}", headers=owner, json={"title": "First", "expected_version": _task_now(client, hung)["version"]})
-            second = _finished(client, owner, agent, _start(client, owner, agent, "s" * 32))
+            pending = _start(client, owner, agent, "s" * 32)
+            for _ in range(80):
+                if listed()["last_run"].get("model_phase") == "waiting":
+                    break
+                time.sleep(0.025)
+            else:
+                raise AssertionError("the new run did not wait for the stopped turn")
+            assert len(calls) == 1
             release.set()  # The stopped run answers late: neither its task nor the list may change.
+            second = _finished(client, owner, agent, pending)
+            assert len(calls) == 2 and calls[-1]["messages"][-1]["content"] == "First"
             time.sleep(0.5)
             assert client.post(stop, headers=owner).json()["execution"]["error_code"] == "agent_run_stopped"
             assert _task_now(client, hung)["status"] == "review" and _task_now(client, hung)["description"].count("---") == 2
@@ -686,6 +695,9 @@ def test_a_reassigned_running_task_stays_unavailable_for_leases_until_settled(wo
             current = _task_now(restarted, task)
             assert current["lease"]["state"] == "free"
             assert current["assignee"] == "Operator"
+            assert moved["status"] == "in_progress"
+            for key in ("version", "status", "metadata", "description", "updated_at"):
+                assert current[key] == moved[key]
             body["expected_version"] = current["version"]
             claim = restarted.post(url + "/lease", json=body).json()
             assert claim["fence"] == 1

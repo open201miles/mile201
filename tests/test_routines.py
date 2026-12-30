@@ -676,3 +676,57 @@ def test_a_schedule_whose_role_disappeared_produces_no_new_task(workspace):
         _round(client, seconds=901)
         assert _tasks(client) == [] and not calls
         assert _last(client)["reason_code"] == "agent_role_source_removed"
+
+@pytest.mark.parametrize("control", ["pause", "revise", "disable", "role", "lease"])
+def test_worker_admission_rechecks_the_current_authority_after_queueing(workspace, control, monkeypatch):
+    from mile201 import task_leases
+
+    with _host(workspace) as (client, owner, calls, _):
+        agent = _agent(client, owner)
+        runs = client.app.state.routines.runs
+        gate = runs.chat.turns
+        if control in ("pause", "revise"):
+            _schedule(client, owner, agent)
+        else:
+            assert _setup(client, owner, agent, auto_work=True).status_code == 200
+            _task(client, owner, "Morgenbriefing", f"system-blueprint-{agent}")
+        with gate.worker(runs.chat.active, "holding-model", timeout=1) as granted:
+            assert granted
+            if control in ("pause", "revise"):
+                _round(client, seconds=901)
+            else:
+                runs.work_once(threading.Event())
+            task, = _tasks(client)
+            for _ in range(80):
+                run = client.get(AGENTS).json()["agents"][0]["last_run"]
+                if run and run.get("model_phase") == "waiting":
+                    break
+                time.sleep(0.025)
+            else:
+                raise AssertionError("worker did not wait")
+            assert not calls and task["status"] == "in_progress"
+            if control in ("pause", "revise"):
+                url = f"{TRIGGERS}/{BRIEFING}"
+                changes = {"enabled": False} if control == "pause" else {"payload": {"title": "Changed", "text": "Updated"}}
+                assert client.put(url, json={"expected_version": 1, "changes": changes}).status_code == 200
+            elif control == "disable":
+                assert _setup(client, owner, agent, auto_work=False).status_code == 200
+            elif control == "role":
+                (workspace / "modules").rename(workspace / "withdrawn")
+            else:
+                # The public API already rejects claims while a worker holds the task.
+                # Exercise the last-line check independently of that upstream safeguard.
+                monkeypatch.setattr(task_leases, "reserved", lambda _conn, key: key == task["id"])
+        for _ in range(100):
+            summary = client.get("/api/agent-studio/runs").json()["runs"][0]
+            if summary["state"] != "running":
+                break
+            time.sleep(0.025)
+        assert not calls
+        assert summary["state"] == "blocked" and summary["run"] == run["generation"]
+        assert summary["next_attempt_at"] is None
+        assert summary["reason_code"] == {
+            "pause": "agent_schedule_inactive", "revise": "agent_schedule_inactive",
+            "disable": "agent_run_auto_disabled", "role": "agent_role_source_removed",
+            "lease": "agent_run_task_changed",
+        }[control]

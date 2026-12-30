@@ -64,6 +64,11 @@ def _lookup(conn, resource: str):
     return conn.execute("SELECT * FROM task_leases WHERE resource=?", (resource,)).fetchone()
 
 
+def reserved(conn, task_id: int) -> bool:
+    """A worker must never take a turn with an outstanding human reservation."""
+    return _active(_lookup(conn, str(task_id)), now())
+
+
 def _describe(row, resource: str, device: str, at: int, eligible: bool = True) -> dict:
     result = {"resource": resource, "state": "free" if eligible else "ineligible",
               "fence": row["fence"] if row else 0}

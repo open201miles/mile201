@@ -18,13 +18,16 @@ import re
 import sqlite3
 import threading
 import uuid
+from concurrent.futures import TimeoutError as TurnTimeout
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 from typing import Annotated, Callable
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from starlette.concurrency import run_in_threadpool
 
-from mile201 import role_dispatch
+from mile201 import role_dispatch, task_leases
 from mile201.agent_memory import AgentMemory
 from mile201.agent_profiles import _configuration_version
 from mile201.blueprints import MAX_ID, BlueprintStore, DeviceID, PathID, _body, _expected
@@ -80,6 +83,15 @@ class AmbiguousLegacyTaskList(ValueError):
     code = "agent_run_legacy_task_list_ambiguous"
 
 
+@dataclass(frozen=True)
+class _Claim:
+    """The authority to check again when this exact worker reaches the model."""
+
+    version: int
+    automatic: bool = False
+    schedule: tuple[str, int] | None = None
+
+
 class AgentRuns:
     def __init__(self, db: Mile201DB, store: BlueprintStore, chat: ChatProvider, memory: AgentMemory) -> None:
         self.db, self.store, self.chat, self.memory = db, store, chat, memory
@@ -118,6 +130,7 @@ class AgentRuns:
 
     def close(self) -> None:
         self._closing.set()
+        self.chat.turns.withdraw()
         with self._storing:
             self._storing.wait_for(lambda: not self._unstored, SETTLEMENT_GRACE_SECONDS)
         self._closed.set()
@@ -191,7 +204,7 @@ class AgentRuns:
 
     def _start(self, device: str, blueprint_id: int, request_id: str, *, expected: tuple | None = None,
                task_id: int | None = None, preview: tuple[int, int] | None = None) -> dict:
-        active = self.chat.active  # The run keeps this model even if the host's choice changes meanwhile.
+        active = self.chat.active  # Do not silently switch a queued task to a different provider.
         with self.store.transaction(write=True) as conn:
             blueprint = self.store.find(conn, device, blueprint_id=blueprint_id)
             prior = conn.execute("SELECT * FROM device_agent_runs WHERE blueprint_id=? AND start_request_id=?",
@@ -228,9 +241,14 @@ class AgentRuns:
                 raise HTTPException(409, "agent_next_task_changed")
             if task is None:
                 raise HTTPException(409, NO_TASK.format(names=f"system-blueprint-{blueprint_id}"))
-            if task_id is not None and (not self.scheduler or not self.scheduler.active_trigger(task["trigger_id"], blueprint_id)):
-                raise HTTPException(409, "agent_schedule_inactive")
+            schedule = None
+            if task_id is not None:
+                item = self.scheduler and self.scheduler.active_trigger(task["trigger_id"], blueprint_id)
+                if not item:
+                    raise HTTPException(409, "agent_schedule_inactive")
+                schedule = (task["trigger_id"], item["revision"])
             run = self._claim_run(conn, blueprint_id, request_id, task)
+            run["claim"] = _Claim(task["version"] + 1, schedule=schedule)
             if not self._commit_if_owner(conn):
                 raise HTTPException(409, WORKSPACE_BUSY)
         return self._launch(run, active, agent["blueprint_version"])
@@ -246,6 +264,9 @@ class AgentRuns:
             item["next_execution"] = {"backend": config.backend, "model": config.model} if config else None
             item["model_source"] = "host"
             item["pending_replies"] = 0
+            latest = item["last_run"]
+            if latest and latest["state"] == "running":
+                latest.update(self.chat.turns.phase(latest["generation"]))
         for generation, (agent, backend, model) in calls.items():
             item = own.get(agent)
             if item is None:
@@ -290,6 +311,7 @@ class AgentRuns:
                     return
                 try:
                     run = self._claim_run(conn, blueprint_id, uuid.uuid4().hex, task)
+                    run["claim"] = _Claim(task["version"] + 1, automatic=True)
                     if not self._commit_if_owner(conn, closing):
                         return
                 except sqlite3.OperationalError as exc:
@@ -350,7 +372,7 @@ class AgentRuns:
 
     def _launch(self, run: dict, active: ActiveChat, version: int) -> dict:
         try:
-            threading.Thread(target=self._execute, args=(run["generation"], active, version), daemon=True).start()
+            threading.Thread(target=self._execute, args=(run["generation"], active, version, run["claim"]), daemon=True).start()
         except RuntimeError:
             self._finish(run["generation"], "blocked", "agent_run_not_started", "Der Lauf konnte nicht gestartet werden.")
         return self._response(run)
@@ -446,7 +468,7 @@ class AgentRuns:
                 conn.execute("UPDATE device_agent_runs SET error_code=?, result=? WHERE generation=?",
                              (code, reason, row["generation"]))
                 note = {"run": row["generation"], "state": state, "error_code": code, "reason": reason}
-                self._revise(conn, row["id"], lambda task, row=row, note=note: {
+                self._revise(conn, row["id"], row["blueprint_id"], lambda task, row=row, note=note: {
                     "status": "blocked", "description": self._blocked(conn, row["blueprint_id"], task, note["reason"]),
                     "metadata": {**_metadata(task), "agent_run": note}})
             self._commit_if_owner(conn)
@@ -483,21 +505,57 @@ class AgentRuns:
         return tasks
 
     # -- the run -------------------------------------------------------------------------------------------
-    def _execute(self, generation: str, active: ActiveChat, version: int) -> None:
+    def _check_claim(self, conn, run, claim: _Claim):
+        profile = self.store.active_profile(conn, run["blueprint_id"])
+        if claim.automatic and not profile["auto_work"]:
+            raise HTTPException(409, "agent_run_auto_disabled")
+        if claim.schedule is not None:
+            trigger, revision = claim.schedule
+            actual = self.scheduler and self.scheduler.active_trigger(trigger, run["blueprint_id"])
+            if not actual or actual["revision"] != revision:
+                raise HTTPException(409, "agent_schedule_inactive")
+        task = conn.execute(
+            """SELECT 1 FROM tasks WHERE id=? AND version=? AND status='in_progress'
+               AND assignee_kind='agent' AND assignee=?""",
+            (run["task_id"], claim.version, f"system-blueprint-{run['blueprint_id']}"),
+        ).fetchone()
+        if not task or task_leases.reserved(conn, run["task_id"]):
+            raise HTTPException(409, "agent_run_task_changed")
+        return profile
+
+    def _execute(self, generation: str, active: ActiveChat, version: int, claim: _Claim) -> None:
+        if self._closing.is_set():
+            return
+        deadline = monotonic() + RUN_TIMEOUT_SECONDS
+        try:
+            with self.chat.turns.worker(active, generation, RUN_TIMEOUT_SECONDS) as granted:
+                if not granted or self._closing.is_set():
+                    return
+                result = self._run_turn(generation, active, version, claim, deadline)
+        except TurnTimeout:
+            result = ("blocked", "agent_run_model_wait_timeout", "Die Wartezeit auf das lokale Modell ist abgelaufen.")
+        except Exception:
+            result = ("blocked", "agent_run_model_wait_unavailable", "Der Modellzugriff ist fehlgeschlagen.")
+        if result is not None:
+            self._finish(generation, *result)
+
+    def _run_turn(self, generation: str, active: ActiveChat, version: int, claim: _Claim, deadline: float):
+        # Resolve task, role and private context only after admission. Nothing
+        # from a previous turn or another device is cached across this wait.
         state, code, text = "blocked", "agent_run_failed", "Der Lauf ist an einem internen Fehler gescheitert."
         name, protected = "Agent", False
         try:
             with self.store.transaction() as conn:
                 run = conn.execute("SELECT * FROM device_agent_runs WHERE generation=? AND state='running'",
                                    (generation,)).fetchone()
-                if not run:
+                if not run or not self.holds_workspace:
                     return
-                profile = self.store.active_profile(conn, run["blueprint_id"])
+                profile = self._check_claim(conn, run, claim)
                 if profile["blueprint_version"] != version:
                     raise HTTPException(409, "agent_profile_configuration_conflict")
                 snapshot = self.store.execution_snapshot(conn, profile["device_id"], run["blueprint_id"], version)
                 name = profile["display_name"] or snapshot["title"]
-                task = self.db.get_task(run["task_id"])
+                task = _row_to_task(conn.execute("SELECT * FROM tasks WHERE id=?", (run["task_id"],)).fetchone())
                 description, extra = task["description"], ""
                 if self.scheduled_context:
                     description, extra = self.scheduled_context(conn, run, profile, description)
@@ -534,7 +592,7 @@ class AgentRuns:
                             ).fetchone():
                                 ending = "interrupted"
                                 return None
-                            current = self.store.active_profile(conn, run["blueprint_id"])
+                            current = self._check_claim(conn, run, claim)
                             for key in ("device_id", "blueprint_version", "memory_mode", "allow_task_context"):
                                 if current[key] != profile[key]:
                                     raise HTTPException(409, "agent_profile_configuration_conflict")
@@ -543,6 +601,11 @@ class AgentRuns:
                                     "UPDATE device_agent_runs SET assignment_json=? WHERE generation=? AND state='running'",
                                     (json.dumps(assignment.evidence), generation),
                                 )
+                        if monotonic() >= deadline:
+                            raise asyncio.TimeoutError
+                        if self.chat.active is not active:
+                            raise HTTPException(409, "agent_run_model_wait_unavailable")
+                        self.chat.turns.confirm(generation)
                         with self._calls_lock:
                             self._calls[generation] = (run["blueprint_id"], active.config.backend, active.config.model)
                         try:
@@ -566,7 +629,7 @@ class AgentRuns:
                         if assignment:
                             assignment.close(ending)
 
-                result = asyncio.run(asyncio.wait_for(ask_if_running(), RUN_TIMEOUT_SECONDS))
+                result = asyncio.run(asyncio.wait_for(ask_if_running(), max(0.0, deadline - monotonic())))
                 if result is None:
                     return
                 if result.ok:
@@ -583,6 +646,16 @@ class AgentRuns:
         except asyncio.TimeoutError:
             code, text = "agent_run_timeout", "Das lokale Modell hat nicht rechtzeitig geantwortet."
         except HTTPException as exc:
+            if exc.detail == "agent_run_model_wait_unavailable":
+                code, text = exc.detail, "Das lokale Modell wurde geändert. Prüfe den Auftrag vor dem Neustart."
+            if exc.detail == "agent_schedule_inactive":
+                code, text = exc.detail, "Der Zeitplan wurde geändert oder pausiert. Prüfe den Auftrag."
+            if exc.detail == "agent_run_auto_disabled":
+                code, text = exc.detail, "Die automatische Bearbeitung wurde ausgeschaltet. Prüfe den Auftrag."
+            if exc.detail in ("agent_profile_configuration_conflict", "blueprint_not_found"):
+                code, text = "agent_run_binding_changed", "Das Gerät oder die Rolle ist nicht mehr gültig. Prüfe den Auftrag."
+            if exc.detail == "agent_run_task_changed":
+                code, text = exc.detail, "Die Aufgabe oder ihre Zuordnung hat sich geändert. Prüfe den Auftrag vor dem Neustart."
             if str(exc.detail).startswith("agent_role_source_"):
                 code, text = exc.detail, "Prüfe die Quelle und Version der Rolle, bevor du den Agenten erneut startest."
             if exc.detail == "agent_role_dispatch_unavailable":
@@ -593,7 +666,7 @@ class AgentRuns:
                 code, text = "agent_run_memory_unavailable", "Die Merksätze des Agenten waren nicht lesbar."
         except Exception:  # The run must end in a state a person can see, whatever went wrong.
             pass
-        self._finish(generation, state, code, text, name, protected)
+        return state, code, text, name, protected
 
     def _finish(self, *result) -> None:
         def attempt() -> None:  # The lock is free between two attempts: a person can stop the run meanwhile.
@@ -614,7 +687,13 @@ class AgentRuns:
                 protected: bool = False) -> None:
         private = protected and state == "completed"
 
-        def settle(task: dict) -> dict:
+        def settle(task: dict) -> dict | None:
+            if code in {"agent_run_task_changed", "agent_run_auto_disabled", "agent_schedule_inactive",
+                        "agent_run_model_wait_timeout", "agent_run_model_wait_unavailable", "agent_run_binding_changed"}:
+                # Never rewrite a new owner's task or append a response to a changed prompt.
+                if task["status"] != "in_progress":
+                    return None
+                return {"status": "blocked"}
             body = text if state == "completed" else f"Blockiert: {text}"
             if private:  # The model can quote any part of its input. Never publish that answer on the shared board.
                 body = "Die Antwort ist im Laufbeleg des Geräts verfügbar, das diesen Agenten eingerichtet hat."
@@ -645,7 +724,7 @@ class AgentRuns:
                     text = f"{text} {run['attempts']} Versuche."
                 self._close(conn, generation, state, code, text)
                 retry, _ = self._next_attempt(conn, run["task_id"])
-                self._revise(conn, run["task_id"], settle)
+                self._revise(conn, run["task_id"], run["blueprint_id"], settle)
             if self._closed.is_set():
                 conn.rollback()
 
@@ -653,9 +732,16 @@ class AgentRuns:
         conn.execute("UPDATE device_agent_runs SET state=?, error_code=?, result=?, finished_at=? "
                      "WHERE generation=? AND state='running'", (state, code, result, _utc_now(), generation))
 
-    def _revise(self, conn, task_id: int, change) -> None:
-        row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-        changes = change(_row_to_task(row)) if row else None
+    def _revise(self, conn, task_id: int, blueprint_id: int, change) -> None:
+        # A run keeps its own receipt. A change of owner, even without a status
+        # change, ends its right to edit the task on stop, recovery or settlement.
+        row = conn.execute(
+            "SELECT * FROM tasks WHERE id=? AND assignee_kind='agent' AND assignee=?",
+            (task_id, f"system-blueprint-{blueprint_id}"),
+        ).fetchone()
+        if row is None or task_leases.reserved(conn, task_id):
+            return
+        changes = change(_row_to_task(row))
         if changes is not None:
             self.db.update_task(task_id, _connection=conn, **changes)
 
@@ -692,7 +778,7 @@ class AgentRuns:
                             (run["generation"],)).fetchone():
                 self._close(conn, run["generation"], "interrupted", code, text)
                 retry, in_vain = self._next_attempt(conn, run["task_id"])
-                self._revise(conn, run["task_id"], reopen)
+                self._revise(conn, run["task_id"], run["blueprint_id"], reopen)
 
     def stop(self, device: str, blueprint_id: int, generation: str) -> dict:
         """End a run now and do not repeat it. The model may go on for a while, but its late answer is dropped."""
@@ -702,6 +788,7 @@ class AgentRuns:
                 self._cancel_retry(run)
             elif not self._closing.is_set():
                 self._interrupt(run, "agent_run_stopped", "Der Lauf wurde angehalten.")
+                self.chat.turns.withdraw(generation)
         return self.read(device, blueprint_id, generation)
 
     def _cancel_retry(self, run) -> None:
@@ -716,7 +803,8 @@ class AgentRuns:
                 (run["generation"], *TEMPORARY, run["task_id"], run["task_id"])).rowcount
             if changed:
                 note = {"run": run["generation"], "state": "interrupted", "error_code": "agent_run_stopped"}
-                self._revise(conn, run["task_id"], lambda task: {"metadata": {**_metadata(task), "agent_run": note}})
+                self._revise(conn, run["task_id"], run["blueprint_id"],
+                             lambda task: {"metadata": {**_metadata(task), "agent_run": note}})
 
     # -- what the GUI reads --------------------------------------------------------------------------------
     def mark_runs(self, device: str | None, tasks: list[dict]) -> None:
@@ -787,6 +875,7 @@ class AgentRuns:
             "task_title": row["task_title"], "task_status": row["task_status"], "state": row["state"],
             "reason_code": row["error_code"], "started_at": row["started_at"], "ended_at": row["finished_at"],
             "attempt": row["attempt"], "next_attempt_at": next_attempt(row),
+            **(self.chat.turns.phase(row["generation"]) if row["state"] == "running" else {}),
             **(role_dispatch.receipt(row["assignment_json"]) if row["own"] else {}),
         } for row in rows[:limit]], "has_more": len(rows) > limit}
 
@@ -800,14 +889,14 @@ class AgentRuns:
                 "status": "running" if row["running"] else "configured" if reason else "ready", "reason_code": reason,
                 "auto_work": bool(row["auto_work"]), "own": bool(row["own"])}
 
-    @staticmethod
-    def _response(run) -> dict:
+    def _response(self, run) -> dict:
         terminal = run["state"] != "running"
         return {"success": True, "runtime_verified": True, "execution": {
             "schema": RUN_SCHEMA, "worker_id": f"system-blueprint-{run['blueprint_id']}",
             "start_request_id": run["start_request_id"], "service_instance": run["service_instance"],
             "generation": run["generation"], "state": run["state"], "error_code": run["error_code"],
             "task_id": run["task_id"], "terminal": terminal, "worker_thread_started": True,
+            **({} if terminal else self.chat.turns.phase(run["generation"])),
         }}
 
     def read(self, device: str, blueprint_id: int, generation: str) -> dict:

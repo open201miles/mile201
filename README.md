@@ -559,6 +559,26 @@ Setting `execution.auto_work: false` stops new claims. The existing stop action 
 run. Scheduled tasks stay with their triggers, and open tasks with a run receipt can be started manually at any time.
 Tasks are shared across paired devices, so any paired device can assign one to an enabled agent, and interrupted tasks stay open for manual restart.
 
+**When chat and a worker need the same local model**
+
+The host gives the local model to one request at a time. An active model call
+finishes first. When a worker is waiting, at most three more foreground calls
+can go first with the bundled chat policy. Older modules use arrival order.
+Shortening a long conversation and answering the user are separate calls.
+The host checks access and the selected model before each one. Resetting the
+model cancels pending use of that selection, even if you pick it again.
+Saving the reply holds back the next message in that conversation only.
+
+The task keeps its run ID, progress and five-minute budget while it waits.
+A running receipt can include `model_phase`. The value `waiting` indicates a
+queued worker and `resumed` indicates that the same run passed its checks
+and can now use the model. The host checks the task version, assignee,
+reservation, role and device permissions again. Automatic claims also depend on
+the same active schedule revision or continued permission for automatic work.
+If the task changed or the wait timed out, check the reason on the receipt
+before starting another run. After a handoff, the previous agent may finish
+its own run but cannot change the new owner's task, even on stop or restart.
+
 **Automatic retries:** If the model did not answer, timed out or the host stopped during the run, the host tries the same task
 again after 1, 5 and 30 minutes, 2 hours and 6 hours. This applies to agents with automatic work and to the last
 appointment of an active schedule. In between the task stays `open` with its text unchanged, and

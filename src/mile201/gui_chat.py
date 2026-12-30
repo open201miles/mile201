@@ -11,8 +11,9 @@ import sqlite3
 import ssl
 from contextlib import closing
 from dataclasses import dataclass
-from typing import Any, Callable, Literal
+from typing import Any, Awaitable, Callable, Literal
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -23,6 +24,7 @@ from mile201.adapters import AdapterRegistry
 from mile201.blueprints import ROLE_SLOT, BlueprintStore
 from mile201.db import Mile201DB
 from mile201.device_auth import LOOPBACK_HOSTS, authenticate_device, device_session_id, request_device_id
+from mile201.model_turns import ModelTurns
 from mile201.role_composition import DYNAMIC_SLOT, compose, dynamic_chat
 
 SLOT = "buddha_chat"  # Default slot in the shared GUI's chat page.
@@ -158,7 +160,7 @@ class LoopbackModel:
 
 @dataclass(frozen=True)
 class ActiveChat:
-    """The local chat model as one request sees it. A change during that request does not reach it."""
+    """Provider snapshot. Replacement invalidates a waiter, never an in-flight call."""
 
     config: GuiChatConfig | None
     unavailable: str | None
@@ -167,6 +169,29 @@ class ActiveChat:
     @property
     def provider(self) -> LoopbackModel | None:
         return LoopbackModel(self.config) if self.config and self.unavailable is None else None
+
+
+class _ForegroundModel(LoopbackModel):
+    """Claim the provider for one call, including calls made to shorten a long history."""
+
+    def __init__(self, selection: ActiveChat, turns: ModelTurns, confirm: Callable[[], Awaitable[None]]) -> None:
+        assert selection.config is not None
+        super().__init__(selection.config)
+        self.selection, self.turns, self.confirm = selection, turns, confirm
+        self.denied: HTTPException | None = None
+
+    async def chat(self, *args, **kwargs) -> dict[str, Any]:
+        # The runtime may treat a failed summary as optional. A denied call
+        # must also prevent a subsequent completion and retain its HTTP reason.
+        if self.denied is not None:
+            raise self.denied
+        async with self.turns.foreground(self.selection):
+            try:
+                await self.confirm()
+            except HTTPException as exc:
+                self.denied = exc
+                raise
+            return await super().chat(*args, **kwargs)
 
 
 class ChatProvider:
@@ -178,6 +203,7 @@ class ChatProvider:
     ) -> None:
         self.db, self.adapters, self.fixed = db, adapters, command_line is not None
         self._local_auth = device_auth or len((auth_token or "").strip()) >= 32
+        self.turns = ModelTurns()
         self.use(command_line or self._saved())
 
     def _saved(self) -> GuiChatConfig | None:
@@ -206,6 +232,14 @@ class ChatProvider:
     def save(self, config: GuiChatConfig | None) -> None:
         self.db.set_kv(SAVED_PROVIDER, {"backend": config.backend, "model": config.model} if config else None)
         self.use(config)
+
+    def confirm_selection(self, snapshot: ActiveChat) -> None:
+        # A reset followed by choosing the same model is a new selection too.
+        current = self.active
+        if current is not snapshot:
+            if current.unavailable:
+                raise HTTPException(503, current.unavailable)
+            raise HTTPException(409, "gui_chat_binding_changed")
 
     def require_editable(self) -> None:
         if self.fixed:
@@ -313,6 +347,10 @@ def build_gui_chat_router(
     blueprints: BlueprintStore | None = None,
 ) -> APIRouter:
     token = (auth_token or "").strip()
+
+    # Keep one conversation ordered through history save without occupying the
+    # model. Completed conversations leave no permanent lock or session index.
+    conversations: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     def binding_for(config: GuiChatConfig) -> str:
         """Whose chat a stored turn is. A paired device and a role version are part of the stored chat ID already."""
@@ -483,6 +521,12 @@ def build_gui_chat_router(
             raise HTTPException(409, reason)
 
         stored_id = device_session_id(request, body.chat_id)
+        async with conversations.setdefault(stored_id, asyncio.Lock()):
+            chat_provider.confirm_selection(active)
+            return await admitted_chat(request, body, slot, role, active, stored_id)
+
+    async def admitted_chat(request: Request, body: GuiChatRequest, slot: str,
+                            role: dict[str, Any] | None, active: ActiveChat, stored_id: str) -> dict[str, Any]:
         binding = binding_for(active.config)
         turns = await run_in_threadpool(read_history, stored_id, binding)
         history = [
@@ -501,11 +545,18 @@ def build_gui_chat_router(
                 role_dispatch.appoint, role["snapshot"], route, active.config, body.prompt,
                 agent=slot, task="chat", session=body.chat_id,
             )
+        async def confirm_call() -> None:
+            if await request.is_disconnected():
+                raise HTTPException(409, "gui_chat_disconnected")
+            await run_in_threadpool(confirm_access, request, slot, role)
+            chat_provider.confirm_selection(active)
+
         ending = "interrupted"
         try:
-            await run_in_threadpool(confirm_access, request, slot, role)
-            ending = "error"
-            result = await ask_model(active.module, active.provider, persona, body.prompt, body.chat_id, history)
+            provider = _ForegroundModel(active, chat_provider.turns, confirm_call)
+            result = await ask_model(active.module, provider, persona, body.prompt, body.chat_id, history)
+            if provider.denied is not None:
+                raise provider.denied
             ending = "completed" if result.ok else "error"
         except asyncio.CancelledError:
             ending = "interrupted"
