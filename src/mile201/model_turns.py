@@ -25,7 +25,7 @@ class _Turn:
 
 
 class ModelTurns:
-    """One admission per local chat turn, including any history compaction.
+    """One admission per provider call. History compaction yields before the answer.
 
     The agent runs on a worker thread. GUI chat uses an event loop. Neither
     holds a database transaction while waiting. A stop withdraws a waiter

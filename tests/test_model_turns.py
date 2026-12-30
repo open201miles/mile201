@@ -183,3 +183,185 @@ def test_queue_deadline_preserves_changed_assignment_and_never_automatically_rep
             assert current["version"] == moved["version"] and current["description"] == moved["description"]
         else:
             assert current["status"] == "blocked" and not current["description"]
+
+
+@pytest.mark.parametrize("waiting", ["chat", "agent"])
+@pytest.mark.parametrize("restore", [False, True])
+def test_waiting_cannot_use_reset_provider(workspace, monkeypatch, waiting, restore):
+    import threading
+
+    from mile201 import gui_chat
+    from mile201.model_turns import ModelTurns
+
+    joined = threading.Event()
+    real = ModelTurns._join
+
+    def track(self, active, generation):
+        turn = real(self, active, generation)
+        if turn.waited:
+            joined.set()
+        return turn
+
+    monkeypatch.setattr(ModelTurns, "_join", track)
+    with model_server() as (config, calls, release), local_client(_app(workspace, None)) as client:
+        monkeypatch.setitem(gui_chat.DEFAULT_URLS, "ollama", config.base_url)
+        monkeypatch.setitem(gui_chat.DEFAULT_URLS, "lmstudio", "http://127.0.0.1:9/v1")
+        owner = device_headers(client)
+        client.headers.update(owner)
+        url = "/api/chat-provider"
+        choice = {"backend": "ollama", "model": "test-model"}
+        assert client.put(url, json=choice).json()["available"]
+        agent = _agent(client, owner)
+        task = _task(client, owner, "Worker" if waiting == "agent" else "HANG current worker", f"system-blueprint-{agent}")
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                if waiting == "chat":
+                    started = _start(client, owner, agent)
+                    _model_busy(calls, 1)
+                    chat = pool.submit(client.post, CHAT, json={"chat_id": CHAT_ID, "prompt": "Queued"})
+                else:
+                    chat = pool.submit(client.post, CHAT, json={"chat_id": CHAT_ID, "prompt": "HANG foreground"})
+                    _model_busy(calls, 1)
+                    started = _start(client, owner, agent)
+                assert joined.wait(4) and len(calls) == 1
+                assert client.delete(url).json()["selected"] is None
+                if restore:
+                    assert client.put(url, json=choice).json()["available"]
+            finally:
+                release.set()
+            reply = chat.result(8)
+        run = _finished(client, owner, agent, started)["execution"]
+        assert len(calls) == 1
+        if waiting == "chat":
+            assert run["state"] == "completed"
+            assert reply.status_code == (409 if restore else 503)
+            assert reply.json()["detail"] == ("gui_chat_binding_changed" if restore else "gui_chat_provider_not_configured")
+        else:
+            assert reply.status_code == 200 and run["state"] == "blocked"
+            assert run["error_code"] == "agent_run_model_wait_unavailable"
+            assert _task_now(client, task)["status"] == "blocked"
+
+
+def test_stop_while_queued_leaves_a_handoff_in_progress(workspace):
+    with model_server() as (config, calls, release), local_client(_app(workspace, config)) as client:
+        owner = device_headers(client)
+        client.headers.update(owner)
+        agent = _agent(client, owner)
+        task = _task(client, owner, "Worker", f"system-blueprint-{agent}")
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                chat = pool.submit(client.post, CHAT, json={"chat_id": CHAT_ID, "prompt": "HANG foreground"})
+                _model_busy(calls, 1)
+                started = _start(client, owner, agent)
+                generation = started.json()["execution"]["generation"]
+                url = f"{BLUEPRINTS}/{agent}/runs/{generation}"
+                assert _phase(client, url, "waiting") == generation
+                saved = client.patch(f"{TASKS}/{task}", json={"assignee": "Operator", "assignee_kind": "text"}).json()["task"]
+                assert saved["status"] == "in_progress"
+                assert client.post(url + "/stop").json()["execution"]["state"] == "interrupted"
+            finally:
+                release.set()
+            assert chat.result(8).status_code == 200
+        assert len(calls) == 1
+        current = _task_now(client, task)
+        for key in ("version", "status", "assignee", "metadata", "description", "updated_at"):
+            assert current[key] == saved[key]
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_history_compaction_yields_between_calls_and_rechecks_provider(workspace, monkeypatch, reset):
+    import threading
+
+    from miles201_chat import ChatRuntime
+
+    from mile201 import gui_chat
+    from mile201.model_turns import ModelTurns
+
+    # Short history, same summarization and HTTP path as a long conversation.
+    monkeypatch.setattr(ChatRuntime, "MAX_MESSAGES", 6)
+    summarizing, other_waiting, advance = threading.Event(), threading.Event(), threading.Event()
+    real_chat, real_join = gui_chat.LoopbackModel.chat, ModelTurns._join
+
+    def track(self, active, generation):
+        turn = real_join(self, active, generation)
+        if turn.waited:
+            other_waiting.set()
+        return turn
+
+    async def hold_summary(self, messages, *args, **kwargs):
+        if len(messages) == 2 and "User: first" in messages[-1]["content"]:
+            summarizing.set()
+            assert await asyncio.to_thread(advance.wait, 8)
+        return await real_chat(self, messages, *args, **kwargs)
+
+    monkeypatch.setattr(ModelTurns, "_join", track)
+    monkeypatch.setattr(gui_chat.LoopbackModel, "chat", hold_summary)
+    with model_server() as (config, calls, _), local_client(_app(workspace, None)) as client:
+        monkeypatch.setitem(gui_chat.DEFAULT_URLS, "ollama", config.base_url)
+        monkeypatch.setitem(gui_chat.DEFAULT_URLS, "lmstudio", "http://127.0.0.1:9/v1")
+        client.headers.update(device_headers(client))
+        url = "/api/chat-provider"
+        assert client.put(url, json={"backend": "ollama", "model": "test-model"}).json()["available"]
+        for prompt in ("first", "second", "third"):
+            assert client.post(CHAT, json={"chat_id": CHAT_ID, "prompt": prompt}).status_code == 200
+        other_id = "slot:buddha_chat:" + "7" * 32
+        assert CHAT_ID != other_id
+        with ThreadPoolExecutor(2) as pool:
+            try:
+                current = pool.submit(client.post, CHAT, json={"chat_id": CHAT_ID, "prompt": "fourth"})
+                assert summarizing.wait(5)
+                second = pool.submit(client.post, CHAT, json={"chat_id": other_id, "prompt": "other"})
+                assert other_waiting.wait(5)
+                if reset:
+                    assert client.delete(url).json()["selected"] is None
+            finally:
+                advance.set()
+            one, two = current.result(8), second.result(8)
+        observed = [body["messages"][-1]["content"] for body in calls[4:]]
+        assert observed == ([] if reset else ["other", "fourth"])
+        assert one.status_code == two.status_code == (503 if reset else 200)
+        if not reset:
+            assert "first" not in str(calls[4]["messages"])
+            assert "other" not in str(calls[5]["messages"])
+            assert "third" in str(calls[5]["messages"])
+
+def test_slow_save_serializes_only_the_same_conversation(workspace, monkeypatch):
+    import threading
+
+    from mile201 import gui_chat
+
+    saving, queued, proceed = threading.Event(), threading.Event(), threading.Event()
+    real_save = gui_chat.Mile201DB.save_gui_chat_turn
+    real_key = gui_chat.device_session_id
+
+    def hold_save(db, stored_id, sequence, binding, prompt, answer):
+        if prompt == "First":
+            saving.set()
+            assert proceed.wait(10)
+        return real_save(db, stored_id, sequence, binding, prompt, answer)
+
+    def session_key(request, chat_id):
+        if chat_id == CHAT_ID and saving.is_set():
+            queued.set()
+        return real_key(request, chat_id)
+
+    monkeypatch.setattr(gui_chat.Mile201DB, "save_gui_chat_turn", hold_save)
+    monkeypatch.setattr(gui_chat, "device_session_id", session_key)
+    with model_server() as (config, calls, _), local_client(_app(workspace, config)) as client:
+        client.headers.update(device_headers(client))
+        other = "slot:buddha_chat:" + "6" * 32
+        assert CHAT_ID != other
+        with ThreadPoolExecutor(3) as pool:
+            try:
+                first = pool.submit(client.post, CHAT, json={"chat_id": CHAT_ID, "prompt": "First"})
+                assert saving.wait(5)
+                second = pool.submit(client.post, CHAT, json={"chat_id": CHAT_ID, "prompt": "Second"})
+                assert queued.wait(5)
+                peer = pool.submit(client.post, CHAT, json={"chat_id": other, "prompt": "Unrelated"})
+                assert peer.result(5).status_code == 200 and not second.done()
+                assert len(calls) == 2 and "First" not in str(calls[1]["messages"])
+            finally:
+                proceed.set()
+            assert first.result(8).status_code == second.result(8).status_code == 200
+        assert len(calls) == 3
+        assert [x["content"] for x in calls[-1]["messages"][-3:]] == ["First", "Antwort auf: First", "Second"]

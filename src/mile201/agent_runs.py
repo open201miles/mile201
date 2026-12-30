@@ -204,7 +204,7 @@ class AgentRuns:
 
     def _start(self, device: str, blueprint_id: int, request_id: str, *, expected: tuple | None = None,
                task_id: int | None = None, preview: tuple[int, int] | None = None) -> dict:
-        active = self.chat.active  # The run keeps this model even if the host's choice changes meanwhile.
+        active = self.chat.active  # Do not silently switch a queued task to a different provider.
         with self.store.transaction(write=True) as conn:
             blueprint = self.store.find(conn, device, blueprint_id=blueprint_id)
             prior = conn.execute("SELECT * FROM device_agent_runs WHERE blueprint_id=? AND start_request_id=?",
@@ -468,7 +468,7 @@ class AgentRuns:
                 conn.execute("UPDATE device_agent_runs SET error_code=?, result=? WHERE generation=?",
                              (code, reason, row["generation"]))
                 note = {"run": row["generation"], "state": state, "error_code": code, "reason": reason}
-                self._revise(conn, row["id"], lambda task, row=row, note=note: {
+                self._revise(conn, row["id"], row["blueprint_id"], lambda task, row=row, note=note: {
                     "status": "blocked", "description": self._blocked(conn, row["blueprint_id"], task, note["reason"]),
                     "metadata": {**_metadata(task), "agent_run": note}})
             self._commit_if_owner(conn)
@@ -603,6 +603,8 @@ class AgentRuns:
                                 )
                         if monotonic() >= deadline:
                             raise asyncio.TimeoutError
+                        if self.chat.active is not active:
+                            raise HTTPException(409, "agent_run_model_wait_unavailable")
                         self.chat.turns.confirm(generation)
                         with self._calls_lock:
                             self._calls[generation] = (run["blueprint_id"], active.config.backend, active.config.model)
@@ -644,6 +646,8 @@ class AgentRuns:
         except asyncio.TimeoutError:
             code, text = "agent_run_timeout", "Das lokale Modell hat nicht rechtzeitig geantwortet."
         except HTTPException as exc:
+            if exc.detail == "agent_run_model_wait_unavailable":
+                code, text = exc.detail, "Das lokale Modell wurde geändert. Prüfe den Auftrag vor dem Neustart."
             if exc.detail == "agent_schedule_inactive":
                 code, text = exc.detail, "Der Zeitplan wurde geändert oder pausiert. Prüfe den Auftrag."
             if exc.detail == "agent_run_auto_disabled":
@@ -687,9 +691,7 @@ class AgentRuns:
             if code in {"agent_run_task_changed", "agent_run_auto_disabled", "agent_schedule_inactive",
                         "agent_run_model_wait_timeout", "agent_run_model_wait_unavailable", "agent_run_binding_changed"}:
                 # Never rewrite a new owner's task or append a response to a changed prompt.
-                if (task["status"] != "in_progress" or task["assignee_kind"] != "agent"
-                        or task["assignee"] != f"system-blueprint-{run['blueprint_id']}"
-                        or task_leases.reserved(conn, task["id"])):
+                if task["status"] != "in_progress":
                     return None
                 return {"status": "blocked"}
             body = text if state == "completed" else f"Blockiert: {text}"
@@ -722,7 +724,7 @@ class AgentRuns:
                     text = f"{text} {run['attempts']} Versuche."
                 self._close(conn, generation, state, code, text)
                 retry, _ = self._next_attempt(conn, run["task_id"])
-                self._revise(conn, run["task_id"], settle)
+                self._revise(conn, run["task_id"], run["blueprint_id"], settle)
             if self._closed.is_set():
                 conn.rollback()
 
@@ -730,9 +732,16 @@ class AgentRuns:
         conn.execute("UPDATE device_agent_runs SET state=?, error_code=?, result=?, finished_at=? "
                      "WHERE generation=? AND state='running'", (state, code, result, _utc_now(), generation))
 
-    def _revise(self, conn, task_id: int, change) -> None:
-        row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-        changes = change(_row_to_task(row)) if row else None
+    def _revise(self, conn, task_id: int, blueprint_id: int, change) -> None:
+        # A run keeps its own receipt. A change of owner, even without a status
+        # change, ends its right to edit the task on stop, recovery or settlement.
+        row = conn.execute(
+            "SELECT * FROM tasks WHERE id=? AND assignee_kind='agent' AND assignee=?",
+            (task_id, f"system-blueprint-{blueprint_id}"),
+        ).fetchone()
+        if row is None or task_leases.reserved(conn, task_id):
+            return
+        changes = change(_row_to_task(row))
         if changes is not None:
             self.db.update_task(task_id, _connection=conn, **changes)
 
@@ -769,7 +778,7 @@ class AgentRuns:
                             (run["generation"],)).fetchone():
                 self._close(conn, run["generation"], "interrupted", code, text)
                 retry, in_vain = self._next_attempt(conn, run["task_id"])
-                self._revise(conn, run["task_id"], reopen)
+                self._revise(conn, run["task_id"], run["blueprint_id"], reopen)
 
     def stop(self, device: str, blueprint_id: int, generation: str) -> dict:
         """End a run now and do not repeat it. The model may go on for a while, but its late answer is dropped."""
@@ -794,7 +803,8 @@ class AgentRuns:
                 (run["generation"], *TEMPORARY, run["task_id"], run["task_id"])).rowcount
             if changed:
                 note = {"run": run["generation"], "state": "interrupted", "error_code": "agent_run_stopped"}
-                self._revise(conn, run["task_id"], lambda task: {"metadata": {**_metadata(task), "agent_run": note}})
+                self._revise(conn, run["task_id"], run["blueprint_id"],
+                             lambda task: {"metadata": {**_metadata(task), "agent_run": note}})
 
     # -- what the GUI reads --------------------------------------------------------------------------------
     def mark_runs(self, device: str | None, tasks: list[dict]) -> None:

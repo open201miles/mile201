@@ -56,6 +56,7 @@ def test_stop_during_prompt_preparation_skips_the_model(claimed_run, monkeypatch
     runs.memory = SimpleNamespace(prompt=prompt)
     monkeypatch.setattr(agent_runs, "ask_model", model)
     active = ActiveChat(None, None, SimpleNamespace(ChatRuntime=SimpleNamespace(MAX_CONTEXT_CHARS=4000)))
+    runs.chat.active = active
     runs._execute(generation, active, 1, agent_runs._Claim(2))
     assert calls == []
     assert runs.read("peer", 1, generation)["execution"]["state"] == "interrupted"

@@ -574,10 +574,13 @@ Von jedem gekoppelten Gerät aus kannst du gemeinsame Aufgaben einem eingeschalt
 
 **Wenn Chat und Agent dasselbe lokale Modell brauchen**
 
-Der Host vergibt jeweils einen Modellzugriff. Eine bereits gestartete Anfrage läuft zu Ende.
-An der nächsten Übergabe hat der Chat Vorrang. Mit dem mitgelieferten Chat-Modul kommen
-höchstens drei weitere Chatanfragen vor einem wartenden Agenten zum Zug. Ältere Module ohne
-Auswahlfunktion behalten die Reihenfolge des Eingangs.
+Der Host lässt jeweils einen Modellaufruf zu. Ein laufender Aufruf endet zuerst.
+Wenn ein Agent wartet, haben mit dem mitgelieferten Chat-Modul noch höchstens
+drei Aufrufe aus dem Chat Vorrang. Ältere Module behalten die Eingangsreihenfolge.
+Das Kürzen eines langen Gesprächs und die Antwort sind getrennte Aufrufe.
+Vor jedem Aufruf prüft der Host den Zugriff und die Modellauswahl. Setzt du die
+Auswahl zurück, verfallen wartende Anfragen auch bei erneuter Wahl desselben Modells.
+Das Speichern der Antwort hält nur die nächste Nachricht im selben Gespräch auf.
 
 Während der Wartezeit behält die Aufgabe ihre Laufkennung, ihren Bearbeitungsstand und ihr
 Zeitbudget von insgesamt fünf Minuten. Zum laufenden Zustand kann `model_phase` hinzukommen.
@@ -586,7 +589,8 @@ Der Host prüft Auftrag, Version, Zuordnung, Reservierung, Rolle und Gerätefrei
 Bei automatisch gestarteten Aufgaben prüft er zusätzlich den zugehörigen Zeitplan oder die
 Freigabe für automatische Arbeit. Wenn sich der Auftrag geändert hat oder die Wartezeit
 abläuft, zeigt der Laufbeleg den Grund. Prüfe den Auftrag, bevor du ihn wieder startest.
-Eine an eine andere Person übergebene Aufgabe bleibt beim neuen Besitzer.
+Nach einer Übergabe darf der bisherige Agent seinen Lauf abschließen.
+Die Aufgabe des neuen Empfängers bleibt auch beim Anhalten oder Neustart unverändert.
 
 **Automatische Wiederholung:** Hat das Modell nicht oder nicht rechtzeitig geantwortet oder wurde der Host während des
 Laufs beendet, versucht der Host dieselbe Aufgabe nach 1, 5 und 30 Minuten, 2 Stunden und 6 Stunden erneut. Das gilt

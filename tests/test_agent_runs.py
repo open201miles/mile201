@@ -695,6 +695,9 @@ def test_a_reassigned_running_task_stays_unavailable_for_leases_until_settled(wo
             current = _task_now(restarted, task)
             assert current["lease"]["state"] == "free"
             assert current["assignee"] == "Operator"
+            assert moved["status"] == "in_progress"
+            for key in ("version", "status", "metadata", "description", "updated_at"):
+                assert current[key] == moved[key]
             body["expected_version"] = current["version"]
             claim = restarted.post(url + "/lease", json=body).json()
             assert claim["fence"] == 1
