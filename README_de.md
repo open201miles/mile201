@@ -830,6 +830,29 @@ oder geänderter Konfiguration verspätete Ergebnisse. Zum Abschalten entfernst 
 die Gerätezuordnung aus der Hostkonfiguration und startest den Host neu. Widerrufe
 ein nicht mehr benötigtes App-Passwort beim Anbieter.
 
+### Den privaten Telegram-Eingang im Vordergrund betreiben
+
+Ein eigener Bot kann Text an einen gekoppelten lokalen Host weitergeben. Diese Funktion ist standardmäßig aus. Sie arbeitet unabhängig von der einzelnen Terminmeldung. Der Befehl erzeugt weder Gerätezulassungen noch einen Autostart. Betreibe für denselben Bot nur einen Empfänger. Ein paralleler Dienst oder Webhook kann eingehende Nachrichten übernehmen.
+
+1. Installiere eine geprüfte Fassung von `connectors` mit `TelegramConnector.private_inbox`. Verwende ein eigenes, bereits gekoppeltes Gerät für den Eingang. Die freigegebenen Antworten und Aufgabentitel verlassen den lokalen Rechner über Telegram.
+2. Lege in einem privaten lokalen Ordner die Datei `settings.json` an. Unter macOS und Linux muss der Ordner dem ausführenden Nutzer gehören und ausschließlich für ihn zugänglich sein. Verwende unter Windows einen entsprechend geschützten persönlichen Ordner. Trage genau die folgenden Felder mit deinen lokalen Werten ein.
+
+| Feld | Bedeutung |
+|---|---|
+| `port` | Ganzzahliger Port von mile201 auf `127.0.0.1` |
+| `owner` | Positive Nummer des privaten Empfängerchats als Zeichenfolge. Sie muss der Absendernummer entsprechen. |
+| `bot_id` | Unabhängig geprüfte Botnummer als positive Ganzzahl |
+| `device_id` | Kennung des gekoppelten Geräts mit 32 kleinen Hexadezimalzeichen |
+| `slot` | `buddha_chat` für den allgemeinen Chat oder `module-role-<Nummer>-v<Version>` für eine eigene gespeicherte Rolle |
+| `permissions` | Liste der erlaubten Aktionen, zum Beispiel `["chat"]`. Erlaube `create_task` und `list_tasks` jeweils einzeln nach Bedarf. |
+
+3. Stelle die Zugangsdaten ausschließlich dem Prozess als `MILE201_BRIDGE_DEVICE_TOKEN` und `MILE201_BRIDGE_BOT_TOKEN` bereit. Halte sie aus Einstellungen, Argumenten und Protokollen heraus. Prüfe mit `mile201 telegram check --directory ORT` die lokale Einrichtung und das Gerät. Dabei entsteht kein Kontakt zu Telegram. Bot, Modell und Rollenwahl sind damit noch nicht bestätigt.
+4. Erst `mile201 telegram run --directory ORT` verbindet den Bot. Der Eingang berücksichtigt auch noch unbestätigte Nachrichten in seiner Warteschlange. Mit `--once` verarbeitet er höchstens ein neues Ereignis. Eine zuvor abgeschlossene Zustellung kann einen weiteren Abruf zur Bestätigung erfordern.
+
+Text führt das private Gespräch fort. `/neu` beginnt ein neues. `/aufgabe Titel` erstellt eine gemeinsame Aufgabe, die auch andere Geräte sehen. Bei mehreren Zeilen bildet die erste Zeile den Titel. `/aufgaben` zeigt bis zu 15 Titel in Arbeit, in Prüfung oder offen. `/hilfe` erklärt die Befehle. Verwende die Befehle ohne Botnamen. Andere Schrägstrichbefehle starten keinen Chat.
+
+**Wenn die Bestätigung ausbleibt**, hält der Eingang an. `mile201 telegram status --directory ORT` zeigt bei `pending` die Aktion und einen lokalen Beleg. Prüfe in mile201 und im Privatchat, ob die Aufgabe oder Antwort bereits angekommen ist. Erst nach dieser Prüfung markiert `mile201 telegram resolve --directory ORT --receipt BELEG` die Zustellung als behandelt. Der nächste Start überspringt dieses Ereignis. Eine fehlende Aktion kannst du anschließend bewusst neu anfordern. Bewahre den privaten Ordner mit dem Beleg und der Gesprächskennung auf. Der Beleg enthält keine Nachrichtentexte. Das Gespräch selbst liegt im gerätegebundenen Chatverlauf von mile201.
+
 ### Eine private Telegram-Meldung zum nächsten Termin anfordern
 
 Die Funktion ist standardmäßig aus. Sie nutzt den vorhandenen Zeitplan.
