@@ -169,3 +169,82 @@ def test_choosing_a_model_keeps_a_slot_change_made_meanwhile(tmp_path, ollama, m
         slots = client.get("/api/slots", headers=auth).json()["slots"]
         assert slots["buddha_connector"] == {"enabled": False} and slots["buddha_chat"] == {"mode": "full"}
         assert client.get("/api/status", headers=auth).json()["model"] == "test-model"
+
+@pytest.mark.parametrize("change", ["delete", "replace", "reselect"])
+def test_slow_provider_read_follows_the_latest_paired_choice(tmp_path, ollama, monkeypatch, change):
+    """A second device changes the selection while the first device waits for the model list."""
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    pytest.importorskip("miles201_chat")
+    started, resume = threading.Event(), threading.Event()
+    reads = []
+    armed = False
+
+    async def models(url):
+        if url != gui_chat.DEFAULT_URLS["ollama"]:
+            return None
+        if not armed:
+            return ["test-model"]
+        reads.append(url)
+        if len(reads) == 1:
+            started.set()
+            assert await asyncio.to_thread(resume.wait, 10)
+            return ["test-model"]
+        return ["next-model"] if change == "reselect" and len(reads) > 3 else ["test-model", "next-model"]
+
+    with local_client(create_app(workspace=tmp_path)) as client:
+        monkeypatch.setattr(gui_chat, "list_models", models)
+        first, second = device_headers(client), device_headers(client)
+        assert first != second
+        assert client.put(PROVIDER, json=CHOICE, headers=first).status_code == 200
+        armed = True
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            delayed = pool.submit(client.get, PROVIDER, headers=first)
+            try:
+                assert started.wait(10)
+                if change != "replace":
+                    assert client.delete(PROVIDER, headers=second).status_code == 200
+                if change != "delete":
+                    chosen = {**CHOICE, "model": "next-model"} if change == "replace" else CHOICE
+                    assert client.put(PROVIDER, json=chosen, headers=second).status_code == 200
+            finally:
+                resume.set()
+            response = delayed.result(timeout=10)
+        assert response.status_code == 200
+        actual = response.json()
+        assert actual == client.get(PROVIDER, headers=second).json()
+        if change == "delete":
+            assert actual["selected"] is None and actual["reason_code"] == "gui_chat_provider_not_configured"
+        elif change == "replace":
+            assert actual["selected"] == chosen and actual["available"]
+        else:
+            assert actual["selected"] == CHOICE and actual["reason_code"] == "gui_chat_model_unavailable"
+        assert not ollama[1]
+
+def test_repeated_reselection_stops_a_provider_read_after_one_retry(tmp_path, ollama, monkeypatch):
+    """Even a reset to the same selection invalidates the probe that is in flight."""
+    checks = []
+    original = gui_chat.ChatProvider.url
+
+    async def models(url):
+        return ["test-model"] if url == gui_chat.DEFAULT_URLS["ollama"] else None
+
+    def change_during_probe(provider, backend):
+        if backend == "ollama":
+            checks.append(backend)
+            if len(checks) <= 2:
+                provider.use(provider.active.config)
+        return original(provider, backend)
+
+    with local_client(create_app(workspace=tmp_path)) as client:
+        monkeypatch.setattr(gui_chat, "list_models", models)
+        auth = device_headers(client)
+        assert client.put(PROVIDER, json=CHOICE, headers=auth).status_code == 200
+        monkeypatch.setattr(gui_chat.ChatProvider, "url", change_during_probe)
+        response = client.get(PROVIDER, headers=auth)
+        assert response.status_code == 409 and response.json() == {"detail": "gui_chat_binding_changed"}
+        assert checks == ["ollama", "ollama"]
+        assert client.get(PROVIDER, headers=auth).json()["selected"] == CHOICE
+        assert not ollama[1]

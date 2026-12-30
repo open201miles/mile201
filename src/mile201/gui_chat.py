@@ -282,8 +282,15 @@ def build_chat_provider_router(chat: ChatProvider) -> APIRouter:
 
     @router.get("")
     async def read() -> dict[str, Any]:
-        active = chat.active
-        offers = dict(zip(BACKENDS, await asyncio.gather(*(list_models(chat.url(name)) for name in BACKENDS))))
+        # Another paired device may change the selection while a provider responds.
+        # Retry once with fresh offers, including when the same model was selected again.
+        for _ in range(2):
+            active = chat.active
+            offers = dict(zip(BACKENDS, await asyncio.gather(*(list_models(chat.url(name)) for name in BACKENDS))))
+            if active is chat.active:
+                break
+        else:
+            raise HTTPException(409, "gui_chat_binding_changed")
         config, reason = active.config, active.unavailable
         if reason is None and config.model not in (offers[config.backend] or ()):
             reason = "gui_chat_model_unavailable"
