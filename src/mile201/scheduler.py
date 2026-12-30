@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import APIRouter, Depends, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
+from mile201 import scheduled_maintenance as maintenance
 from mile201.adapters import _LEGACY_NAMESPACE, AdapterRegistry
 from mile201.device_auth import request_device_id
 
@@ -57,6 +58,8 @@ class SchedulerConfiguration:
             except (SchedulerUnavailable, sqlite3.Error, OSError):
                 pass  # status() and every request report the bounded reason; the host still starts.
 
+        self.maintenance = maintenance.ScheduledMaintenance(database_path, self.module, self.store)
+
     def store(self, *, provision: bool = False):
         if self.module_reason:
             raise SchedulerUnavailable(self.module_reason)
@@ -78,7 +81,7 @@ class SchedulerConfiguration:
     def _project(self, store, operation, *, identifier=None, body=None, agent_id=None, credentials=()) -> dict:
         response = self.module.execute_trigger_request(
             store, operation, identifier=identifier, payload=body, agent_id=agent_id,
-            registered_executors=(SAFE_EXECUTOR, AGENT_EXECUTOR), transport_credentials=credentials,
+            registered_executors=(SAFE_EXECUTOR, AGENT_EXECUTOR, maintenance.EXECUTOR), transport_credentials=credentials,
         )
         values = response["triggers"] if operation == "list" else [response["trigger"]]
         for value in values:
@@ -102,6 +105,10 @@ class SchedulerConfiguration:
             reason = "scheduler_store_unavailable"
         else:
             reason = None
+        offer = self.maintenance.offer() if self.routines and reason is None else None
+        executors = [SAFE_EXECUTOR, *([AGENT_EXECUTOR] if self.routines else [])]
+        if offer and not offer["reason_code"]:
+            executors.append(maintenance.EXECUTOR)
         return {
             "provider": PACKAGE,
             "version": VERSION if self.module_reason is None else None,
@@ -109,7 +116,8 @@ class SchedulerConfiguration:
             "reason_code": reason,
             "execution_enabled": reason is None and self.routines is not None,
             "execution_reason_code": "scheduler_round_failed" if self.routines and self.routines.failed else None,
-            "supported_executors": [SAFE_EXECUTOR, *([AGENT_EXECUTOR] if self.routines else [])],
+            "supported_executors": executors,
+            "maintenance": [offer] if offer else [],
             "appointments": appointments,
             "supported_schedules": list(TIMED_SCHEDULES),
         }
@@ -171,7 +179,7 @@ class SchedulerConfiguration:
                     if isinstance(changes, dict) and changes != {"enabled": False}:
                         current = self._project(store, "get", identifier=identifier, credentials=(credential,))["trigger"]
                         with self.routines.runs.store.transaction() as view:
-                            self._check(view, device, {**current, **changes})
+                            self._check(view, device, {**current, **changes}, previous=current)
                         self.routines.before_change(store)
                 with self.routines.runs.store.transaction(write=True) if writing else nullcontext() as conn:
                     if operation == "create":
@@ -180,7 +188,7 @@ class SchedulerConfiguration:
                         current = self._project(store, "get", identifier=identifier, credentials=(credential,))["trigger"]
                         changes = body.get("changes") if operation == "update" else None
                         if isinstance(changes, dict) and changes != {"enabled": False}:  # Pausing needs no agent.
-                            self._check(conn, device, {**current, **changes})
+                            self._check(conn, device, {**current, **changes}, previous=current)
                     return self._project(
                         store, operation, identifier=identifier, body=body, agent_id=agent_id, credentials=(credential,),
                     )
@@ -200,14 +208,21 @@ class SchedulerConfiguration:
         gaps = [later - earlier for earlier, later in zip(minutes, [*minutes[1:], minutes[0] + 60])]
         return min(gaps) * 60 < MIN_AGENT_INTERVAL
 
-    def _check(self, conn, device: str, config: dict) -> None:
+    def _check(self, conn, device: str, config: dict, *, previous: dict | None = None) -> None:
         _assert_configuration(config)
-        if config.get("executor") == AGENT_EXECUTOR:
+        action = config.get("executor")
+        if previous and action != previous["executor"] and maintenance.EXECUTOR in (action, previous["executor"]):
+            raise _error(422, "invalid", "schedule_action_not_supported")
+        if action in (AGENT_EXECUTOR, maintenance.EXECUTOR):
             if self._crowded(config.get("schedule")):
                 raise _error(422, "invalid", "schedule_interval_too_short")
             if self.routines is None:
                 raise _error(422, "invalid", "schedule_action_not_supported")
-            self.routines.check_agent(conn, device, config.get("agent_id"))
+            if action == maintenance.EXECUTOR:
+                if reason := self.maintenance.reason(config):
+                    raise _error(409, "conflict", reason)
+            else:
+                self.routines.check_agent(conn, device, config.get("agent_id"))
 
 
 def _error(status: int, state: str, reason: str) -> HTTPException:
@@ -235,7 +250,8 @@ def _is_order(payload) -> bool:
 def _assert_configuration(config: dict) -> None:
     executor, payload = config.get("executor", SAFE_EXECUTOR), config.get("payload", {})
     if config.get("authorities", []) != [] or not (
-            executor == SAFE_EXECUTOR and payload == {} or executor == AGENT_EXECUTOR and _is_order(payload)):
+            executor == SAFE_EXECUTOR and payload == {} or executor == AGENT_EXECUTOR and _is_order(payload)
+            or maintenance.valid_order(config)):
         raise _error(422, "invalid", "schedule_action_not_supported")
     if "schedule" not in config:
         return
@@ -248,7 +264,8 @@ def _assert_configuration(config: dict) -> None:
         raise _error(422, "invalid", "invalid_schedule_fields")
     for key, value in schedule.items():
         if key == "seconds":
-            valid = type(value) is int and (MIN_AGENT_INTERVAL if executor == AGENT_EXECUTOR else 1) <= value <= 315_576_000
+            minimum = MIN_AGENT_INTERVAL if executor in (AGENT_EXECUTOR, maintenance.EXECUTOR) else 1
+            valid = type(value) is int and minimum <= value <= 315_576_000
         else:
             valid = isinstance(value, str) and 1 <= len(value) <= 120
         if not valid:

@@ -40,5 +40,20 @@
     "path": ".",
     "repository": "https://github.com/open201miles/mile201"
   },
-  "adapters": []
+  "adapters": [],
+  "maintenance": [
+    {
+      "id": "backup-receipts",
+      "label": "Check local backup receipts",
+      "class": "job",
+      "trigger": "recurring",
+      "interval_ref": "routine:daily",
+      "entrypoint": "snapshot.status",
+      "requires_model": false,
+      "difficulty": "low",
+      "requirements": [
+        "local-backup-receipts"
+      ]
+    }
+  ]
 }

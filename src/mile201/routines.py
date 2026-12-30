@@ -20,6 +20,8 @@ from fastapi import HTTPException
 
 from mile201.agent_runs import PRIORITY_RANK, AgentRuns, AmbiguousLegacyTaskList
 from mile201.db import _utc_now
+from mile201.scheduled_maintenance import EXECUTOR as MAINTENANCE_EXECUTOR
+from mile201.scheduled_maintenance import bound_jobs
 from mile201.scheduler import AGENT_EXECUTOR, SchedulerConfiguration, SchedulerUnavailable
 
 POLL_SECONDS = 10.0
@@ -107,6 +109,7 @@ class Routines:
         if scheduler.module_reason is None:
             registry = scheduler.module.ExecutorRegistry(include_standard=False)
             registry.register_contextual(AGENT_EXECUTOR, self._appoint)
+            registry.register_contextual(MAINTENANCE_EXECUTOR, scheduler.maintenance.execute)
             self._registry = registry
         scheduler.routines = self
         runs.scheduler = scheduler
@@ -221,7 +224,11 @@ class Routines:
                 log.exception("Due appointments could not be processed before a change")
 
     def _appoint_due(self, store, now: datetime | None = None) -> None:
-        jobs = [job for job in store.list_jobs() if job["executor"] == AGENT_EXECUTOR]
+        available = store.list_jobs()
+        jobs = [job for job in available if job["executor"] == AGENT_EXECUTOR]
+        checks = [job for job in available if job["executor"] == MAINTENANCE_EXECUTOR]
+        if checks:
+            jobs.extend(self.scheduler.maintenance.runnable(store, checks))
         for job in jobs:
             if json.loads(job["schedule_json"])["kind"] == "interval" and job["misfire_policy"] == "replay":
                 store.set_misfire_policy(job["id"], "coalesce_latest", expected_generation=job["generation"],
@@ -351,9 +358,17 @@ class Routines:
     def overview(self, store) -> dict[str, dict]:
         """Per schedule the next appointment and what came of the last one."""
         found: dict[str, tuple[int, dict]] = {}
+        links = None
         for job in store.list_jobs():
-            trigger = json.loads(job["payload_json"]).get("_agent_trigger")
-            if job["executor"] != AGENT_EXECUTOR or not trigger:
+            payload = json.loads(job["payload_json"])
+            trigger = payload.get("_agent_trigger") if isinstance(payload, dict) else None
+            if job["executor"] == MAINTENANCE_EXECUTOR:
+                if links is None:
+                    links = bound_jobs(store)
+                if (not isinstance(trigger, dict)
+                        or links.get(job["id"]) != (trigger.get("id"), trigger.get("revision"))):
+                    continue
+            elif job["executor"] != AGENT_EXECUTOR or not trigger:
                 continue
             if trigger["revision"] > found.get(trigger["id"], (0, {}))[0]:
                 found[trigger["id"]] = (trigger["revision"], job)
@@ -363,10 +378,18 @@ class Routines:
                 run = conn.execute("SELECT * FROM runs WHERE job_id=? ORDER BY scheduled_for DESC, attempt DESC LIMIT 1",
                                    (job["id"],)).fetchone()
             outcome = json.loads(run["output"]) if run and run["status"] == "succeeded" else {}
-            task = self.db.get_task(outcome["task_id"]) if "task_id" in outcome else None
+            check = job["executor"] == MAINTENANCE_EXECUTOR
+            task = self.db.get_task(outcome["task_id"]) if not check and "task_id" in outcome else None
             reason = outcome.get("skipped")
             if run and run["status"] == "failed":
                 reason = run["error"] if REASON.fullmatch(run["error"] or "") else "appointment_failed"
+            if check and run:
+                result[identifier] = {
+                    "next_due_at": None if job["exhausted"] else job["next_due_at"],
+                    "last": {"due_at": run["scheduled_for"], "task_id": None, "task_status": None,
+                             "checked": outcome.get("checked") is True and not reason, "reason_code": reason},
+                }
+                continue
             result[identifier] = {
                 "next_due_at": None if job["exhausted"] else job["next_due_at"],
                 "last": {"due_at": run["scheduled_for"], "task_id": outcome.get("task_id"),
