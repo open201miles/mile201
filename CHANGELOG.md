@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `/api/reports/` for report drafts through the optional report-forge host: local mode only, switched off by default, a slow finish keeps running and never starts a second report.
+
 - Share local model access between chat and agent tasks. Recheck access and provider selection between calls, including after history summarization. Keep waiting and resumed phases on the same run. Stop, recovery and late results leave a reassigned task intact.
 
 - Return calendar export warnings from assistant-core in an optional response header alongside the original download.

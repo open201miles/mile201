@@ -48,6 +48,7 @@ dependencies = [
 
 [project.optional-dependencies]
 accounts = ["keyring>=25,<26"]
+reports = ["report-forge"]
 ecosystem = [
   "assistant-core",
   "201miles-chat",

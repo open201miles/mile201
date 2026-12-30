@@ -76,6 +76,7 @@ from mile201.notes import DeviceNotes, build_notes_router
 from mile201.personal_summaries import build_summary_router, summary_grants, summary_reason
 from mile201.personal_views import ROUTES as PERSONAL_ROUTES
 from mile201.personal_views import build_personal_router
+from mile201.reports import build_report_router
 from mile201.roles import RoleLibrary, build_role_router, installed_module_sources
 from mile201.routine_notice import RoutineNotices, build_notice_router
 from mile201.routines import Routines
@@ -743,6 +744,7 @@ def create_app(
                 return result
 
         notes = DeviceNotes(store.path, registry)
+        app.include_router(build_report_router())
         app.include_router(build_notes_router(notes))
         life = LifeStore(store.path, registry)
         app.include_router(build_life_router(life))

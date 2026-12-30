@@ -424,6 +424,10 @@ Die Gesundheitsübersicht nach U4A nennt nur Zählwerte, Energieangabe und letzt
 Fehlende Messwerte bleiben leer. Eine fehlende Datei meldet `empty_configured`. Der Host
 greift auf keine laufende Gesundheitsdatenbank zu.
 
+## Berichtsentwürfe
+
+Gekoppelte Geräte können über `/api/reports/` Berichtsentwürfe erstellen: `capabilities`, `sources`, `status`, `prepare`, `finish` und `cleanup`. Dafür braucht es das optionale Paket [report-forge](https://github.com/open201miles/report-forge) (`pip install "git+https://github.com/open201miles/report-forge"`) und einen installierten Berichtsanbieter. Die Funktion ist aus, bis der Rechner `MILE201_REPORTS_ENABLED=1` und `MILE201_REPORT_PROVIDER=<Name des Entry Points>` setzt; ohne das lautet die Antwort `not_configured` mit Grund. Angenommen wird nur der lokale Modus, `cloud` und `hybrid` werden abgelehnt. Jeder Aufruf wartet `MILE201_REPORT_TIMEOUT` Sekunden (30). Dauert ein `finish` länger, antwortet er mit `running` und HTTP 202 und arbeitet weiter: Der Stand kommt über `status`, ein zweites `finish` erzeugt keinen zweiten Bericht.
+
 ## Lokale Aufgaben reservieren
 
 Der Host bietet Reservierungen nur für gekoppelte Geräte an `127.0.0.1` an. Prüfe vor dem Anzeigen der Aktionen in `GET /api/gui/capabilities` alle drei Schreibwege mit dem Protokoll `mile201.task-lease.v1`. Ein unabhängiger Host auf einem anderen Rechner hat einen eigenen Datenbestand.
