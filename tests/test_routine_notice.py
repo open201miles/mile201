@@ -1,6 +1,5 @@
 """An approval covers one future appointment without any free text or routing powers."""
 
-import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -10,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 from test_agent_profiles import _setup
 from test_app import device_headers
-from test_roles import _module
 from test_routines import BRIEFING, TRIGGERS, _agent, _ended, _host, _round, _schedule, _tasks
 
 from mile201 import routine_notice as notice
@@ -20,20 +18,10 @@ PATH = "/api/routines/notice"
 CAPS = "/api/gui/capabilities"
 
 
-@pytest.fixture(scope="module")
-def role_template(tmp_path_factory):
-    # Only the initial role repository is identical across notice scenarios.
-    template = tmp_path_factory.mktemp("notice-role")
-    _module(template)
-    return template / "modules"
-
-
 @pytest.fixture
-def workspace(tmp_path, monkeypatch, role_template):
+def workspace(role_workspace, monkeypatch):
     monkeypatch.setattr(Routines, "open", lambda self: None)
-    # Copy the full repository, including Git objects, without sharing writable files.
-    shutil.copytree(role_template, tmp_path / "modules")
-    return tmp_path
+    return role_workspace
 
 
 @contextmanager

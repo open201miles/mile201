@@ -10,7 +10,6 @@ from test_agent_profiles import AGENTS, _grants, _setup
 from test_agent_runs import TASKS, _agent, _app, _model_busy, _task, _task_now, model_server
 from test_app import device_headers, local_client
 from test_blueprints import BLUEPRINTS, _payload
-from test_roles import _module
 from test_scheduler import LIBRARY, STATUS, TRIGGERS, _draft
 from test_upgrade import _legacy_agent
 
@@ -27,10 +26,9 @@ OPEN = routines.Routines.open
 
 
 @pytest.fixture
-def workspace(tmp_path, monkeypatch):
+def workspace(role_workspace, monkeypatch):
     monkeypatch.setattr(routines.Routines, "open", lambda _self: None)  # The tests say when a round runs, and at what time.
-    _module(tmp_path)
-    return tmp_path
+    return role_workspace
 
 
 @contextmanager

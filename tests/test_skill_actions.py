@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from test_agent_profiles import CONFIG, _setup
 from test_app import device_headers, local_client
 from test_blueprints import BLUEPRINTS
-from test_installed_skill_roles import COMMIT, PROMPT, _prepare, _write
+from test_installed_skill_roles import COMMIT, PROMPT, _write
 from test_role_composition import choices, payload
 
 from mile201.app import create_app
@@ -20,8 +20,8 @@ READ_ID = "3ab20d78-a516-4ea6-9965-331247a54b37"
 
 
 @pytest.fixture()
-def case(tmp_path, monkeypatch):
-    tx = _prepare(tmp_path)
+def case(tmp_path, skill_receipt, monkeypatch):
+    tx = skill_receipt
     _write(tmp_path, tx)
     events = []
 

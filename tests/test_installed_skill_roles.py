@@ -28,7 +28,7 @@ def _write(ws, tx):
     }), encoding="utf-8")
 
 
-def _prepare(ws):
+def _prepare(ws, *, module_commit=None):
     path = ws / "skills" / NAME
     path.mkdir(parents=True)
     (path / "SKILL.md").write_bytes(HEADER)
@@ -45,7 +45,9 @@ def _prepare(ws):
     skill = {"kind": "skill", "status": "resolved", "ref": "skill:sample", "detail": {
         "path": PATH, "registry_id": identity, "category": "general", "role_binding": proof, "status": "active",
     }}
-    _, commit = _module(ws)
+    if module_commit is None:
+        _, module_commit = _module(ws)
+    commit = module_commit
     module = {"ref": f"module:{MODULE}", "kind": "module", "status": "resolved", "detail": {"binding": {
         "catalog_id": MODULE, "placement_id": MODULE, "commit": commit, "repository": REPO,
         "provider_manifest": MANIFEST, "provider_verified": True,
@@ -65,8 +67,8 @@ def _draft(role):
     })
 
 
-def test_role_sources_have_independent_lifetimes_and_export_together(tmp_path):
-    tx = _prepare(tmp_path)
+def test_role_sources_have_independent_lifetimes_and_export_together(tmp_path, skill_receipt):
+    tx = skill_receipt
     both = tx["components"]
     for components, sources in [
         ([], []), (both[1:], [MODULE]), (both[:1], ["skill:sample"]), (both, ["skill:sample", MODULE]),
@@ -92,8 +94,8 @@ def test_role_sources_have_independent_lifetimes_and_export_together(tmp_path):
     assert exported.source_reason(dict(sources[0], module_role_origin=None), verify=True) is None
 
 
-def test_skill_binding_and_restart_are_device_specific(tmp_path):
-    _write(tmp_path, _prepare(tmp_path))
+def test_skill_binding_and_restart_are_device_specific(tmp_path, skill_receipt):
+    _write(tmp_path, skill_receipt)
     with local_client(create_app(workspace=tmp_path)) as client:
         assert client.get(LIBRARY).status_code == 401
         auth = device_headers(client)
@@ -116,8 +118,8 @@ def test_skill_binding_and_restart_are_device_specific(tmp_path):
     "unverified", "digest", "missing", "ambiguous", "duplicate-action", "dry-run", "external",
     "wrong-id", "escaping", "edited", "wrong-commit", "duplicate-role", "malformed", "activation-only",
 ])
-def test_bad_skills_do_not_hide_independent_modules(tmp_path, defect):
-    tx = _prepare(tmp_path)
+def test_bad_skills_do_not_hide_independent_modules(tmp_path, skill_receipt, defect):
+    tx = skill_receipt
     skill = tx["components"][0]
     proof = skill["detail"]["role_binding"]
     if defect == "unverified":
@@ -155,14 +157,14 @@ def test_bad_skills_do_not_hide_independent_modules(tmp_path, defect):
         assert "skill:sample" in library.unavailable
 
 @pytest.mark.parametrize("defect", ["withdrawn", "unknown", "pins", "activation", "duplicate-apply"])
-def test_conflicting_receipts_block_an_existing_skill_chat_and_export(tmp_path, defect):
+def test_conflicting_receipts_block_an_existing_skill_chat_and_export(tmp_path, skill_receipt, defect):
     from test_gui_chat import local_provider
     from test_role_chat import _chat, _turn
 
     from mile201.roles import RoleUnavailable
 
     pytest.importorskip("miles201_chat")
-    tx = _prepare(tmp_path)
+    tx = skill_receipt
     _write(tmp_path, tx)
     library = RoleLibrary(tmp_path, ())
     skill = library.roles[0]
@@ -204,10 +206,10 @@ def test_conflicting_receipts_block_an_existing_skill_chat_and_export(tmp_path, 
         assert len(calls) == 2
 
 
-def test_export_rechecks_removed_skill_and_rejects_duplicate_fields(tmp_path):
+def test_export_rechecks_removed_skill_and_rejects_duplicate_fields(tmp_path, skill_receipt):
     from mile201.roles import RoleUnavailable
 
-    _write(tmp_path, _prepare(tmp_path))
+    _write(tmp_path, skill_receipt)
     lib = RoleLibrary(tmp_path, ())
     dest = tmp_path / "roles.json"
     export_roles(lib, dest)
@@ -221,12 +223,12 @@ def test_export_rechecks_removed_skill_and_rejects_duplicate_fields(tmp_path):
     with pytest.raises(RoleUnavailable, match="role_file_invalid"):
         read_role_file(dest, hashlib.sha256(altered).hexdigest())
 
-def test_copy_stays_bound_to_the_exact_role_when_a_second_role_reuses_its_prompt(tmp_path):
+def test_copy_stays_bound_to_the_exact_role_when_a_second_role_reuses_its_prompt(tmp_path, skill_receipt):
     from test_gui_chat import local_provider
     from test_role_chat import _chat, _turn
 
     pytest.importorskip("miles201_chat")
-    tx = _prepare(tmp_path)
+    tx = skill_receipt
     roles = tx["components"][0]["detail"]["role_binding"]["roles"]
     roles.append({**roles[0], "id": "other"})
     _write(tmp_path, tx)

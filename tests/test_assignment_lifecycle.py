@@ -9,7 +9,7 @@ from test_agent_retries import RUNS
 from test_agent_runs import _finished, _model_busy, _start, _task, model_server
 from test_app import device_headers, local_client
 from test_blueprints import BLUEPRINTS
-from test_installed_skill_roles import _draft, _prepare, _write
+from test_installed_skill_roles import _draft, _write
 from test_role_chat import _chat, _turn
 from test_role_composition import PREVIEW, choices, payload
 from test_roles import LIBRARY
@@ -21,10 +21,10 @@ from mile201.db import Mile201DB
 
 
 @pytest.fixture
-def local(tmp_path, monkeypatch):
+def local(tmp_path, skill_receipt, monkeypatch):
     pytest.importorskip("miles201_chat")
     monkeypatch.delenv("MILE201_ROLE_DISPATCH", raising=False)
-    tx = _prepare(tmp_path)
+    tx = skill_receipt
     _write(tmp_path, tx)
     with model_server() as (config, calls, release):
         with local_client(create_app(workspace=tmp_path, gui_chat_config=config)) as c:
