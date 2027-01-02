@@ -40,6 +40,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[test]"
+          python -m pip install "assistant-core @ git+https://github.com/open201miles/assistant-core@93da2b0060fc51c1eec25939134e4a42f11386d3"
+          python -c "from assistant_core import Life; import assistant_core.health_summary, assistant_core.agenda_report; print(Life.report_with_warnings.__name__)"
           python -m pip install "git+https://github.com/13upto200/llm-note@641654d378c58c8c492b1da982f4de1901f5159e"
           python -m pip install "git+https://github.com/open201miles/201miles-scheduler@db640590c29d1d702e6235e7febbff6988b1c106"
           python -m pip install "201miles-chat @ git+https://github.com/open201miles/201miles-chat@bf23c11617fba5a2af2ccae9625afef7d21769c1 ; python_version >= '3.11'"
